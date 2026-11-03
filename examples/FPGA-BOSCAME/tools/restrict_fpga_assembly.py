@@ -556,6 +556,7 @@ def transform(
     expand_f32_scalar_moves=False,
     scalarize_f32_ordered_reductions=True,
     reject_vector_ordered_reductions=False,
+    reject_vector_max_reductions=False,
 ):
     output = []
     executable = True
@@ -660,6 +661,12 @@ def transform(
                 raise ValueError(
                     "ordered reduction reached FPGA assembly; enable "
                     "lower-bosc-ame scalar-f32-ordered-reductions=true "
+                    "for a supported scalar SSA lowering"
+                )
+            if reject_vector_max_reductions and mnemonic == "vfredmax.vs":
+                raise ValueError(
+                    "max reduction reached FPGA assembly; enable "
+                    "lower-bosc-ame scalar-f32-max-reductions=true "
                     "for a supported scalar SSA lowering"
                 )
             if scalarize_f32_ordered_reductions and mnemonic == "vfredosum.vs":
@@ -798,6 +805,19 @@ def main():
         help="diagnostic opt-out: retain vfredosum.vs instead of the default "
         "fixed-AVL f32 scalar workaround; requires matching ELF audit opt-out",
     )
+    max_policy = parser.add_mutually_exclusive_group()
+    max_policy.add_argument(
+        "--reject-vector-max-reductions",
+        action="store_true",
+        help="production safeguard: require max reductions to be lowered "
+        "to scalar SSA before assembly; reject any residual vfredmax.vs",
+    )
+    max_policy.add_argument(
+        "--allow-vector-max-reductions",
+        action="store_true",
+        help="diagnostic opt-out: retain vfredmax.vs; requires matching "
+        "lowering and ELF audit opt-outs",
+    )
     parser.add_argument(
         "--expand-f32-scalar-moves",
         action="store_true",
@@ -854,6 +874,7 @@ def main():
             insert_fences=not args.no_fences,
             scalarize_f32_ordered_reductions=not args.allow_vector_ordered_reductions,
             reject_vector_ordered_reductions=args.reject_vector_ordered_reductions,
+            reject_vector_max_reductions=args.reject_vector_max_reductions,
         )
     except ValueError as error:
         print(f"restrict_fpga_assembly: {error}", file=sys.stderr)

@@ -69,7 +69,11 @@ def executable_sections(data):
 
 
 def audit(
-    data, dump, require_fences=True, allow_vector_ordered_reductions=False
+    data,
+    dump,
+    require_fences=True,
+    allow_vector_ordered_reductions=False,
+    allow_vector_max_reductions=False,
 ):
     decoded = {(r["section"], r["address"]): r for r in parse_disassembly(dump)}
     errors, sections = [], []
@@ -130,6 +134,15 @@ def audit(
                             "rebuild through the scalar workaround or use the "
                             "explicit diagnostic opt-out"
                         )
+                    if (
+                        word & 0xFC00707F == 0x1C001057
+                        and not allow_vector_max_reductions
+                    ):
+                        errors.append(
+                            f"{where}: vector max reduction is disabled; "
+                            "rebuild through scalar-f32-max-reductions or use "
+                            "the explicit diagnostic opt-out"
+                        )
                     if mnemonic not in RVV_ALLOWED:
                         errors.append(f"{where}: unsupported RVV: {detail}")
                     if is_vector_memory(word):
@@ -157,6 +170,8 @@ def audit(
     return {
         "status": "FAIL" if errors else "PASS",
         "elf_sha256": hashlib.sha256(data).hexdigest(),
+        "allow_vector_ordered_reductions": allow_vector_ordered_reductions,
+        "allow_vector_max_reductions": allow_vector_max_reductions,
         "executable_sections": sections,
         "instructions": instruction_count,
         "ame_instructions": ame_count,
@@ -176,6 +191,11 @@ def main():
         "--allow-vector-ordered-reductions",
         action="store_true",
         help="diagnostic opt-out: permit vfredosum.vs in the linked image",
+    )
+    parser.add_argument(
+        "--allow-vector-max-reductions",
+        action="store_true",
+        help="diagnostic opt-out: permit vfredmax.vs in the linked image",
     )
     parser.add_argument("elf", type=Path)
     parser.add_argument(
@@ -213,6 +233,7 @@ def main():
             dump,
             require_fences=not args.allow_unfenced,
             allow_vector_ordered_reductions=args.allow_vector_ordered_reductions,
+            allow_vector_max_reductions=args.allow_vector_max_reductions,
         )
         if args.require_direct_store and not (
             report["ame_store_instructions"]

@@ -1,5 +1,8 @@
 # FPGA 有序 f32 规约的临时标量绕过
 
+FP32 max 有独立的 C++ lowering 选项与 FPGA 构建开关，见
+[README.scalar-max-reductions.md](README.scalar-max-reductions.md)。
+
 2026-10-28：正式 LayerNorm 标量路径已通过恢复后的 FPGA4 验收。
 原始最小样例中，两个 1..16 的顺序求和应为 272，实际第二次调用可返回 136；
 这是可精确表示的整数和，不能解释成普通浮点舍入误差。RTL 根因仍未确定。

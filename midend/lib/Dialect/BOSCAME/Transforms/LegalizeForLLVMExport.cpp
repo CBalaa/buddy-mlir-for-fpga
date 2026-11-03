@@ -757,6 +757,112 @@ LogicalResult scalarizeF32OrderedReductions(ModuleOp module, bool rewrite) {
   return success();
 }
 
+/// Snapshot the vector but keep max's seed, accumulator and result in scalar
+/// SSA. Use the matching arithmetic operation: maximum propagates NaNs and
+/// orders signed zeros, whereas maxnum ignores a single NaN and permits either
+/// sign for mixed zeros. No invented -infinity seed is used for an unseeded
+/// reduction: that would incorrectly turn an all-NaN maxnum into -infinity.
+/// The source vector already contains any materialized padding, so every lane
+/// participates; masked/scalable forms fail closed before mask lowering.
+LogicalResult scalarizeF32MaxReductions(ModuleOp module, bool rewrite) {
+  for (func::FuncOp function : module.getOps<func::FuncOp>()) {
+    if (function.isExternal())
+      continue;
+    SmallVector<vector::ReductionOp> reductions;
+    int64_t maxLanes = 0;
+    bool unsupported = false;
+    function.walk([&](vector::ReductionOp reduction) {
+      VectorType type = reduction.getVector().getType();
+      auto kind = reduction.getKind();
+      if (!type.getElementType().isF32() ||
+          (kind != vector::CombiningKind::MAXNUMF &&
+           kind != vector::CombiningKind::MAXIMUMF &&
+           kind != vector::CombiningKind::MAXIMUMNUMF))
+        return;
+      auto reject = [&](StringRef reason) {
+        reduction.emitOpError()
+            << "scalar-f32-max-reductions requires " << reason;
+        unsupported = true;
+      };
+      if (type.getRank() != 1 || type.isScalable() || reduction.isMasked()) {
+        reject("an unmasked fixed rank-one vector");
+        return;
+      }
+      for (Operation *parent = reduction->getParentOp();
+           parent != function.getOperation(); parent = parent->getParentOp()) {
+        if (!isa<scf::ForOp, scf::WhileOp, scf::IfOp, scf::ExecuteRegionOp,
+                 scf::IndexSwitchOp>(parent)) {
+          reject("sequential func/SCF regions (parallel, async and unknown "
+                 "region semantics cannot share an entry snapshot)");
+          return;
+        }
+      }
+      reductions.push_back(reduction);
+      maxLanes = std::max(maxLanes, type.getDimSize(0));
+    });
+    if (unsupported)
+      return failure();
+    if (!rewrite || reductions.empty())
+      continue;
+    OpBuilder entryBuilder = OpBuilder::atBlockBegin(&function.front());
+    Value snapshot = memref::AllocaOp::create(
+        entryBuilder, function.getLoc(),
+        MemRefType::get({maxLanes}, entryBuilder.getF32Type()),
+        entryBuilder.getI64IntegerAttr(16));
+    for (vector::ReductionOp reduction : reductions) {
+      OpBuilder builder(reduction);
+      Location loc = reduction.getLoc();
+      Value zero = arith::ConstantIndexOp::create(builder, loc, 0);
+      Value lanes = arith::ConstantIndexOp::create(
+          builder, loc, reduction.getVector().getType().getDimSize(0));
+      Value one = arith::ConstantIndexOp::create(builder, loc, 1);
+      auto store = vector::StoreOp::create(builder, loc, reduction.getVector(),
+                                           snapshot, ValueRange{zero});
+      store->setAttr(kScalarOrderedSnapshot, builder.getUnitAttr());
+      Value initial = reduction.getAcc();
+      Value begin = zero;
+      if (!initial) {
+        auto first =
+            memref::LoadOp::create(builder, loc, snapshot, ValueRange{zero});
+        first->setAttr(kScalarOrderedSnapshot, builder.getUnitAttr());
+        initial = first;
+        begin = one;
+      }
+      auto loop = scf::ForOp::create(builder, loc, begin, lanes, one,
+                                     ValueRange{initial});
+      {
+        OpBuilder::InsertionGuard guard(builder);
+        builder.setInsertionPointToStart(loop.getBody());
+        auto lane = memref::LoadOp::create(builder, loc, snapshot,
+                                           ValueRange{loop.getInductionVar()});
+        lane->setAttr(kScalarOrderedSnapshot, builder.getUnitAttr());
+        Value acc = loop.getRegionIterArgs()[0];
+        Value next;
+        switch (reduction.getKind()) {
+        case vector::CombiningKind::MAXNUMF:
+          next = arith::MaxNumFOp::create(builder, loc, acc, lane.getResult(),
+                                          reduction.getFastmath());
+          break;
+        case vector::CombiningKind::MAXIMUMF:
+          next = arith::MaximumFOp::create(builder, loc, acc, lane.getResult(),
+                                           reduction.getFastmath());
+          break;
+        case vector::CombiningKind::MAXIMUMNUMF:
+          next = arith::MaximumNumFOp::create(
+              builder, loc, acc, lane.getResult(), reduction.getFastmath());
+          break;
+        default:
+          llvm_unreachable("only selected floating-point max reductions");
+        }
+        scf::YieldOp::create(builder, loc, next);
+      }
+      reduction.replaceAllUsesWith(loop.getResult(0));
+      reduction.erase();
+    }
+  }
+  return success();
+}
+
 /// Converter-agnostic preparation the standard lowering expects to have run:
 /// linalg to loops (there is no linalg-to-LLVM lowering), strided-metadata
 /// expansion, memref expansion and vector-to-SCF.  None of them looks at
@@ -803,7 +909,8 @@ void prepareVectorOps(ModuleOp module, MLIRContext &context) {
 /// that still stands between the module and LLVM.
 LogicalResult convertToLLVM(ModuleOp module, MLIRContext &context,
                             const TileLoweringOptions &tileOptions,
-                            bool scalarF32OrderedReductions) {
+                            bool scalarF32OrderedReductions,
+                            bool scalarF32MaxReductions) {
   DataLayoutAnalysis dataLayoutAnalysis(module);
   LowerToLLVMOptions options(&context, dataLayoutAnalysis.getAtOrAbove(module));
   LLVMTypeConverter converter(&context, options, &dataLayoutAnalysis);
@@ -826,7 +933,7 @@ LogicalResult convertToLLVM(ModuleOp module, MLIRContext &context,
   patterns.add<DDRFrameConversion, DDRReleaseConversion>(converter, &context);
   patterns.add<DmaStartOpConversion>(converter, &context);
   patterns.add<DmaWaitOpConversion>(converter, &context);
-  if (scalarF32OrderedReductions)
+  if (scalarF32OrderedReductions || scalarF32MaxReductions)
     patterns.add<ScalarOrderedSnapshotLoadLowering,
                  ScalarOrderedSnapshotStoreLowering>(converter);
   // The tile patterns share this converter, this target and this pattern set;
@@ -879,6 +986,8 @@ struct BOSCAMELoweringOptions {
   bool requireFpgaContract = false;
   /// Opt-in FPGA workaround: ordered f32 reductions keep scalar accumulators.
   bool scalarF32OrderedReductions = false;
+  /// Opt-in FPGA workaround: f32 max reductions keep scalar accumulators.
+  bool scalarF32MaxReductions = false;
 };
 
 /// Policy transitions do not clobber RVV registers on the delivered NR target.
@@ -961,11 +1070,17 @@ LogicalResult runBOSCAMELowering(ModuleOp module, MLIRContext &context,
   if (options.scalarF32OrderedReductions &&
       failed(scalarizeF32OrderedReductions(module, /*rewrite=*/false)))
     return failure();
+  if (options.scalarF32MaxReductions &&
+      failed(scalarizeF32MaxReductions(module, /*rewrite=*/false)))
+    return failure();
   if (failed(runPreparationPipeline(module, context)))
     return failure();
   prepareVectorOps(module, context);
   if (options.scalarF32OrderedReductions &&
       failed(scalarizeF32OrderedReductions(module, /*rewrite=*/true)))
+    return failure();
+  if (options.scalarF32MaxReductions &&
+      failed(scalarizeF32MaxReductions(module, /*rewrite=*/true)))
     return failure();
   if (failed(buddy::boscame::lowering::emitCpuDdrPolicies(module)))
     return failure();
@@ -985,7 +1100,8 @@ LogicalResult runBOSCAMELowering(ModuleOp module, MLIRContext &context,
 
   // Stage 4: the unified BOSCAME / SPM / DMA / standard conversion.
   if (failed(convertToLLVM(module, context, tileOptions,
-                           options.scalarF32OrderedReductions)))
+                           options.scalarF32OrderedReductions,
+                           options.scalarF32MaxReductions)))
     return failure();
   reconcileCasts(module);
   return success();
@@ -1016,6 +1132,12 @@ struct LegalizeBOSCAMEForLLVMExport
                      "accumulator to sequential scalar loads/adds"),
       llvm::cl::init(false)};
 
+  Option<bool> scalarF32MaxReductions{
+      *this, "scalar-f32-max-reductions",
+      llvm::cl::desc("Lower fixed rank-one f32 maxnum/maximum/maximumnum "
+                     "reductions to scalar loads and matching comparisons"),
+      llvm::cl::init(false)};
+
   void getDependentDialects(DialectRegistry &registry) const override {
     registry
         .insert<BOSCAMEDialect, LLVM::LLVMDialect, affine::AffineDialect,
@@ -1028,6 +1150,7 @@ struct LegalizeBOSCAMEForLLVMExport
   void runOnOperation() override {
     BOSCAMELoweringOptions options;
     options.scalarF32OrderedReductions = scalarF32OrderedReductions;
+    options.scalarF32MaxReductions = scalarF32MaxReductions;
     if (failed(runBOSCAMELowering(getOperation(), getContext(), options)))
       signalPassFailure();
   }
@@ -1059,6 +1182,12 @@ struct LowerBOSCAMETileOps
                      "accumulator to sequential scalar loads/adds"),
       llvm::cl::init(false)};
 
+  Option<bool> scalarF32MaxReductions{
+      *this, "scalar-f32-max-reductions",
+      llvm::cl::desc("Lower fixed rank-one f32 maxnum/maximum/maximumnum "
+                     "reductions to scalar loads and matching comparisons"),
+      llvm::cl::init(false)};
+
   void getDependentDialects(DialectRegistry &registry) const override {
     registry
         .insert<BOSCAMEDialect, LLVM::LLVMDialect, affine::AffineDialect,
@@ -1072,6 +1201,7 @@ struct LowerBOSCAMETileOps
     BOSCAMELoweringOptions options;
     options.requireFpgaContract = true;
     options.scalarF32OrderedReductions = scalarF32OrderedReductions;
+    options.scalarF32MaxReductions = scalarF32MaxReductions;
     if (failed(runBOSCAMELowering(getOperation(), getContext(), options)))
       signalPassFailure();
   }
