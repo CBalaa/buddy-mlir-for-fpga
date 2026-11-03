@@ -244,6 +244,28 @@ extern bosc_ame_private_ddr_fail_fn bosc_ame_private_ddr_fail_hook;
 extern uint64_t bosc_ame_private_ddr_peak_bytes;
 extern uint64_t bosc_ame_private_ddr_acquires;
 extern uint64_t bosc_ame_private_ddr_releases;
+#ifndef BOSC_AME_PRIVATE_DDR_TRACE
+#define BOSC_AME_PRIVATE_DDR_TRACE 0
+#endif
+#if BOSC_AME_PRIVATE_DDR_TRACE
+/* Optional diagnostic ring, published before a terminal failure hook. Keep
+ * these control cells outside the PMP window whose cache policy changes. */
+#define BOSC_AME_PRIVATE_DDR_TRACE_EVENTS 64u
+struct bosc_ame_private_ddr_trace_event {
+  uint64_t op; /* 1 = acquire, 2 = release, 0x100 | failure reason */
+  uint64_t bytes;
+  uint64_t address;
+  uint64_t top_before;
+  uint64_t active_before;
+  uint64_t top_after;
+  uint64_t active_after;
+  uint64_t acquires;
+  uint64_t releases;
+};
+extern volatile struct bosc_ame_private_ddr_trace_event
+    bosc_ame_private_ddr_trace[BOSC_AME_PRIVATE_DDR_TRACE_EVENTS];
+extern volatile unsigned bosc_ame_private_ddr_trace_count;
+#endif
 uint64_t bosc_ame_private_ddr_acquire(uint64_t bytes);
 void bosc_ame_private_ddr_release(uint64_t address, uint64_t bytes);
 

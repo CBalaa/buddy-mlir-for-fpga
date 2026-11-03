@@ -337,6 +337,36 @@ uint64_t bosc_ame_private_ddr_peak_bytes;
 uint64_t bosc_ame_private_ddr_acquires;
 uint64_t bosc_ame_private_ddr_releases;
 
+#if BOSC_AME_PRIVATE_DDR_TRACE
+volatile struct bosc_ame_private_ddr_trace_event
+    bosc_ame_private_ddr_trace[BOSC_AME_PRIVATE_DDR_TRACE_EVENTS];
+volatile unsigned bosc_ame_private_ddr_trace_count;
+
+/* The ring, like allocator controls, requires a stable cache policy outside
+ * the operand window. Publish the count last so NH can inspect complete
+ * records after E6 stops, without E6 UART/progress delays. */
+static void bosc_ame_private_ddr_trace_record(uint64_t op, uint64_t bytes,
+                                              uint64_t address,
+                                              uintptr_t top_before,
+                                              uintptr_t active_before) {
+  unsigned count = bosc_ame_private_ddr_trace_count;
+  volatile struct bosc_ame_private_ddr_trace_event *event =
+      &bosc_ame_private_ddr_trace[count % BOSC_AME_PRIVATE_DDR_TRACE_EVENTS];
+  event->op = op;
+  event->bytes = bytes;
+  event->address = address;
+  event->top_before = top_before;
+  event->active_before = active_before;
+  event->top_after = bosc_ame_private_ddr_top;
+  event->active_after = bosc_ame_private_ddr_active;
+  event->acquires = bosc_ame_private_ddr_acquires;
+  event->releases = bosc_ame_private_ddr_releases;
+  BOSC_AME_DMA_FENCE();
+  bosc_ame_private_ddr_trace_count = count + 1u;
+  BOSC_AME_DMA_FENCE();
+}
+#endif
+
 static void bosc_ame_private_ddr_default_fail(uint32_t reason, uint64_t address,
                                               uint64_t bytes) {
   (void)reason;
@@ -349,6 +379,12 @@ bosc_ame_private_ddr_fail_fn bosc_ame_private_ddr_fail_hook =
 
 static void bosc_ame_private_ddr_fail(uint32_t reason, uintptr_t address,
                                       uint64_t bytes) {
+#if BOSC_AME_PRIVATE_DDR_TRACE
+  uintptr_t top = bosc_ame_private_ddr_top;
+  uintptr_t active = bosc_ame_private_ddr_active;
+  bosc_ame_private_ddr_trace_record(0x100u | reason, bytes, address, top,
+                                    active);
+#endif
   bosc_ame_private_ddr_fail_hook(reason, address, bytes);
   __builtin_unreachable();
 }
@@ -457,6 +493,10 @@ static int bosc_ame_private_ddr_window_valid(void) {
 
 uint64_t bosc_ame_private_ddr_acquire(uint64_t bytes) {
   uintptr_t owner = bosc_ame_private_ddr_enter(bytes);
+#if BOSC_AME_PRIVATE_DDR_TRACE
+  uintptr_t top_before = bosc_ame_private_ddr_top;
+  uintptr_t active_before = bosc_ame_private_ddr_active;
+#endif
   if (!bosc_ame_private_ddr_window_valid())
     bosc_ame_private_ddr_fail(BOSC_AME_PRIVATE_DDR_FAIL_WINDOW, 0u, bytes);
   uintptr_t start = BOSC_AME_PRIVATE_DDR_START;
@@ -488,12 +528,20 @@ uint64_t bosc_ame_private_ddr_acquire(uint64_t bytes) {
     bosc_ame_private_ddr_peak_bytes = live;
   ++bosc_ame_private_ddr_acquires;
   BOSC_AME_DMA_FENCE();
+#if BOSC_AME_PRIVATE_DDR_TRACE
+  bosc_ame_private_ddr_trace_record(1u, bytes, payload, top_before,
+                                    active_before);
+#endif
   bosc_ame_private_ddr_leave();
   return payload;
 }
 
 void bosc_ame_private_ddr_release(uint64_t address, uint64_t bytes) {
   uintptr_t owner = bosc_ame_private_ddr_enter(bytes);
+#if BOSC_AME_PRIVATE_DDR_TRACE
+  uintptr_t top_before = bosc_ame_private_ddr_top;
+  uintptr_t active_before = bosc_ame_private_ddr_active;
+#endif
   uintptr_t start = BOSC_AME_PRIVATE_DDR_START;
   uintptr_t end = BOSC_AME_PRIVATE_DDR_END;
   if (!bosc_ame_private_ddr_window_valid() ||
@@ -522,10 +570,12 @@ void bosc_ame_private_ddr_release(uint64_t address, uint64_t bytes) {
       bosc_ame_private_ddr_fail(BOSC_AME_PRIVATE_DDR_FAIL_GUARD, address,
                                 bytes);
   uintptr_t parent = header[4];
+  /* Finish all guard/parent loads before publishing allocator state. Stores
+   * must use the write policy, just as acquire's metadata stores do. */
+  BOSC_AME_DMA_SHARED_WRITES();
   bosc_ame_private_ddr_top = address - 64u;
   bosc_ame_private_ddr_active = parent;
   ++bosc_ame_private_ddr_releases;
-  BOSC_AME_DMA_SHARED_WRITES();
   header[0] = 0u;
   if (!parent) {
     bosc_ame_private_ddr_top = 0u;
@@ -535,5 +585,9 @@ void bosc_ame_private_ddr_release(uint64_t address, uint64_t bytes) {
     __atomic_store_n(&bosc_ame_private_ddr_owner, 0u, __ATOMIC_RELEASE);
 #endif
   }
+#if BOSC_AME_PRIVATE_DDR_TRACE
+  bosc_ame_private_ddr_trace_record(2u, bytes, address, top_before,
+                                    active_before);
+#endif
   bosc_ame_private_ddr_leave();
 }
