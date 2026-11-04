@@ -111,7 +111,9 @@
 #include "mlir/Dialect/SCF/Transforms/Patterns.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -120,6 +122,7 @@
 #include "llvm/ADT/STLExtras.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 
 using namespace mlir;
@@ -863,11 +866,214 @@ LogicalResult scalarizeF32MaxReductions(ModuleOp module, bool rewrite) {
   return success();
 }
 
+/// Batch only compiler-generated pure fills/copies. One vector holds at most
+/// 64 bytes; CPU DDR read/write transitions still bracket every real access.
+/// Matching the exact loop body excludes arithmetic, reductions and aliases.
+void vectorizeGeneratedMemoryTasks(ModuleOp module, MLIRContext &context) {
+  auto target = module->getAttrOfType<StringAttr>("bosc_ame.target");
+  if (!target || target.getValue() != "nr-fpga" ||
+      !module->hasAttr(buddy::boscame::lowering::kCpuDdrPolicy))
+    return;
+  SmallVector<scf::ExecuteRegionOp> regions;
+  module.walk([&](scf::ExecuteRegionOp op) {
+    auto task = op->getAttrOfType<DictionaryAttr>("contract.task");
+    auto kind = task ? task.getAs<StringAttr>("kind") : StringAttr();
+    if (kind &&
+        (kind.getValue() == "fill" || kind.getValue() == "memory-load" ||
+         kind.getValue() == "memory-store"))
+      regions.push_back(op);
+  });
+  for (scf::ExecuteRegionOp region : regions) {
+    if (!region.getRegion().hasOneBlock())
+      continue;
+    // Emission keeps loop-bound constants beside each loop. Accept only
+    // those constants and a single loop; never cross other computations.
+    auto onlyLoopAndConstants = [](Block &block) -> scf::ForOp {
+      scf::ForOp loop;
+      for (Operation &op : block.without_terminator()) {
+        if (isa<arith::ConstantOp>(op))
+          continue;
+        auto candidate = dyn_cast<scf::ForOp>(op);
+        if (!candidate || loop)
+          return {};
+        loop = candidate;
+      }
+      return loop;
+    };
+    Block &body = region.getRegion().front();
+    auto outer = onlyLoopAndConstants(body);
+    if (!outer || outer.getNumResults())
+      continue;
+    auto inner = onlyLoopAndConstants(*outer.getBody());
+    if (!inner || inner.getNumResults())
+      continue;
+    auto bound = [](Value value) -> std::optional<int64_t> {
+      APInt integer;
+      if (matchPattern(value, m_ConstantInt(&integer)))
+        return integer.getSExtValue();
+      return std::nullopt;
+    };
+    auto lo = bound(outer.getLowerBound()), hi = bound(outer.getUpperBound());
+    auto il = bound(inner.getLowerBound()), ih = bound(inner.getUpperBound());
+    auto os = bound(outer.getStep()), is = bound(inner.getStep());
+    if (!lo || !hi || !il || !ih || !os || !is || *lo != 0 || *il != 0 ||
+        *os != 1 || *is != 1 || *hi <= 0 || *ih <= 0)
+      continue;
+    SmallVector<Operation *> ops;
+    for (Operation &op : inner.getBody()->without_terminator())
+      ops.push_back(&op);
+    memref::LoadOp load;
+    memref::StoreOp store;
+    if (ops.size() == 1)
+      store = dyn_cast<memref::StoreOp>(ops[0]);
+    else if (ops.size() == 2) {
+      load = dyn_cast<memref::LoadOp>(ops[0]);
+      store = dyn_cast<memref::StoreOp>(ops[1]);
+    }
+    if (!store || (ops.size() == 2 && !load) ||
+        (load && store.getValue() != load.getResult()) ||
+        (!load && !store.getValue().getDefiningOp<arith::ConstantOp>()))
+      continue;
+    auto matches = [&](ValueRange indices) {
+      return indices.size() == 2 && indices[0] == outer.getInductionVar() &&
+             indices[1] == inner.getInductionVar();
+    };
+    if (!matches(store.getIndices()) || (load && !matches(load.getIndices())))
+      continue;
+    auto dest = store.getMemRefType();
+    auto source = load ? load.getMemRefType() : dest;
+    auto element = dest.getElementType();
+    if (source.getElementType() != element ||
+        !(element.isInteger(8) || element.isInteger(32) || element.isF32()))
+      continue;
+    SmallVector<int64_t> ds, ss;
+    int64_t offset;
+    if (failed(dest.getStridesAndOffset(ds, offset)) ||
+        failed(source.getStridesAndOffset(ss, offset)))
+      continue;
+    unsigned axis = ds[1] == 1 && ss[1] == 1 ? 1 : 0;
+    if (ds[axis] != 1 || ss[axis] != 1 ||
+        (load && store.getMemref() == load.getMemref()))
+      continue;
+    if (!dest.hasStaticShape() || !source.hasStaticShape() ||
+        *hi > dest.getDimSize(0) || *ih > dest.getDimSize(1) ||
+        *hi > source.getDimSize(0) || *ih > source.getDimSize(1))
+      continue;
+    // Different SSA values alone do not prove non-aliasing. Require the
+    // public disjoint ABI and one private frame plus one external argument.
+    auto root = [](Value value) {
+      while (auto view =
+                 dyn_cast_or_null<ViewLikeOpInterface>(value.getDefiningOp()))
+        value = view.getViewSource();
+      return value;
+    };
+    Value destRoot = root(store.getMemref());
+    bool destPrivate = isa_and_nonnull<DDRFrameOp>(destRoot.getDefiningOp());
+    if (load) {
+      Value sourceRoot = root(load.getMemref());
+      bool sourcePrivate =
+          isa_and_nonnull<DDRFrameOp>(sourceRoot.getDefiningOp());
+      auto abi = module->getAttrOfType<DictionaryAttr>("contract.abi");
+      auto disjoint = abi ? abi.getAs<BoolAttr>("args_disjoint") : BoolAttr();
+      auto externalArgument = [](Value value) {
+        auto arg = dyn_cast<BlockArgument>(value);
+        return arg && isa<func::FuncOp>(arg.getOwner()->getParentOp());
+      };
+      if (!disjoint || !disjoint.getValue() || sourceRoot == destRoot ||
+          !((sourcePrivate && externalArgument(destRoot)) ||
+            (destPrivate && externalArgument(sourceRoot))))
+        continue;
+    } else if (!destPrivate) {
+      continue;
+    }
+    // Loop-local descriptors need a more general dependence analysis.
+    if (auto def = store.getMemref().getDefiningOp();
+        def && outer->isProperAncestor(def))
+      continue;
+    if (load) {
+      if (auto def = load.getMemref().getDefiningOp();
+          def && outer->isProperAncestor(def))
+        continue;
+    }
+    int64_t contiguous = axis == 1 ? *ih : *hi;
+    int64_t rows = axis == 1 ? *hi : *ih;
+    if (rows > 1 && (ds[1 - axis] < contiguous || ss[1 - axis] < contiguous))
+      continue;
+    unsigned bytes = element.getIntOrFloatBitWidth() / 8;
+    int64_t lanes = std::min<int64_t>(64 / bytes, contiguous);
+    while (lanes > 1 && contiguous % lanes)
+      --lanes;
+    if (lanes < 2)
+      continue;
+    OpBuilder b(outer);
+    Location loc = outer.getLoc();
+    Value zero = arith::ConstantIndexOp::create(b, loc, 0);
+    Value rowEnd = arith::ConstantIndexOp::create(b, loc, rows);
+    Value colEnd = arith::ConstantIndexOp::create(b, loc, contiguous);
+    Value one = arith::ConstantIndexOp::create(b, loc, 1);
+    Value step = arith::ConstantIndexOp::create(b, loc, lanes);
+    auto row = scf::ForOp::create(b, loc, zero, rowEnd, one);
+    b.setInsertionPointToStart(row.getBody());
+    auto col = scf::ForOp::create(b, loc, zero, colEnd, step);
+    b.setInsertionPointToStart(col.getBody());
+    SmallVector<Value> indices =
+        axis == 1
+            ? SmallVector<Value>{row.getInductionVar(), col.getInductionVar()}
+            : SmallVector<Value>{col.getInductionVar(), row.getInductionVar()};
+    auto vt = VectorType::get({lanes}, element);
+    // vector.load/store require the last dimension to be contiguous. For a
+    // transposed view, transpose the memref descriptor and the indices too.
+    auto canonical = [&](Value value) -> Value {
+      if (axis == 1)
+        return value;
+      auto map =
+          AffineMap::getPermutationMap(ArrayRef<unsigned>{1, 0}, &context);
+      return memref::TransposeOp::create(b, loc, value,
+                                         AffineMapAttr::get(map));
+    };
+    if (axis == 0)
+      std::swap(indices[0], indices[1]);
+    Value fill;
+    if (!load) {
+      auto constant = store.getValue().getDefiningOp<arith::ConstantOp>();
+      fill = arith::ConstantOp::create(b, loc, constant.getValue());
+    }
+    Value value = load ? Value(vector::LoadOp::create(
+                             b, loc, vt, canonical(load.getMemref()), indices))
+                       : Value(vector::BroadcastOp::create(b, loc, vt, fill));
+    vector::StoreOp::create(b, loc, value, canonical(store.getMemref()),
+                            indices);
+    outer.erase();
+  }
+}
+
 /// Converter-agnostic preparation the standard lowering expects to have run:
 /// linalg to loops (there is no linalg-to-LLVM lowering), strided-metadata
 /// expansion, memref expansion and vector-to-SCF.  None of them looks at
 /// BOSCAME operations.
 LogicalResult runPreparationPipeline(ModuleOp module, MLIRContext &context) {
+  // The generic math-to-libm pass turns scalar abs into fabsf calls.  Opaque
+  // scalar loops (for example im2col's per-patch max reduction) do not pass
+  // through the pointwise planner, so preserve their exact sign-bit operation
+  // here as well.  This keeps NaN payloads, infinities and signed zero intact
+  // while avoiding a call and its register spills for each input element.
+  SmallVector<math::AbsFOp> scalarAbs;
+  module.walk([&](math::AbsFOp op) {
+    if (op.getType().isF32())
+      scalarAbs.push_back(op);
+  });
+  IRRewriter rewriter(&context);
+  for (math::AbsFOp op : scalarAbs) {
+    rewriter.setInsertionPoint(op);
+    auto bits = arith::BitcastOp::create(
+        rewriter, op.getLoc(), rewriter.getI32Type(), op.getOperand());
+    auto mask =
+        arith::ConstantIntOp::create(rewriter, op.getLoc(), 0x7fffffff, 32);
+    auto positive = arith::AndIOp::create(rewriter, op.getLoc(), bits, mask);
+    auto result = arith::BitcastOp::create(rewriter, op.getLoc(),
+                                           rewriter.getF32Type(), positive);
+    rewriter.replaceOp(op, result.getResult());
+  }
   PassManager pm(&context, PassManager::getAnyOpAnchorName(),
                  PassManager::Nesting::Implicit);
   pm.addPass(createConvertLinalgToLoopsPass());
@@ -1073,6 +1279,8 @@ LogicalResult runBOSCAMELowering(ModuleOp module, MLIRContext &context,
   if (options.scalarF32MaxReductions &&
       failed(scalarizeF32MaxReductions(module, /*rewrite=*/false)))
     return failure();
+  // Preserve emitted view roots for the private/external alias proof.
+  vectorizeGeneratedMemoryTasks(module, context);
   if (failed(runPreparationPipeline(module, context)))
     return failure();
   prepareVectorOps(module, context);
