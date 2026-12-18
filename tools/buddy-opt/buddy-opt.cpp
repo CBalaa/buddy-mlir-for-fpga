@@ -40,6 +40,7 @@
 #include "AME/Transform.h"
 #include "ARef/ARef.h"
 #include "Analysis/ARefGemm.h"
+#include "BDL/BDL.h"
 #include "BOSCAME/BOSCAMEDialect.h"
 #include "BOSCAME/BOSCAMEOps.h"
 #include "BOSCAME/Transform.h"
@@ -219,6 +220,7 @@ int main(int argc, char **argv) {
   buddy::contract::registerKernelContractPasses();
   buddy::aref::registerARefGemmPasses();
   buddy::aref::registerARefPasses();
+  buddy::bdl::registerBDLPasses();
 
   // Register Several Optimize Pass.
   mlir::buddy::registerMatMulVectorizationBLISPass();
@@ -281,6 +283,7 @@ int main(int argc, char **argv) {
   // clang-format off
   registry.insert<buddy::bud::BudDialect,
                   buddy::aref::ARefDialect,
+                  buddy::bdl::BDLDialect,
                   buddy::dip::DIPDialect,
                   buddy::dap::DAPDialect,
                   buddy::rvv::RVVDialect,

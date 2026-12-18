@@ -29,11 +29,13 @@ using namespace buddy;
 using namespace mlir;
 
 namespace buddy {
+void registerBDLToCTranslation();
 void registerBuddyToLLVMIRTranslation();
-}
+} // namespace buddy
 
 int main(int argc, char **argv) {
   mlir::registerAllTranslations();
+  buddy::registerBDLToCTranslation();
   buddy::registerBuddyToLLVMIRTranslation();
 
   return failed(mlir::mlirTranslateMain(argc, argv, "Buddy Translation Tool"));

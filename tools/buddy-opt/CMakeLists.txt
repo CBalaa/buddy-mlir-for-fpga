@@ -56,6 +56,7 @@ target_link_libraries(buddy-opt
   BuddyKernelContract
   BuddyARefGemm
   ConvertContractToARefPass
+  LowerARefToBDLPass
   LowerLinalgToGemminiPass
   LowerLinalgToIMEPass
   LinalgToXSAIAMEPass

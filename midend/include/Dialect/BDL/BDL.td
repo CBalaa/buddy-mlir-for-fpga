@@ -1,0 +1,61 @@
+//===- BDL.td - BDLv1-mini device operations ---------------*- tablegen -*-===//
+//
+// Licensed under the Apache License, Version 2.0. See LICENSE for details.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef BUDDY_DIALECT_BDL_TD
+#define BUDDY_DIALECT_BDL_TD
+
+include "mlir/IR/OpBase.td"
+
+def BDL_Dialect : Dialect {
+  let name = "bdl";
+  let cppNamespace = "::buddy::bdl";
+  let summary = "An E6 issue stream for BDLv1-mini";
+}
+
+def BDL_ProgramOp : Op<BDL_Dialect, "program",
+                          [SingleBlock, NoTerminator, IsolatedFromAbove]> {
+  let summary = "Execute a tile program in column-major tile order";
+  let arguments = (ins DictionaryAttr:$config);
+  let regions = (region SizedRegion<1>:$body);
+  let assemblyFormat = "$config attr-dict-with-keyword $body";
+}
+
+// Issues have implicit effects on device state and stay in program order.
+class BDL_Issue<string name, dag operands = (ins)> :
+    Op<BDL_Dialect, name, [HasParent<"ProgramOp">]> {
+  let arguments = operands;
+  let assemblyFormat = "prop-dict attr-dict";
+}
+
+def BDL_RepeatBeginOp : BDL_Issue<"repeat.begin", (ins I64Attr:$count)>;
+def BDL_RepeatEndOp : BDL_Issue<"repeat.end">;
+
+class BDL_Event<string name> : BDL_Issue<name, (ins I64Attr:$id)>;
+def BDL_EventBindOp : BDL_Event<"event.bind">;
+def BDL_EventWaitOp : BDL_Issue<"event.wait", (ins I64Attr:$id, I64Attr:$count,
+                                                      BoolAttr:$first)>;
+def BDL_EventClearOp : BDL_Event<"event.clear">;
+def BDL_EventAckOp : BDL_Event<"event.ack">;
+def BDL_EventUnbindOp : BDL_Event<"event.unbind">;
+def BDL_RVMArriveOp : BDL_Event<"rvm.arrive">;
+
+class BDL_DMA<string name> : BDL_Issue<name, (ins
+    I64Attr:$id, I64Attr:$desc, I64Attr:$addr, I64Attr:$panel,
+    StrAttr:$role, BoolAttr:$first)>;
+def BDL_DMALoadOp : BDL_DMA<"dma.load">;
+def BDL_DMAStoreOp : BDL_DMA<"dma.store">;
+
+def BDL_RVMConfigOp : BDL_Issue<"rvm.config">;
+class BDL_RVMMemory<string name> : BDL_Issue<name, (ins
+    I64Attr:$reg, I64Attr:$addr, I64Attr:$stride, StrAttr:$role)>;
+def BDL_RVMLoadOp : BDL_RVMMemory<"rvm.load">;
+def BDL_RVMStoreOp : BDL_RVMMemory<"rvm.store">;
+def BDL_RVMMMAOp : BDL_Issue<"rvm.mma", (ins
+    I64Attr:$reg, I64Attr:$lhs, I64Attr:$rhs)>;
+def BDL_RVVReluOp : BDL_Issue<"rvv.relu", (ins I64Attr:$addr, I64Attr:$count)>;
+def BDL_RVVFenceOp : BDL_Issue<"rvv.fence">;
+
+#endif
