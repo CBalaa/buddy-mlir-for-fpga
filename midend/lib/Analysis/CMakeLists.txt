@@ -32,3 +32,20 @@ add_mlir_library(BuddyBOSCAMEAnalysis
   MLIRLinalgDialect
   MLIRSideEffectInterfaces
 )
+
+add_mlir_library(BuddyARefGemm
+  ARefGemm.cpp
+  ARefGrid.cpp
+  ARefGridHost.cpp
+  PARTIAL_SOURCES_INTENDED
+  DEPENDS MLIRARefIncGen
+  LINK_LIBS PUBLIC
+  BuddyARef
+  BuddyKernelContract
+  MLIRArithDialect
+  MLIRFuncDialect
+  MLIRLinalgDialect
+  MLIRMemRefDialect
+  MLIRSCFDialect
+  MLIRPass
+)
