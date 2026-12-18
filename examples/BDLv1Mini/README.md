@@ -1,0 +1,32 @@
+# BDLv1-mini INT8 GEMM 示例
+
+从仓库根目录运行。构建依赖、镜像选项和完整产物清单见 [后端说明](../../docs/BDLv1Mini/README.md)。
+
+```bash
+ninja -C build buddy-opt buddy-translate
+ex=examples/BDLv1Mini
+python3 "$ex/tools/bdl.py" "$ex/gemm/relu.mlir" --check-passes --check-c -o build/bdl-relu
+python3 "$ex/tools/inspect_plan.py" build/bdl-relu/plan.json --html build/bdl-relu/plan.html
+```
+
+| 输入 | M × N × K | 观察点 |
+| --- | --- | --- |
+| [gemm.mlir](gemm/gemm.mlir) | 32 × 32 × 512 | 普通 `linalg.matmul`，B 为 [K,N]，原地累加 C |
+| [panels.mlir](gemm/panels.mlir) | 32 × 32 × 768 | 已分块 K 循环，B 为 K 连续视图，第三个面板复写槽 0 |
+| [zero.mlir](gemm/zero.mlir) | 17 × 19 × 33 | 零初值和三维尾块 |
+| [transpose.mlir](gemm/transpose.mlir) | 17 × 19 × 33 | `memref.transpose` 视图，输入存为 [N,K] |
+| [relu.mlir](gemm/relu.mlir) | 65 × 19 × 257 | 独立 C 和 D、B 常驻、INT32 回绕后执行 RVV ReLU |
+| [matmul128.contract.mlir](../../tests/KernelContract/Inputs/matmul128.contract.mlir) | 128 × 1024 × 128 | 从现有 Contract 网格恢复 GEMM |
+| [kernel.contract.mlir](../../tests/KernelContract/Inputs/kernel.contract.mlir) | 196 × 768 × 768 | 运行原始 PID 分支，验证 M 尾块和重建结果 |
+
+也可从尺寸生成普通 MLIR。尺寸顺序固定为 M、N、K，`--layout` 可取 `kn`、`nk`、`strided`，`--initial` 可取 `zero`、`inplace`、`separate`。当指定文件时，这些语义从文件读取。
+
+```bash
+python3 "$ex/tools/bdl.py" --shape 512 512 512 --layout nk --initial separate \
+  --relu --check-c -o build/bdl-512
+for mode in serial double-buffer merge-ab-drain; do
+  python3 "$ex/tools/bdl.py" "$ex/gemm/panels.mlir" --mode "$mode" -o "build/bdl-$mode"
+done
+```
+
+在 [开发者指南](../../docs/BDLv1Mini/Development.md) 中查看如何调参和执行回归。需要 ELF 和 BIN 时，按 [设备说明](../../docs/BDLv1Mini/Device.md) 增加 `--reference`，加 `--check-bin` 可在主机回放到 UART 自检完成。

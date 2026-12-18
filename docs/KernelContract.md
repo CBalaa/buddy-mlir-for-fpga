@@ -725,3 +725,13 @@ callback; an `origin_id` on a synthetic transfer does not complete incomplete
 retained lineage. Only Buddy interprets `generated_by="planner-staging"`.
 Verified incomplete graphs keep their limitations; verification is not planner
 acceptance.
+
+## 11. Optional ARef consumer
+
+The [BDLv1-mini backend](BDLv1Mini/README.md) accepts a verified static
+signed INT8 GEMM or a provably equivalent program grid. Its
+[ARef conversion](BDLv1Mini/ARef.md) checks the actual accesses and reduction,
+preserves source origins, and can expand the tasks back into synchronous
+buffer IR for v1 verification. Device addresses, register assignments and
+event protocols belong to the downstream [BDL plan](BDLv1Mini/Plan.md).
+The v1 schema and the BOSCAME entry path remain unchanged.
