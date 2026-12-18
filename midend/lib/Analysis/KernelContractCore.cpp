@@ -349,10 +349,17 @@ static std::optional<ByteDescriptor> byteDescriptor(Value value) {
   return descriptor;
 }
 
+// Frontends supply these attributes. IntegerAttr::getInt asserts for
+// signed/unsigned types and for values that do not fit a signed i64.
+static std::optional<int64_t> integer(IntegerAttr attr) {
+  if (!attr || !attr.getType().isSignlessIntOrIndex() ||
+      !attr.getValue().isSignedIntN(64))
+    return std::nullopt;
+  return attr.getInt();
+}
+
 static std::optional<int64_t> integer(DictionaryAttr dict, StringRef key) {
-  if (auto attr = dict ? dict.getAs<IntegerAttr>(key) : IntegerAttr())
-    return attr.getInt();
-  return std::nullopt;
+  return integer(dict ? dict.getAs<IntegerAttr>(key) : IntegerAttr());
 }
 
 static bool boolean(DictionaryAttr dict, StringRef key, bool fallback = false) {
@@ -396,7 +403,7 @@ static LogicalResult checkRepresentation(ModuleOp module, bool planned) {
       return module.emitOpError("kernel contract V2: ABI must be a dictionary");
     if (Attribute alignment = abi.get("args_aligned_bytes")) {
       auto value = dyn_cast<IntegerAttr>(alignment);
-      if (!value || value.getInt() <= 0)
+      if (integer(value).value_or(0) <= 0)
         return module.emitOpError(
             "kernel contract V2: ABI alignment must be a positive integer");
     }
@@ -447,7 +454,7 @@ static LogicalResult checkRepresentation(ModuleOp module, bool planned) {
               "V14", "target attributes are forbidden in the neutral contract");
         if (key == "origin_id" || key.ends_with("_origin_id")) {
           auto id = dyn_cast<IntegerAttr>(attr.getValue());
-          if (!id || id.getInt() < 0)
+          if (integer(id).value_or(-1) < 0)
             return fail("V12", "origin IDs must be nonnegative integers");
         }
         if (key.ends_with("_origin_ids")) {
@@ -498,8 +505,7 @@ static LogicalResult checkRepresentation(ModuleOp module, bool planned) {
       Attribute memorySpace;
       if (auto memref = dyn_cast<BaseMemRefType>(type))
         memorySpace = memref.getMemorySpace();
-      if (memorySpace && (!isa<IntegerAttr>(memorySpace) ||
-                          cast<IntegerAttr>(memorySpace).getInt() != 0))
+      if (memorySpace && integer(dyn_cast<IntegerAttr>(memorySpace)) != 0)
         return fail(
             "V3/V14",
             "target memory spaces are forbidden in the neutral contract");
@@ -1462,9 +1468,16 @@ LogicalResult FunctionContract::processLoop(scf::ForOp loop, int64_t parent,
     else if (isa<scf::ForOp, scf::IfOp>(op) || !passive(op))
       modeledBody = false;
   });
-  auto lower = getConstantIntValue(loop.getLowerBound());
-  auto upper = getConstantIntValue(loop.getUpperBound());
-  auto step = getConstantIntValue(loop.getStep());
+  // A wider loop bound is legal SCF, but may not have an i64 trip count.
+  auto bound = [](Value value) -> std::optional<int64_t> {
+    auto constant = getConstantAPIntValue(value);
+    if (!constant || !constant->first.isSignedIntN(64))
+      return std::nullopt;
+    return constant->first.getSExtValue();
+  };
+  auto lower = bound(loop.getLowerBound());
+  auto upper = bound(loop.getUpperBound());
+  auto step = bound(loop.getStep());
   int64_t distance = 0, trips = 0;
   bool supported = modeledBody && carries.size() == 1 && lower && upper &&
                    step && *step > 0 && *upper > *lower &&
@@ -1735,11 +1748,11 @@ LogicalResult FunctionContract::checkDeclaredGraph() {
     Attribute attr = function.getArgAttr(index, "contract.value_id");
     if (!attr)
       continue;
-    auto id = dyn_cast<IntegerAttr>(attr);
+    auto id = integer(dyn_cast<IntegerAttr>(attr));
     if (!id || !isa<BaseMemRefType>(argument.getType()))
       return fail(function, "V7",
                   "only memref arguments define integer entry versions");
-    if (failed(define(function, id.getInt())))
+    if (failed(define(function, *id)))
       return failure();
   }
   LogicalResult valid = success();
@@ -2242,12 +2255,12 @@ LogicalResult FunctionContract::run() {
                     "ordinary scalar arguments do not define content versions");
       continue;
     }
-    auto old =
-        function.getArgAttrOfType<IntegerAttr>(index, "contract.value_id");
+    auto old = integer(
+        function.getArgAttrOfType<IntegerAttr>(index, "contract.value_id"));
     if (!annotate && !old)
       return fail(function, "V7",
                   "memref argument requires an entry content version");
-    int64_t value = annotate ? nextValue : old.getInt();
+    int64_t value = annotate ? nextValue : *old;
     if (failed(registerValue(function, value, argument)))
       return failure();
     environment.versions[argument] = value;
@@ -2283,7 +2296,7 @@ LogicalResult checkKernelContractVersions(ModuleOp module) {
           .walk([](Operation *op) -> WalkResult {
             if (Attribute attr = op->getAttr("contract.version")) {
               auto version = dyn_cast<IntegerAttr>(attr);
-              if (!isa<ModuleOp>(op) || !version || version.getInt() != 1) {
+              if (!isa<ModuleOp>(op) || integer(version) != 1) {
                 op->emitOpError("kernel contract V1: unsupported existing "
                                 "contract.version");
                 return WalkResult::interrupt();
@@ -2293,7 +2306,7 @@ LogicalResult checkKernelContractVersions(ModuleOp module) {
               auto graph = dyn_cast<DictionaryAttr>(attr);
               auto version =
                   graph ? graph.getAs<IntegerAttr>("version") : IntegerAttr();
-              if (!version || version.getInt() != 1) {
+              if (integer(version) != 1) {
                 op->emitOpError(
                     "kernel contract V18: unsupported existing graph version");
                 return WalkResult::interrupt();
@@ -2335,7 +2348,7 @@ static LogicalResult verify(ModuleOp module, bool planned,
       failed(checkRepresentation(module, planned)))
     return failure();
   auto version = module->getAttrOfType<IntegerAttr>("contract.version");
-  if (!version || version.getInt() != 1)
+  if (integer(version) != 1)
     return module.emitOpError(
         "kernel contract V1: supported contract.version = 1 is required");
   if (!module->getAttrOfType<StringAttr>("contract.producer"))

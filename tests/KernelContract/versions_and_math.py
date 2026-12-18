@@ -43,7 +43,14 @@ def reject(source, rule):
     assert rule in result.stderr, result.stderr
 
 
-for version in ("2 : i32", '"1"', "1.0 : f64", "0 : i64"):
+for version in (
+    "2 : i32",
+    '"1"',
+    "1.0 : f64",
+    "0 : i64",
+    "1 : ui32",
+    "18446744073709551617 : i128",
+):
     reject(f"module attributes {{contract.version = {version}}} {{}}", "V1")
 for version in ("2 : i32", '"1"', "1.0 : f64"):
     reject(
@@ -54,6 +61,28 @@ reject(
     "module {func.func @f() attributes {contract.compute_graph = {}} {return}}",
     "V18",
 )
+for invalid in ("64 : ui64", "18446744073709551616 : i128"):
+    reject(
+        f"module attributes {{contract.abi = {{args_aligned_bytes = {invalid}}}}} {{}}",
+        "V2",
+    )
+    reject(
+        f'module {{func.func @f(%i: index {{contract.program = {{axis = {invalid}, role = "program_id"}}}}) {{return}}}}',
+        "V10",
+    )
+# SCF permits wider legal bounds than the Contract trip-count representation.
+wide = run(
+    """func.func @wide() {
+      %zero = arith.constant 0 : i128
+      %one = arith.constant 1 : i128
+      %upper = arith.constant 18446744073709551616 : i128
+      scf.for %i = %zero to %upper step %one : i128 {}
+      return
+    }""",
+    "--kernel-contract-annotate",
+    "--kernel-contract-verify",
+)
+assert wide.returncode == 0 and "complete = false" in wide.stdout, wide.stderr
 for width in ("i32", "i64"):
     result = run(
         f"module attributes {{contract.version = 1 : {width}}} {{func.func @f() {{return}}}}",
