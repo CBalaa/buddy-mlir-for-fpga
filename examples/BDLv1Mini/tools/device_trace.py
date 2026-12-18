@@ -1,0 +1,301 @@
+# Licensed under the Apache License, Version 2.0. See LICENSE for details.
+"""Compare the scalar control flow of bdl_program with its BDL issue plan.
+
+GNU objdump decodes RV64 integer instructions (including compressed forms).
+Custom instructions are read directly from the instruction words. Only the
+scalar subset needed to calculate accelerator operands is interpreted. DMA
+data, matrix arithmetic and queue behavior are checked by simulator.py.
+"""
+
+import re
+from itertools import zip_longest
+
+REGISTERS = [
+    "zero",
+    "ra",
+    "sp",
+    "gp",
+    "tp",
+    "t0",
+    "t1",
+    "t2",
+    "s0",
+    "s1",
+    "a0",
+    "a1",
+    "a2",
+    "a3",
+    "a4",
+    "a5",
+    "a6",
+    "a7",
+    "s2",
+    "s3",
+    "s4",
+    "s5",
+    "s6",
+    "s7",
+    "s8",
+    "s9",
+    "s10",
+    "s11",
+    "t3",
+    "t4",
+    "t5",
+    "t6",
+]
+MASK = (1 << 64) - 1
+
+
+def _issue(word, regs):
+    """Keep literal instruction fields, resolving only integer registers."""
+    opcode = word & 127
+    src = (word >> 15) & 31
+    if opcode == 0x2B:
+        func = word >> 25
+        if func in (0x54, 0x56):  # matrix memory address and row stride
+            return word & ~0x1FF8000, regs[src], regs[(word >> 20) & 31]
+        if func in (0x51, 0x6B):  # type and tile configuration
+            return word & ~0xF8000, regs[src]
+    if opcode in (0x0B, 7, 0x27):  # DMA, Event, vector memory
+        return word & ~0xF8000, regs[src]
+    if opcode == 0x57 and (word >> 12) & 7 == 7:  # vsetvli
+        dst = (word >> 7) & 31
+        if not src or not dst or regs[src] is None:
+            raise ValueError("invalid vsetvli register")
+        avl = regs[src]
+        regs[dst] = min(avl, 8)  # e32/m1, VLEN=256, AVL a multiple of 8
+        return word & ~0xF8F80, avl
+    return (word,)
+
+
+def _signed(value, width=64):
+    sign = 1 << (width - 1)
+    return ((value & (2 * sign - 1)) ^ sign) - sign
+
+
+def _parse(body):
+    code = {}
+    pattern = r"^[ \t]*([0-9a-f]+):\s+([0-9a-f]{4,8})\s+(\S+)([^\n]*)"
+    for addr, bits, op, operands in re.findall(pattern, body, re.M):
+        pc, word = int(addr, 16), int(bits, 16)
+        fields = operands.split("#")[0].split()
+        args = fields[0].split(",") if fields else []
+        code[pc] = (pc + len(bits) // 2, word, op, args)
+    return code
+
+
+def _execute(body):
+    code = _parse(body)
+    if not code:
+        raise ValueError("empty disassembly for bdl_program")
+    regs = [None] * 32
+    regs[0], regs[2] = 0, 0x4000
+    stack = {}
+    pc = min(code)
+    gap = 0
+
+    def read(name):
+        value = regs[REGISTERS.index(name)]
+        if value is None:
+            raise ValueError(f"uninitialized scalar {name} at 0x{pc:x}")
+        return value
+
+    while True:
+        if pc not in code:
+            raise ValueError(f"branch outside bdl_program to 0x{pc:x}")
+        gap += 1
+        if gap > len(code) + 1:
+            raise ValueError("scalar loop made no progress")
+        following, word, op, args = code[pc]
+        if word & 127 in (0x0B, 0x2B, 7, 0x27, 0x57, 0x73, 0x0F):
+            yield pc, _issue(word, regs)
+            gap = 0
+        elif op == "ret":
+            if regs[2] != 0x4000:
+                raise ValueError("unbalanced stack")
+            return
+        elif op == "j":
+            following = int(args[0], 16)
+        elif op in ("bne", "beq", "bnez", "beqz"):
+            rhs = 0 if op.endswith("z") else read(args[1])
+            if (read(args[0]) == rhs) == op.startswith("beq"):
+                following = int(args[-1], 16)
+        elif op in ("sd", "ld", "sw", "lw", "lwu"):
+            match = re.fullmatch(r"(-?\d+)\(sp\)", args[1])
+            if not match:
+                raise ValueError("non-stack scalar memory in bdl_program")
+            offset = read("sp") + int(match[1])
+            width = 8 if op.endswith("d") else 4
+            if not read("sp") <= offset <= 0x4000 - width or offset % width:
+                raise ValueError("scalar access outside aligned stack frame")
+            reg = REGISTERS.index(args[0])
+            if op.startswith("s"):
+                stack[offset] = width, regs[reg]
+            else:
+                if offset not in stack or stack[offset][0] != width:
+                    raise ValueError("uninitialized scalar stack slot")
+                value = stack[offset][1]
+                if value is not None and op == "lw":
+                    value = _signed(value, 32) & MASK
+                if value is not None and op == "lwu":
+                    value &= 0xFFFFFFFF
+                regs[reg] = value
+        elif op != "nop":
+            if not args or args[0] not in REGISTERS:
+                raise ValueError(f"unsupported scalar instruction {op}")
+            rd = REGISTERS.index(args[0])
+            if op == "li":
+                value = int(args[1], 0)
+            elif op == "lui":
+                value = _signed(int(args[1], 0) << 12, 32)
+            elif op in ("mv", "sext.w", "neg"):
+                value = read(args[1]) * (-1 if op == "neg" else 1)
+            elif len(args) == 3:
+                lhs = read(args[1])
+                rhs = read(args[2]) if args[2] in REGISTERS else int(args[2], 0)
+                if op in ("add", "addi", "addw", "addiw"):
+                    value = lhs + rhs
+                elif op in ("sub", "subw"):
+                    value = lhs - rhs
+                elif op in ("mul", "mulw"):
+                    value = lhs * rhs
+                elif op in ("and", "andi"):
+                    value = lhs & rhs
+                elif op in ("or", "ori"):
+                    value = lhs | rhs
+                elif op in ("xor", "xori"):
+                    value = lhs ^ rhs
+                elif op in ("slli", "slliw"):
+                    value = lhs << rhs
+                elif op == "srli":
+                    value = lhs >> rhs
+                else:
+                    raise ValueError(f"unsupported scalar instruction {op}")
+            else:
+                raise ValueError(f"unsupported scalar instruction {op}")
+            if op.endswith("w"):
+                value = _signed(value, 32)
+            if rd:
+                regs[rd] = value & MASK
+        pc = following
+
+
+def _expand(program):
+    start = None
+    for i, insn in enumerate(program):
+        if insn["op"] == "repeat.begin":
+            if start is not None or insn["count"] < 1:
+                raise ValueError("invalid BDL repeat.begin")
+            start, count = i + 1, insn["count"]
+        elif insn["op"] == "repeat.end":
+            if start is None or start == i:
+                raise ValueError("invalid BDL repeat.end")
+            for pair in range(count):
+                for issue in program[start:i]:
+                    yield issue, pair * 2
+            start = None
+        elif start is None:
+            yield insn, 0
+    if start is not None:
+        raise ValueError("unterminated BDL repeat.begin")
+
+
+def _expected(plan):
+    tm, tn, tk = plan["tm"], plan["tn"], plan["tk"]
+    mt = (plan["m"] + tm - 1) // tm
+    nt = (plan["n"] + tn - 1) // tn
+    panels = (plan["k"] + tk - 1) // tk
+    rows = (mt * tm * panels, nt * tn * panels, mt * tm * nt, mt * tm * nt)
+    if not mt or not nt:
+        return
+
+    for n in range(nt):
+        for m in range(mt):
+            for insn, offset in _expand(plan["program"]):
+                op, eid = insn["op"], insn["id"]
+                if op == "rvm.config":
+                    yield 0xD640002B, 0
+                    yield 0xD600002B, 16
+                    yield 0xD620002B, 16
+                    yield 0xD610002B, 32
+                    for reg in range(8):
+                        yield 0xA230002B | (reg << 7), 0x40000008
+                    for reg in range(8, 16):
+                        yield 0xA210002B | (reg << 7), 0x40000020
+                elif op in ("rvm.load", "rvm.store"):
+                    rd = insn["reg"] + (16 if insn["role"] == "B" else 0)
+                    base = 0xA800002B if op == "rvm.load" else 0xAC00002B
+                    yield base | (rd << 7), insn["addr"], insn["stride"]
+                elif op == "rvm.mma":
+                    yield (
+                        0x9400002B
+                        | (insn["reg"] << 7)
+                        | (insn["lhs"] << 15)
+                        | (insn["rhs"] << 20),
+                    )
+                elif op in ("dma.load", "dma.store"):
+                    if insn["first"] and m:
+                        continue
+                    desc = insn["desc"]
+                    p = insn["panel"] + offset
+                    row = (
+                        (m * panels + p) * tm
+                        if desc == 0
+                        else (n * panels + p) * tn
+                        if desc == 1
+                        else (m * nt + n) * tm
+                    )
+                    z, y = divmod(row, 4096) if rows[desc] > 65536 else (0, row)
+                    h = tn if desc == 1 else tm
+                    w = tk if desc < 2 else tn
+                    yield 0x0060000B, insn["addr"]
+                    yield 0x0030000B, (h << 16) | w
+                    yield 0x0080000B, y << 16
+                    yield 0x0090000B, z
+                    yield 0x1800000B | (eid << 20), 0
+                    yield (
+                        0x0CB0000B,
+                        0x1004 | (desc << 4) | (0x8001 if desc == 3 else 0),
+                    )
+                elif op in ("event.bind", "event.unbind"):
+                    yield (
+                        0x100B | (eid << 24),
+                        0x4100 if op == "event.bind" else 0,
+                    )
+                elif op == "event.wait":
+                    yield (
+                        0x0020300B | (eid << 22),
+                        insn["count"] - int(insn["first"] and m > 0),
+                    )
+                elif op == "event.clear":
+                    yield 0x0030300B | (eid << 22), 0
+                elif op == "event.ack":
+                    yield (0x81102073,)
+                elif op == "rvm.arrive":
+                    yield 0x0010300B | (eid << 22), 0
+                elif op == "rvv.relu":
+                    for idx in range(0, insn["count"], 8):
+                        yield 0x0D007057, insn["count"] - idx
+                        yield 0x02006407, insn["addr"] + idx * 4
+                        yield (0x1E804457,)
+                        yield 0x02006427, insn["addr"] + idx * 4
+                elif op == "rvv.fence":
+                    yield (0x0FF0000F,)
+                else:
+                    raise ValueError(f"unexpected BDL opcode {op}")
+
+
+def verify_trace(body, plan):
+    """Check the full stream, including loop backedges and resident guards."""
+    count = 0
+    for count, (expected, emitted) in enumerate(
+        zip_longest(_expected(plan), _execute(body)), 1
+    ):
+        pc, actual = emitted or (None, None)
+        if actual != expected:
+            location = f"0x{pc:x}" if pc is not None else "return"
+            raise ValueError(
+                f"device issue #{count} at {location}: expected {expected}, got {actual}"
+            )
+    return count

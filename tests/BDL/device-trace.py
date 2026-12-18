@@ -1,0 +1,101 @@
+# RUN: %PYTHON %s
+#
+# Licensed under the Apache License, Version 2.0. See LICENSE for details.
+"""Check resolved operands and control flow with a small RV64 issue loop."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[2] / "examples/BDLv1Mini/tools")
+)
+from device_trace import verify_trace
+
+# Two iterations over M. Both visit the same static issue sites. Only
+# replaying the backedge can detect the wrong row coordinate on iteration 2.
+TRACE = """
+ 1010c: 10010537 lui a0,0x10010
+ 10110: 001005b7 lui a1,0x100
+ 10114: 0205859b addiw a1,a1,32
+ 10118: 6605 lui a2,0x1
+ 1011a: 2611 addiw a2,a2,4
+ 1011c: 4681 li a3,0
+ 1011e: 4705 li a4,1
+ 10120: 4789 li a5,2
+ 10122: 02000293 li t0,32
+ 10126: 0065000b .insn 4,0x0065000b
+ 1012a: 0035800b .insn 4,0x0035800b
+ 1012e: 01469313 slli t1,a3,0x14
+ 10132: 0083000b .insn 4,0x0083000b
+ 10136: 0090000b .insn 4,0x0090000b
+ 1013a: 1800000b .insn 4,0x1800000b
+ 1013e: 0cb6000b .insn 4,0x0cb6000b
+ 10142: 0027300b .insn 4,0x0027300b
+ 10146: a855002b .insn 4,0xa855002b
+ 1014a: 0685 addi a3,a3,1
+ 1014c: fcf69de3 bne a3,a5,10126 <bdl_program+0x1a>
+ 10150: 8082 ret
+"""
+PLAN = {
+    "m": 32,
+    "n": 16,
+    "k": 32,
+    "tm": 16,
+    "tn": 16,
+    "tk": 32,
+    "program": [
+        {
+            "op": "dma.load",
+            "id": 0,
+            "first": False,
+            "desc": 0,
+            "panel": 0,
+            "addr": 0x10010000,
+        },
+        {"op": "event.wait", "id": 0, "first": False, "count": 1},
+        {
+            "op": "rvm.load",
+            "id": 0,
+            "reg": 0,
+            "role": "A",
+            "addr": 0x10010000,
+            "stride": 32,
+        },
+    ],
+}
+assert verify_trace(TRACE, PLAN) == 16
+for before, after, position in (
+    ("10010537 lui a0,0x10010", "10020537 lui a0,0x10020", 1),
+    ("0205859b addiw a1,a1,32", "0405859b addiw a1,a1,64", 2),
+    ("2611 addiw a2,a2,4", "2651 addiw a2,a2,20", 6),
+    ("4705 li a4,1", "4709 li a4,2", 7),
+    ("02000293 li t0,32", "04000293 li t0,64", 8),
+    ("4789 li a5,2", "4785 li a5,1", 9),
+    ("01469313 slli t1,a3,0x14", "01569313 slli t1,a3,0x15", 11),
+    ("4789 li a5,2", "478d li a5,3", 17),
+):
+    try:
+        verify_trace(TRACE.replace(before, after), PLAN)
+    except ValueError as error:
+        assert f"issue #{position} " in str(error), error
+    else:
+        raise AssertionError(f"accepted {before} -> {after}")
+
+# Unknown scalar mnemonics must not silently execute as their common prefix.
+for body, program, message in (
+    (
+        TRACE.replace("01469313 slli t1,a3,0x14", "02a69333 mulh t1,a3,a0"),
+        PLAN["program"],
+        "unsupported scalar instruction mulh",
+    ),
+    ("", PLAN["program"], "empty disassembly"),
+    (TRACE, [{"op": "repeat.end"}], "invalid BDL repeat.end"),
+    (TRACE, [{"op": "repeat.begin", "count": 0}], "invalid BDL repeat.begin"),
+    (TRACE, [{"op": "repeat.begin", "count": 1}], "unterminated BDL"),
+):
+    try:
+        verify_trace(body, dict(PLAN, program=program))
+    except ValueError as error:
+        assert message in str(error), error
+    else:
+        raise AssertionError(f"expected {message}")

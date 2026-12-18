@@ -1,0 +1,109 @@
+//===- bdl.h - Single-hart BDLv1-mini issue primitives -----------*- C -*-===//
+//
+// Licensed under the Apache License, Version 2.0. See LICENSE for details.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef BUDDY_BDL_H
+#define BUDDY_BDL_H
+
+#include "dma.h"
+#include <stdint.h>
+
+#include "tiles.h"
+
+static inline void bdl_fence(void) {
+  __asm__ volatile("fence iorw, iorw" ::: "memory");
+}
+
+// Ztt v0.7. The encoded x numbers in matrix fields denote matrix
+// registers, independent of integer register allocation. The compiler
+// allocates scalar address and stride operands in the usual way.
+static inline __attribute__((always_inline)) void bdl_config(void) {
+  __asm__ volatile(".insn 4, 0xd640002b\n\t"
+                   ".insn r 0x2b, 0, 0x6b, x0, %0, x0\n\t"
+                   ".insn r 0x2b, 0, 0x6b, x0, %0, x2\n\t"
+                   ".insn r 0x2b, 0, 0x6b, x0, %1, x1\n\t"
+                   ".irp reg,0,1,2,3,4,5,6,7\n\t"
+                   ".insn r 0x2b, 0, 0x51, x\\reg, %2, x3\n\t"
+                   ".endr\n\t"
+                   ".irp reg,8,9,10,11,12,13,14,15\n\t"
+                   ".insn r 0x2b, 0, 0x51, x\\reg, %3, x1\n\t"
+                   ".endr" ::"r"(16),
+                   "r"(32), "r"(0x40000008), "r"(0x40000020)
+                   : "memory");
+}
+
+#define BDL_MEMORY(op, reg, address, stride)                                   \
+  __asm__ volatile(".insn r 0x2b, 0, " #op ", x%0, %1, %2" ::"i"(reg),         \
+                   "r"((uintptr_t)(address)), "r"((uintptr_t)(stride))         \
+                   : "memory")
+#define bdl_mload_a(reg, address, stride) BDL_MEMORY(0x54, reg, address, stride)
+// B role occupies bit 11 of the instruction, bit 4 of the rd field.
+#define bdl_mload_b(reg, address, stride)                                      \
+  BDL_MEMORY(0x54, (16 + (reg)), address, stride)
+#define bdl_mload_c(acc, address, stride) BDL_MEMORY(0x54, acc, address, stride)
+#define bdl_mstore(acc, address, stride) BDL_MEMORY(0x56, acc, address, stride)
+#define bdl_mma(acc, a, b)                                                     \
+  __asm__ volatile(".insn r 0x2b, 0, 0x4a, x%0, x%1, x%2" ::"i"(acc), "i"(a),  \
+                   "i"(b)                                                      \
+                   : "memory")
+
+// Event consumer is RVM0 (bit 8, valid bit 14). Preserve the sequence
+// m.wfe, m.clear, ordered CSR access, unbind from the reference runtime.
+// Reading 0x811 orders operations. Its value is not a completion flag.
+#define BDL_WRITE(form, imm, value)                                            \
+  __asm__ volatile(".insn i 0x0b, " #form                                      \
+                   ", x0, %0, %1" ::"r"((uintptr_t)(value)),                   \
+                   "i"(imm)                                                    \
+                   : "memory")
+#define BDL_ZERO(form, imm)                                                    \
+  __asm__ volatile(".insn i 0x0b, " #form ", x0, x0, %0"                       \
+                   :                                                           \
+                   : "i"(imm)                                                  \
+                   : "memory")
+#define bdl_bind(id) BDL_WRITE(1, 16 * (id), 0x4100)
+#define bdl_m_arrive(id) BDL_ZERO(3, 4 * (id) + 1)
+#define bdl_wait(id, count) BDL_WRITE(3, 4 * (id) + 2, count)
+#define bdl_clear(id) BDL_ZERO(3, 4 * (id) + 3)
+#define bdl_ack(id) __asm__ volatile("csrr x0, 0x811" ::: "memory")
+#define bdl_unbind(id) BDL_ZERO(1, 16 * (id))
+
+// E_ARRIVE configures the *next* same-hart launch. Keep them adjacent
+// and use immutable descriptors, so overlap never rewrites an in-flight
+// descriptor. The event channel field is a hint, not a queue selection.
+#define BDL_DMA(dir, desc, id, spm, row, rows, height, width)                  \
+  do {                                                                         \
+    const uint32_t exec = DMA_EXEC_PACK(                                       \
+        dir, DMA_MODE_DESC, desc, 1, DMA_EV_MODE_LOCAL, DMA_EV_ROLE_PRODUCER,  \
+        (dir) == DMA_DIR_LOAD ? DMA_EV_CH0 : DMA_EV_CH1, 0, 0);                \
+    BDL_WRITE(0, DMA_SPM_ADDR_L, spm);                                         \
+    BDL_WRITE(0, DMA_BOXDIM_L, ((height) << 16) | (width));                    \
+    BDL_WRITE(0, DMA_COOR_L, BDL_COORD_ROW(row, rows) << 16);                  \
+    BDL_WRITE(0, DMA_COOR_M, BDL_COORD_SLICE(row, rows));                      \
+    __asm__ volatile(                                                          \
+        ".insn i 0x0b, 0, x0, x0, %0\n\t"                                      \
+        ".insn i 0x0b, 0, x0, %1, %2" ::"i"((DMA_OP_E_ARRIVE << 6) | (id)),    \
+        "r"(exec), "i"((DMA_OP_LAUNCH << 6) | DMA_EXEC)                        \
+        : "memory");                                                           \
+  } while (0)
+
+// Only one vector group is live. The following explicit bdl_fence()
+// orders RVV stores before the DMA submit. No v.wfe drain is assumed.
+static inline __attribute__((always_inline)) void bdl_relu(uintptr_t spm,
+                                                           uintptr_t count) {
+  while (count) {
+    uintptr_t vl;
+    __asm__ volatile("vsetvli %0, %1, e32, m1, ta, ma\n\t"
+                     "vle32.v v8, (%2)\n\t"
+                     "vmax.vx v8, v8, zero\n\t"
+                     "vse32.v v8, (%2)"
+                     : "=&r"(vl)
+                     : "r"(count), "r"(spm)
+                     : "memory", "v8");
+    spm += 4 * vl;
+    count -= vl;
+  }
+}
+
+#endif
