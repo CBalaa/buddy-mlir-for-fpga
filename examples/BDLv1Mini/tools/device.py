@@ -2,6 +2,7 @@
 """Build and inspect a standalone BDLv1-mini E6 self-test image."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -11,7 +12,7 @@ import subprocess
 import tempfile
 import zipfile
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from device_trace import verify_trace
@@ -42,20 +43,58 @@ HEADERS = (
 )
 
 
+PATCH15_HOST = "layouts/256/patch14-host-page.bin"
+PATCH15_HOST_SHA = (
+    "1232785cae9535f59a4eb5e8a5bf42618e44376fa1c63563c75b1c94718c2c43"
+)
+
+
 def _runtime(source, temp):
-    if source.is_dir():
-        if all((source / name).is_file() for name in SOURCES + HEADERS):
-            return source
-        raise ValueError(f"incomplete reference sources at {source}")
-    with zipfile.ZipFile(source) as archive:
-        missing = set(SOURCES + HEADERS) - set(archive.namelist())
-        if missing:
-            raise ValueError(f"reference ZIP missing {sorted(missing)}")
+    # Copy only the shared runtime. Never execute package build scripts or
+    # modify an extracted source tree. The Patch15 ZIP uses a nested layout.
+    is_dir = source.is_dir()
+    with nullcontext(source) if is_dir else zipfile.ZipFile(source) as archive:
+        root = archive if is_dir else zipfile.Path(archive)
+        patch15 = (root / PATCH15_HOST).is_file()
         for name in SOURCES + HEADERS:
+            member = name
+            if patch15:
+                member = "layouts/256/kernel/" + name.removeprefix("source/")
+            if not (root / member).is_file():
+                raise ValueError(f"missing reference source: {member}")
             dest = temp / name
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(archive.read(name))
-    return temp
+            dest.write_bytes((root / member).read_bytes())
+        if not patch15:
+            return None
+        host = (root / PATCH15_HOST).read_bytes()
+    if hashlib.sha256(host).hexdigest() != PATCH15_HOST_SHA:
+        raise ValueError("unrecognized Patch15 Host boot page")
+    # Patch15 pins the local SPM window. Preserve the vendor page tables
+    # and rebase the generated memory operands in the HAL.
+    text = (temp / "source/layout.h").read_text()
+    if (
+        "#define BANK0 0x00a00000" not in text
+        or "#define PAGE_DDR 0x80030000" not in text
+    ):
+        raise ValueError("unexpected Patch15 paging layout")
+    # Keep ELF and BIN identical at the Host reset vector. The linker
+    # rejects overlap with device code, BSS or page tables.
+    script = temp / "source/link.ld"
+    text = script.read_text()
+    marker = ".pagetables 0x80030000"
+    if text.count(marker) != 1:
+        raise ValueError("unexpected Patch15 linker layout")
+    script.write_text(
+        text.replace(
+            marker, ".host 0x80020000 : { KEEP(*(.host)) }\n    " + marker
+        )
+    )
+    (temp / "host.bin").write_bytes(host)
+    (temp / "host.S").write_text(
+        '.section .host,"ax",@progbits\n.incbin "ref/host.bin"\n'
+    )
+    return host
 
 
 def selftest_config(kernel):
@@ -221,7 +260,15 @@ def inspect_dump(dump: str, kernel: str) -> dict:
             elif form == 0 and imm == 0xCB:
                 counts["dma_launch"] += 1
             elif form == 1 and imm % 16 == 0 and imm < 1024:
-                record(("bind" if rs1 else "unbind", imm // 16))
+                if not rs1:
+                    raise ValueError("Event control requires rs1 != x0")
+                # bdl_unbind emits li rs1,0 (addi or c.li) immediately
+                # before the control write. Dynamic replay checks the value.
+                zero = i and code[i - 1][0] in (
+                    (rs1 << 7) | 0x13,
+                    (rs1 << 7) | 0x4001,
+                )
+                record(("unbind" if zero else "bind", imm // 16))
             elif form == 3 and imm < 256:
                 kind = ("inquire", "arrive", "wait", "clear")[imm & 3]
                 if bool(rs1) != (kind == "wait"):
@@ -323,7 +370,29 @@ def bin_interpreter(enabled):
         yield exe
 
 
-def check_bin(exe, image, plan):
+DEFAULT_UART_CLOCK = 20_275_200
+BAUD = 115_200
+
+
+def uart_divisor(clock_hz):
+    divisor, remainder = divmod(clock_hz, 16 * BAUD)
+    if remainder or not 1 <= divisor <= 0xFFFF:
+        raise ValueError(
+            "UART clock must yield a 16-bit integer divisor for 115200 baud"
+        )
+    return divisor
+
+
+def add_uart_option(parser):
+    parser.add_argument(
+        "--uart-clock-hz",
+        type=int,
+        default=None,
+        help="UART clock in Hz (default: 18432000 for Patch15, 20275200 otherwise)",
+    )
+
+
+def check_bin(exe, image, plan, clock_hz=DEFAULT_UART_CLOCK):
     # The interpreter sees only the binary. Check counts independently
     # against the compiler's chosen decomposition, including B residency.
     report = json.loads(subprocess.check_output([exe, image], text=True))
@@ -335,6 +404,7 @@ def check_bin(exe, image, plan):
     expected = {
         "matched": plan["m"] * plan["n"],
         "guards": True,
+        "uart_divisor": uart_divisor(clock_hz),
         "mma": plan["stats"]["mma"],
         "dma": tiles * (2 + panels) + b_loads,
         "rvv": tiles * plan["tm"] * plan["tn"] // 8 if plan["relu"] else 0,
@@ -347,14 +417,26 @@ def check_bin(exe, image, plan):
     return report
 
 
-def build(out: Path, source: Path, *, static_only=False, replay=None) -> dict:
+def build(
+    out: Path,
+    source: Path,
+    *,
+    static_only=False,
+    replay=None,
+    uart_clock_hz=None,
+) -> dict:
     """Cross-compile kernel.c with a ZIP or extracted reference package."""
     out, source = Path(out).resolve(), Path(source).resolve()
     kernel = (out / "kernel.c").read_text()
     config = selftest_config(kernel)
     with tempfile.TemporaryDirectory(prefix="buddy-bdl-") as work:
         temp = Path(work)
-        ref = _runtime(source, temp / "ref")
+        ref = temp / "ref"
+        host = _runtime(source, ref)
+        if uart_clock_hz is None:
+            uart_clock_hz = 18_432_000 if host else DEFAULT_UART_CLOCK
+        uart_divisor(uart_clock_hz)
+        spm_base = 0xA00000 if host else 0x10000000
         opts = [
             # Keep deterministic assembler object names in the ELF symbol
             # table. All intermediates stay inside this private build tree.
@@ -384,12 +466,13 @@ def build(out: Path, source: Path, *, static_only=False, replay=None) -> dict:
             f"-I{out}",
             f"-I{ref}/vendor/platform",
             f"-I{ref}/vendor/dma",
-            # The package's paging.S includes the original layout.h and
-            # only uses its fixed PAGE_DDR and PAGE_SATP definitions.
+            # Supply the vendor layout macros needed by paging.S. The
+            # actual GEMM dimensions come from the generated kernel.c.
+            *(["-DBDL_PATCH15"] if host else []),
             "-DSCALE_INT8",
             "-DSCALE_N=512",
-            "-DRA_CLOCK_HZ=20275200",
-            "-DRA_BAUD=115200",
+            f"-DRA_CLOCK_HZ={uart_clock_hz}ULL",
+            f"-DRA_BAUD={BAUD}",
         ]
         subprocess.run(
             [
@@ -401,6 +484,7 @@ def build(out: Path, source: Path, *, static_only=False, replay=None) -> dict:
                 "kernel.elf",
                 RUNTIME / "selftest.c",
                 *(ref / name for name in SOURCES),
+                *([ref / "host.S"] if host else []),
                 "-lgcc",
             ],
             cwd=temp,
@@ -429,21 +513,28 @@ def build(out: Path, source: Path, *, static_only=False, replay=None) -> dict:
                 raise ValueError(
                     "kernel.c dimensions or ABI differ from plan.json"
                 )
-            traced = verify_trace(_program(dump), plan)
+            traced = verify_trace(_program(dump), plan, spm_base=spm_base)
         subprocess.run(
             [PREFIX + "objcopy", "-O", "binary", "kernel.elf", "kernel.bin"],
             cwd=temp,
             check=True,
         )
+        if host and (temp / "kernel.bin").read_bytes()[0x20000:0x21000] != host:
+            raise ValueError("missing Patch15 Host boot page")
         replay_result = None
         if replay is not None:
             if plan is None:
                 raise ValueError("BIN replay needs a dynamically checked plan")
-            replay_result = check_bin(replay, temp / "kernel.bin", plan)
+            replay_result = check_bin(
+                replay, temp / "kernel.bin", plan, uart_clock_hz
+            )
         for name in ("kernel.elf", "kernel.bin", "kernel.dump"):
             shutil.copyfile(temp / name, out / name)
     return {
         "march": MARCH,
+        "host_page_sha256": PATCH15_HOST_SHA if host else None,
+        "uart_clock_hz": uart_clock_hz,
+        "spm_base": spm_base,
         "entry": "0x80000000",
         "bin_bytes": (out / "kernel.bin").stat().st_size,
         "static_instructions": counts,
@@ -469,9 +560,16 @@ if __name__ == "__main__":
         action="store_true",
         help="skip scalar control flow replay on unsupported toolchains",
     )
+    add_uart_option(parser)
     args = parser.parse_args()
     print(
         json.dumps(
-            build(args.out, args.source, static_only=args.static_only), indent=2
+            build(
+                args.out,
+                args.source,
+                static_only=args.static_only,
+                uart_clock_hz=args.uart_clock_hz,
+            ),
+            indent=2,
         )
     )

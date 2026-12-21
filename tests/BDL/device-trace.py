@@ -64,6 +64,14 @@ PLAN = {
     ],
 }
 assert verify_trace(TRACE, PLAN) == 16
+local = TRACE.replace("10010537 lui a0,0x10010", "00a10537 lui a0,0xa10")
+assert verify_trace(local, PLAN, spm_base=0xA00000) == 16
+try:
+    verify_trace(TRACE, PLAN, spm_base=0xA00000)
+except ValueError as error:
+    assert "issue #1 " in str(error), error
+else:
+    raise AssertionError("stale engine address accepted")
 for before, after, position in (
     ("10010537 lui a0,0x10010", "10020537 lui a0,0x10020", 1),
     ("0205859b addiw a1,a1,32", "0405859b addiw a1,a1,64", 2),

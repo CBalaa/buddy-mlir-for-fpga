@@ -369,6 +369,7 @@ def parse_args():
         action="store_true",
         help="interpret the RV64 BIN from startup to UART (requires --reference)",
     )
+    device.add_uart_option(parser)
     args = parser.parse_args()
     if args.check_bin and not args.reference:
         parser.error("--check-bin requires --reference")
@@ -426,7 +427,10 @@ def compile_kernel(args):
         if args.reference:
             with device.bin_interpreter(args.check_bin) as exe:
                 result["device"] = device.build(
-                    pipeline.out, args.reference, replay=exe
+                    pipeline.out,
+                    args.reference,
+                    replay=exe,
+                    uart_clock_hz=args.uart_clock_hz,
                 )
         result["options"] = {
             **options,

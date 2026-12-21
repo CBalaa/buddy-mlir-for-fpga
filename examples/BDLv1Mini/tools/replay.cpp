@@ -22,9 +22,11 @@
 
 namespace {
 using Word = uint64_t;
-constexpr Word DDR = 0x80000000, SPM = 0x10000000;
+constexpr Word DDR = 0x80000000;
+Word spmBase = 0x10000000;
 constexpr Word APB = 0xc00000, UART = 0x50000;
-constexpr Word PageTables = DDR + 0x20000, ImageSize = 0x22400;
+constexpr Word TextEnd = DDR + 0x20000;
+Word pageTables = TextEnd;
 constexpr unsigned NoEvent = 64;
 
 // Run one isolated, little-endian machine per invocation. Keep 256 MiB of DDR
@@ -35,6 +37,7 @@ Word pc = DDR, nextPC, x[32], csr[4096], steps, mmaCount, dmaCount, rvvCount;
 uint32_t insn;
 std::string uart;
 bool baudLatch, frozen, vectorStores;
+unsigned uartDivisor, divisorBytes;
 enum class Phase { Free, Bound, Waited, Cleared, Acknowledged };
 struct Event {
   Phase phase;
@@ -117,9 +120,15 @@ void store(Word address, unsigned bytes, Word value) {
   if (address >= UART && address < UART + 0x20) {
     if (address == UART + 12)
       baudLatch = value & 0x80;
-    if (address == UART && baudLatch)
-      require(value == 11, "unexpected UART clock divisor");
+    if (baudLatch && (address == UART || address == UART + 4)) {
+      require(value <= 255, "invalid UART divisor byte");
+      unsigned byte = (address - UART) / 4;
+      unsigned shift = 8 * byte;
+      uartDivisor = (uartDivisor & ~(255u << shift)) | (value << shift);
+      divisorBytes |= 1u << byte;
+    }
     if (address == UART && !baudLatch) {
+      require(divisorBytes == 3 && uartDivisor, "missing UART clock divisor");
       require(uart.size() < 512 &&
                   (value == 10 || value == 13 || (value >= 32 && value < 127)),
               "invalid UART output");
@@ -137,8 +146,8 @@ void store(Word address, unsigned bytes, Word value) {
 // Engine accesses use the firmware's Sv39 page tables. The baseline maps
 // both its shared DDR and SPM identically and sets A and D in each leaf.
 void checkMapping(Word address, bool write) {
-  require(csr[0x180] == (Word{8} << 60 | PageTables >> 12), "unexpected satp");
-  Word root = PageTables;
+  require(csr[0x180] == (Word{8} << 60 | pageTables >> 12), "unexpected satp");
+  Word root = pageTables;
   for (int level = 2; level >= 0; --level) {
     unsigned shift = 12 + 9 * level;
     Word pte = load(root + 8 * bits(address, shift, 9), 8);
@@ -155,16 +164,17 @@ void checkMapping(Word address, bool write) {
 }
 
 uint8_t *local(Word address, unsigned bytes, bool write) {
-  require(port(0xc1000c) == 1 && port(0xc10010) == SPM && !port(0xc10014) &&
-              port(0xc10018) == SPM + sizeof(spm) - 1 && !port(0xc1001c),
+  require(port(0xc1000c) == (spmBase == 0xa00000 ? 3u : 1u) &&
+              port(0xc10010) == spmBase && !port(0xc10014) &&
+              port(0xc10018) == spmBase + sizeof(spm) - 1 && !port(0xc1001c),
           "bad SPM window");
-  require(bytes && bytes <= sizeof(spm) && address >= SPM &&
-              address <= SPM + sizeof(spm) - bytes && address % 32 == 0 &&
+  require(bytes && bytes <= sizeof(spm) && address >= spmBase &&
+              address <= spmBase + sizeof(spm) - bytes && address % 32 == 0 &&
               bytes % 32 == 0,
           "bad SPM address or alignment");
   checkMapping(address, write);
   frozen = true;
-  return spm + (address - SPM);
+  return spm + (address - spmBase);
 }
 
 // Decode the actual 512 bits written through APB by the linked DMA driver.
@@ -226,7 +236,8 @@ void launch(Word cmd) {
   ++dmaCount;
 }
 
-void custom(unsigned form, unsigned rd, Word value, unsigned imm) {
+void custom(unsigned form, unsigned rd, unsigned rs1, unsigned imm) {
+  Word value = x[rs1];
   if (form == 0) {
     unsigned cmd = imm >> 6, id = imm & 63;
     require(rd == 0 || cmd == 1, "invalid DMA destination");
@@ -249,6 +260,7 @@ void custom(unsigned form, unsigned rd, Word value, unsigned imm) {
   require(!rd && id < NoEvent, "invalid Event ID or destination");
   Event &event = events[id];
   if (form == 1 && imm % 16 == 0) {
+    require(rs1, "Event control requires rs1 != x0");
     if (value == 0x4100 && event.phase == Phase::Free)
       event.phase = Phase::Bound;
     else if (!value && event.phase == Phase::Acknowledged)
@@ -630,7 +642,7 @@ void execute() {
     vectorStores = false;
     break;
   case 0x0b:
-    custom(f, rd, a, insn >> 20);
+    custom(f, rd, rs1, insn >> 20);
     break;
   case 0x2b:
     require(!f, "bad Ztt instruction");
@@ -646,12 +658,60 @@ void execute() {
   }
 }
 
-// Accept the two UART lines of the self-test exactly. Discard the value
+// Replay the Patch15 Host stub through its parking loop. Start with
+// poisoned boot registers so an omitted write cannot release the device.
+void bootHost(Word limit) {
+  constexpr Word base = DDR + 0x20000;
+  for (Word offset : {0, 12, 16, 20})
+    port(APB + offset) = ~uint32_t{0};
+  pc = base;
+  for (;;) {
+    require(pc >= base && pc < base + 4096 && !(pc & 3), "invalid Host PC");
+    require(steps++ < limit && steps <= 1024, "Host boot timeout");
+    insn = load(pc, 4);
+    if (insn == 0x6f) // jal x0, 0 after release
+      break;
+    nextPC = pc + 4;
+    execute();
+    x[0] = 0;
+    pc = nextPC;
+  }
+  require(!port(APB) && !port(APB + 12) && port(APB + 16) == DDR &&
+              !port(APB + 20),
+          "invalid Host device release");
+  // The Device has its own register file and CSRs.
+  std::memset(x, 0, sizeof(x));
+  std::memset(csr, 0, sizeof(csr));
+  pc = DDR;
+}
+
+// Validate the self-test UART protocol. Discard the value
 // formatted from the synthetic cycle CSR, including when the result is empty.
 Word checkUART() {
-  constexpr std::string_view Prefix = "BDL BOOT\r\nBDL PASS matched=";
+  constexpr std::string_view Boot = "BDL BOOT\r\n";
+  constexpr std::string_view Prefix = "BDL PASS matched=";
   constexpr std::string_view Suffix = " guards=pass cycles=0x";
   std::string_view text(uart);
+  require(text.substr(0, Boot.size()) == Boot, "missing UART PASS or BOOT");
+  text.remove_prefix(Boot.size());
+  if (text.substr(0, 6) == "guard ") {
+    for (unsigned i = 0; i < 8; ++i) {
+      auto prefix = "guard " + std::to_string(i) + " ";
+      require(text.substr(0, prefix.size()) == prefix,
+              "unexpected guard order");
+      text.remove_prefix(prefix.size());
+      for (auto delimiter : {std::string_view(" "), std::string_view("\r\n")}) {
+        require(text.size() >= 16 &&
+                    text.substr(0, 16).find_first_not_of("0123456789abcdef") ==
+                        std::string_view::npos &&
+                    text.substr(16, delimiter.size()) == delimiter,
+                "invalid guard trace");
+        text.remove_prefix(16 + delimiter.size());
+      }
+    }
+    require(text.substr(0, 8) == "verify\r\n", "missing verify stage");
+    text.remove_prefix(8);
+  }
   require(text.substr(0, Prefix.size()) == Prefix, "missing UART PASS");
   text.remove_prefix(Prefix.size());
   uint32_t count;
@@ -680,21 +740,29 @@ int main(int argc, char **argv) {
   uint16_t endian = 1;
   require(*reinterpret_cast<unsigned char *>(&endian) == 1,
           "requires a little-endian host");
-  std::ifstream image(argv[1], std::ios::binary);
-  require(image && image.read(reinterpret_cast<char *>(ddr), ImageSize) &&
-              image.peek() == std::ifstream::traits_type::eof(),
-          "expected the reference 0x22400-byte self-test BIN");
+  std::ifstream image(argv[1], std::ios::binary | std::ios::ate);
+  auto size = image.tellg();
+  require(size == 0x22400 || size == 0x32400,
+          "expected the reference 0x22400-byte or Patch15 0x32400-byte "
+          "self-test BIN");
+  require(image.seekg(0).read(reinterpret_cast<char *>(ddr), size).good(),
+          "cannot read image");
+  if (size == 0x32400) {
+    pageTables = DDR + 0x30000;
+    spmBase = 0xa00000;
+    bootHost(limit);
+  }
 
   // Poison prior view and bypass state to require explicit initialization.
   csr[0x802] = csr[0x803] = dmaReg[14] = 1;
   for (;;) {
     require(steps < limit, "step limit reached before WFI");
     ++steps;
-    require(!(pc & 1) && pc >= DDR && pc < PageTables, "invalid PC");
+    require(!(pc & 1) && pc >= DDR && pc < TextEnd, "invalid PC");
     std::memcpy(&insn, ddr + (pc - DDR), 4);
     bool shortForm = (insn & 3) != 3;
     nextPC = pc + (shortForm ? 2 : 4);
-    require(nextPC <= PageTables, "instruction crosses image text boundary");
+    require(nextPC <= TextEnd, "instruction crosses image text boundary");
     if (pendingDMA < NoEvent)
       require((insn & 0xfff07fff) == 0x0cb0000b, "missing DMA launch");
     if (insn == 0x10500073)
@@ -716,6 +784,6 @@ int main(int argc, char **argv) {
   require((matched != 0) == (dmaCount != 0), "inconsistent UART match count");
   std::printf("{\"matched\":%" PRIu64 ",\"guards\":true,\"mma\":%" PRIu64
               ",\"dma\":%" PRIu64 ",\"rvv\":%" PRIu64 ",\"steps\":%" PRIu64
-              "}\n",
-              matched, mmaCount, dmaCount, rvvCount, steps);
+              ",\"uart_divisor\":%u}\n",
+              matched, mmaCount, dmaCount, rvvCount, steps, uartDivisor);
 }

@@ -201,7 +201,8 @@ def _expand(program):
         raise ValueError("unterminated BDL repeat.begin")
 
 
-def _expected(plan):
+def _expected(plan, spm_base=0x10000000):
+    delta = spm_base - 0x10000000
     tm, tn, tk = plan["tm"], plan["tn"], plan["tk"]
     mt = (plan["m"] + tm - 1) // tm
     nt = (plan["n"] + tn - 1) // tn
@@ -226,7 +227,7 @@ def _expected(plan):
                 elif op in ("rvm.load", "rvm.store"):
                     rd = insn["reg"] + (16 if insn["role"] == "B" else 0)
                     base = 0xA800002B if op == "rvm.load" else 0xAC00002B
-                    yield base | (rd << 7), insn["addr"], insn["stride"]
+                    yield base | (rd << 7), insn["addr"] + delta, insn["stride"]
                 elif op == "rvm.mma":
                     yield (
                         0x9400002B
@@ -249,7 +250,7 @@ def _expected(plan):
                     z, y = divmod(row, 4096) if rows[desc] > 65536 else (0, row)
                     h = tn if desc == 1 else tm
                     w = tk if desc < 2 else tn
-                    yield 0x0060000B, insn["addr"]
+                    yield 0x0060000B, insn["addr"] + delta
                     yield 0x0030000B, (h << 16) | w
                     yield 0x0080000B, y << 16
                     yield 0x0090000B, z
@@ -277,20 +278,20 @@ def _expected(plan):
                 elif op == "rvv.relu":
                     for idx in range(0, insn["count"], 8):
                         yield 0x0D007057, insn["count"] - idx
-                        yield 0x02006407, insn["addr"] + idx * 4
+                        yield 0x02006407, insn["addr"] + delta + idx * 4
                         yield (0x1E804457,)
-                        yield 0x02006427, insn["addr"] + idx * 4
+                        yield 0x02006427, insn["addr"] + delta + idx * 4
                 elif op == "rvv.fence":
                     yield (0x0FF0000F,)
                 else:
                     raise ValueError(f"unexpected BDL opcode {op}")
 
 
-def verify_trace(body, plan):
+def verify_trace(body, plan, *, spm_base=0x10000000):
     """Check the full stream, including loop backedges and resident guards."""
     count = 0
     for count, (expected, emitted) in enumerate(
-        zip_longest(_expected(plan), _execute(body)), 1
+        zip_longest(_expected(plan, spm_base), _execute(body)), 1
     ):
         pc, actual = emitted or (None, None)
         if actual != expected:

@@ -82,7 +82,7 @@ static void setup_board(void) {
   PMP(3, RA_SYSCTRL_BASE, RA_SYSCTRL_SIZE);
   PMP(4, RA_CLIC_BASE, RA_CLIC_SIZE);
   PMP(5, RA_SPM_BASE, RA_SPM_SIZE);
-  PMP(6, RA_SPM_ENGINE_BASE, RA_SPM_ENGINE_SIZE);
+  PMP(6, BDL_SPM_BASE, RA_SPM_ENGINE_SIZE);
   PMP(7, RA_DDR_BASE, 1UL << 28);
 #undef PMP
   __asm__ volatile(
@@ -92,24 +92,25 @@ static void setup_board(void) {
   uart_init();
   uart_puts("BDL BOOT\n");
 
-  // Keep the manual's CPU window separate from the engine TLB mapping.
-  _Static_assert(RA_SPM_ENGINE_BASE == 0x10000000 &&
-                     RA_SPM_ENGINE_SIZE == 262144,
-                 "BDL planner and paging.S require a 256 KiB engine window");
+  // Match paging.S and all emitted engine accesses.
+  _Static_assert(
+      (BDL_SPM_BASE == RA_SPM_BASE || BDL_SPM_BASE == RA_SPM_ENGINE_BASE) &&
+          RA_SPM_ENGINE_SIZE == 262144,
+      "BDL planner and paging.S require a 256 KiB engine window");
   volatile uint32_t *spm = (volatile uint32_t *)RA_SPM_APB_BASE;
   // Manual §7.1. The first data request freezes the address window. A
   // warm restart may already have our window, but cannot rewrite it.
   if (!(spm[0] & 1)) {
-    spm[3] = 0;
-    spm[4] = RA_SPM_ENGINE_BASE;
+    spm[3] = BDL_SPM_CTRL & ~1u;
+    spm[4] = BDL_SPM_BASE;
     spm[5] = 0;
-    spm[6] = RA_SPM_ENGINE_BASE + RA_SPM_ENGINE_SIZE - 1;
+    spm[6] = BDL_SPM_BASE + RA_SPM_ENGINE_SIZE - 1;
     spm[7] = 0;
-    spm[3] = 1;
+    spm[3] = BDL_SPM_CTRL;
     bdl_fence();
   }
-  if (spm[3] != 1 || spm[4] != RA_SPM_ENGINE_BASE || spm[5] ||
-      spm[6] != RA_SPM_ENGINE_BASE + RA_SPM_ENGINE_SIZE - 1 || spm[7] ||
+  if ((spm[3] & 3) != BDL_SPM_CTRL || spm[4] != BDL_SPM_BASE || spm[5] ||
+      spm[6] != BDL_SPM_BASE + RA_SPM_ENGINE_SIZE - 1 || spm[7] ||
       (spm[0] & 0xe))
     fail(4);
   if (scale_configure_pages())

@@ -143,7 +143,10 @@ def run_case(item):
                 data["generated_c"] = bdl.check_generated_c(pipeline.out, plan)
             if args.reference:
                 data["device"] = device.build(
-                    pipeline.out, args.reference, replay=args.replay
+                    pipeline.out,
+                    args.reference,
+                    replay=args.replay,
+                    uart_clock_hz=args.uart_clock_hz,
                 )
             data["artifacts"] = {
                 name: bdl.digest(pipeline.out / name)
@@ -215,6 +218,7 @@ def main():
         action="store_true",
         help="interpret the RV64 BIN from startup to UART (requires --reference)",
     )
+    device.add_uart_option(parser)
     args = parser.parse_args()
     if args.check_bin and not args.reference:
         parser.error("--check-bin requires --reference")

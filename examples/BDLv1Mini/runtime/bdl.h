@@ -12,6 +12,19 @@
 
 #include "tiles.h"
 
+// The target plan numbers bytes from the legacy engine window. Patch15
+// maps the same four banks at their local addresses for every engine.
+#ifdef BDL_PATCH15
+#define BDL_SPM_BASE 0x00a00000UL
+#define BDL_SPM_CTRL 3u
+#else
+#define BDL_SPM_BASE 0x10000000UL
+#define BDL_SPM_CTRL 1u
+#endif
+static inline uintptr_t bdl_spm(uintptr_t address) {
+  return address - 0x10000000UL + BDL_SPM_BASE;
+}
+
 static inline void bdl_fence(void) {
   __asm__ volatile("fence iorw, iorw" ::: "memory");
 }
@@ -36,7 +49,7 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
 
 #define BDL_MEMORY(op, reg, address, stride)                                   \
   __asm__ volatile(".insn r 0x2b, 0, " #op ", x%0, %1, %2" ::"i"(reg),         \
-                   "r"((uintptr_t)(address)), "r"((uintptr_t)(stride))         \
+                   "r"(bdl_spm(address)), "r"((uintptr_t)(stride))             \
                    : "memory")
 #define bdl_mload_a(reg, address, stride) BDL_MEMORY(0x54, reg, address, stride)
 // B role occupies bit 11 of the instruction, bit 4 of the rd field.
@@ -67,7 +80,16 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
 #define bdl_wait(id, count) BDL_WRITE(3, 4 * (id) + 2, count)
 #define bdl_clear(id) BDL_ZERO(3, 4 * (id) + 3)
 #define bdl_ack(id) __asm__ volatile("csrr x0, 0x811" ::: "memory")
-#define bdl_unbind(id) BDL_ZERO(1, 16 * (id))
+// Event control writes require a real GPR even when writing zero.
+// Encoding rs1=x0 traps on Patch15. Keep both instructions together.
+#define bdl_unbind(id)                                                         \
+  do {                                                                         \
+    uintptr_t zeroReg;                                                         \
+    __asm__ volatile("li %0, 0\n\t.insn i 0x0b, 1, x0, %0, %1"                 \
+                     : "=r"(zeroReg)                                           \
+                     : "i"(16 * (id))                                          \
+                     : "memory");                                              \
+  } while (0)
 
 // E_ARRIVE configures the *next* same-hart launch. Keep them adjacent
 // and use immutable descriptors, so overlap never rewrites an in-flight
@@ -77,7 +99,7 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
     const uint32_t exec = DMA_EXEC_PACK(                                       \
         dir, DMA_MODE_DESC, desc, 1, DMA_EV_MODE_LOCAL, DMA_EV_ROLE_PRODUCER,  \
         (dir) == DMA_DIR_LOAD ? DMA_EV_CH0 : DMA_EV_CH1, 0, 0);                \
-    BDL_WRITE(0, DMA_SPM_ADDR_L, spm);                                         \
+    BDL_WRITE(0, DMA_SPM_ADDR_L, bdl_spm(spm));                                \
     BDL_WRITE(0, DMA_BOXDIM_L, ((height) << 16) | (width));                    \
     BDL_WRITE(0, DMA_COOR_L, BDL_COORD_ROW(row, rows) << 16);                  \
     BDL_WRITE(0, DMA_COOR_M, BDL_COORD_SLICE(row, rows));                      \
@@ -92,6 +114,7 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
 // orders RVV stores before the DMA submit. No v.wfe drain is assumed.
 static inline __attribute__((always_inline)) void bdl_relu(uintptr_t spm,
                                                            uintptr_t count) {
+  spm = bdl_spm(spm);
   while (count) {
     uintptr_t vl;
     __asm__ volatile("vsetvli %0, %1, e32, m1, ta, ma\n\t"

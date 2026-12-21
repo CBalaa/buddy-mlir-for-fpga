@@ -12,7 +12,7 @@ sys.path.insert(
         Path(__file__).resolve().parents[2] / "examples" / "BDLv1Mini" / "tools"
     ),
 )
-from device import inspect_dump, inspect_setup, selftest_config
+from device import inspect_dump, inspect_setup, selftest_config, uart_divisor
 
 KERNEL = """
 #define BDL_M 16
@@ -70,7 +70,8 @@ WORDS = [
     0x0025B00B,
     0x0030300B,
     0x81102073,
-    0x0000100B,
+    0x00000F93,
+    0x000F900B,
     0xA8B8802B,
     0xA8B60A2B,
     0xA905842B,
@@ -95,6 +96,8 @@ for before, after, reason in (
     ("a8b60a2b", "a8b6022b", "load_b"),  # B role bit unset
     ("1800000b", "1810000b", "operand mismatch"),  # wrong event
     ("0cb6000b", "00000013", "not paired"),  # lost launch
+    ("000f900b", "0000100b", "Event control"),
+    ("00000f93", "00000013", "unbind"),
     ("81102073", "00000013", "ack"),
     ("vse32.v", "vs1r.v", "vector spill"),
     ("e32,m1", "e32,m8", "e32, m1"),
@@ -125,3 +128,13 @@ for word, message in (("8040d073", "LSU"), ("00e7800b", "DMA bypass")):
         assert message in str(error)
     else:
         raise AssertionError(f"bad initialization accepted without {word}")
+
+assert uart_divisor(18_432_000) == 10
+assert uart_divisor(20_275_200) == 11
+for hz in (0, -1_843_200, 18_432_001, 65_536 * 1_843_200):
+    try:
+        uart_divisor(hz)
+    except ValueError as error:
+        assert "divisor" in str(error)
+    else:
+        raise AssertionError(f"accepted invalid UART clock {hz}")

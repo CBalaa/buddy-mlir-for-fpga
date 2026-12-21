@@ -35,6 +35,18 @@ static struct buffer reserve(uintptr_t size, uintptr_t skew) {
 }
 
 static void check(struct buffer b, unsigned id) {
+#ifdef BDL_PATCH15
+  // Progress is outside the timed region. Flush before inspecting each
+  // buffer so incomplete serial captures identify the last region reached.
+  uart_puts("guard ");
+  uart_put_dec32(id);
+  uart_puts(" ");
+  uart_put_hex64((uintptr_t)b.data);
+  uart_puts(" ");
+  uart_put_hex64(b.size);
+  uart_puts("\n");
+  uart_flush();
+#endif
   const volatile uint8_t *p = b.data;
   for (int i = 0; i < GUARD; ++i)
     if (p[i - GUARD] != POISON || p[b.size + i] != POISON)
@@ -127,6 +139,10 @@ void boot_main(void) {
   const struct buffer regions[] = {raw_a, raw_b, raw_c, raw_d, pa, pb, pc, pd};
   for (unsigned i = 0; i < sizeof(regions) / sizeof(regions[0]); ++i)
     check(regions[i], i);
+#ifdef BDL_PATCH15
+  uart_puts("verify\n");
+  uart_flush();
+#endif
   if (!empty)
     verify(a, b, d);
   uart_puts("BDL PASS matched=");

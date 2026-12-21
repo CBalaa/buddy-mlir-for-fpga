@@ -25,7 +25,7 @@ python3 examples/BDLv1Mini/tools/bdl.py examples/BDLv1Mini/gemm/relu.mlir \
   --check-passes --check-c --reference "$ref" --check-bin -o build/bdl-relu
 ```
 
-建议第一次上板只执行一次 MMA。按 [设备启动条件](Device.md#上板条件与同步假设) 检查内存映射和串口。程序会用到裸机物理内存，运行前需确认该区域可由自检程序独占。
+**Patch15 双核平台**需将上面的 `ref` 换为 `"$BDL_OFFLINE/site/assets/patch15-int16/unified-p15r102.zip"`，请先核对[启动布局](Device.md#选择启动布局)。建议第一次上板只执行一次 MMA。按 [设备启动条件](Device.md#上板条件与同步假设) 检查内存映射和串口。程序会用到裸机物理内存，运行前需确认该区域可由自检程序独占。
 
 ```bash
 python3 examples/BDLv1Mini/tools/bdl.py --shape 16 16 32 \
@@ -71,4 +71,5 @@ ARef 工作在已缓冲化的 Tile IR 上。它在同一个结构化 K 循环中
 | 添加算子、优化、指令或批量比较参数 | [开发者指南](Development.md) |
 | 使用独立设备 ABI、运行自检、排查 UART 错误 | [设备与 HAL](Device.md) |
 | 在主机从裸机入口执行 BIN | [BIN 回放](Replay.md) |
+| 查看 Patch15 实测任务、串口判据与计时边界 | [板级自检](Patch15.md) |
 | 复现测试结果并区分板级待测项 | [验证报告](Validation.md) |
