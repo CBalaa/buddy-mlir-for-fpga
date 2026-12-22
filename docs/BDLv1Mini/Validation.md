@@ -1,4 +1,6 @@
-# BDLv1-mini 离线验证报告
+# BDLv1-mini v1 离线验证报告
+
+Tile 内与 Tile 间四种策略的验收、时序估算和重现命令见 [v2 流水验证报告](PipelineValidation.md)。
 
 后续 Patch15 板测见[板级自检](Patch15.md)。
 

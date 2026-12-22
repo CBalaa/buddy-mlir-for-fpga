@@ -1,5 +1,7 @@
 # 从 Tile IR 到 ARef 异步流水
 
+Kernel Contract v1 描述由同步程序恢复的任务和内容版本。转换后，ARef 用 Put/Get 和完成令牌显式表达每代数据的读写关系。调度器把这些依赖映射到[理想机器](ARefMachine.md)的独立任务流，随后由 [BDL 映射](Wavefront.md)处理共享发射口、物理槽位和具体同步。下文的 v2 指 `aref.schedule` 的版本，Contract 和原有通道语法保持兼容。
+
 ## 查看中间表示
 
 在仓库根目录执行以下命令。样例的 K 循环有三次迭代，足以观察双缓冲第一次覆写前后的依赖。
@@ -12,7 +14,9 @@ mkdir -p "$out"
   --kernel-contract-annotate --kernel-contract-verify -o "$out/contract.mlir"
 "$opt" "$out/contract.mlir" --convert-contract-to-aref --aref-verify \
   -o "$out/aref.mlir"
-"$opt" "$out/aref.mlir" --aref-optimize --aref-verify -o "$out/optimized.mlir"
+"$opt" "$out/aref.mlir" --aref-optimize --aref-schedule-verify -o "$out/optimized.mlir"
+"$opt" "$out/optimized.mlir" --aref-print-schedule -o /dev/null \
+  2>"$out/ideal_schedule.json"
 "$opt" "$out/optimized.mlir" --lower-aref-to-sync --kernel-contract-verify \
   -o "$out/sync.mlir"
 diff "$out/contract.mlir" "$out/sync.mlir"
@@ -22,16 +26,16 @@ diff "$out/contract.mlir" "$out/sync.mlir"
 
 ```bash
 python3 examples/BDLv1Mini/tools/bdl.py examples/BDLv1Mini/gemm/relu.mlir \
-  --check-passes -o build/aref-relu
+  --pipeline both --check-passes -o build/aref-relu
 ```
 
-`--check-passes` 将原始输入、Tile IR、ARef 优化前后及五项独立优化的同步语义分别编译到主机执行，检查结果、输入和守卫区。用 `--passes none`、`--passes combine,schedule` 或默认的 `--passes all` 选择要提交给设备规划器的版本。
+`--check-passes` 将原始输入、Tile IR、ARef 优化前后及五项独立优化的同步语义分别编译到主机执行，检查结果、输入和守卫区。用 `--passes none`、`--passes combine,schedule` 或默认的 `--passes all` 选择优化组合。指定 `--pipeline both` 时，驱动在这一步之后按请求重新排程，独立重放理想任务图，再验证物理映射与设备程序。
 
 ## 转换边界
 
 `--aref-tile-gemm` 接受静态二维 MemRef 的有符号 INT8 GEMM。普通输入先将 C 复制到私有 INT32 累加器，或按原始的零填充语义初始化。A 和 B 分别复制到私有面板，`linalg.matmul` 写入同一累加器。可选的 `arith.maxsi` 与零比较在最后一次累加后执行。最后将结果写回一次。乘加按 K 顺序进行，INT32 加法保留低 32 位。M 或 N 为零时无输出写入，K 为零时保留初始化、可选 ReLU 和写回。
 
-逻辑切分只处理 K。用 `--aref-tile-gemm=panel-k=128` 调整面板宽度，尾部采用静态大小的独立面板。全部 M、N 仍可由规划器按硬件能力重新切分。已显式切分的输入需要提供私有局部缓冲、连续覆盖 K 的循环或静态切片、输入复制和一次外部结果复制。识别器同时检查矩阵形状、物理步长、符号扩展、累加体和 K 覆盖范围。
+同步入口只切分 K。用 `--aref-tile-gemm=panel-k=128` 调整面板宽度，尾部采用静态大小的独立面板。ARef 调度时按逻辑 M、N 切片细化任务，无需复制整份 MLIR。物理规划器仍可按硬件能力重新分块。已显式切分的输入需要提供私有局部缓冲、连续覆盖 K 的循环或静态切片、输入复制和一次外部结果复制。识别器同时检查矩阵形状、物理步长、符号扩展、累加体和 K 覆盖范围。
 
 `--convert-contract-to-aref` 先运行现有 Contract v1 校验。已分块的输入保留原有任务图和来源信息。直接表示 GEMM 的 Contract 会自动按 K 宽度 256 分块，重建任务图并保留原始 `contract.producer`。要改变宽度，可先执行 `--aref-tile-gemm=panel-k=128`。转换使用 `analyzeGemm` 从 SSA 重建计算。其他算子、未覆盖完整 K 的切片、要求逐步外部写回的 `order = "mnk"` 和有额外写入的程序会得到诊断。同步展开后可再次使用原有 `--kernel-contract-verify`。BOSCAME 仍可直接使用原有 Contract 路径。
 
@@ -58,7 +62,7 @@ python3 examples/BDLv1Mini/tools/bdl.py tests/KernelContract/Inputs/kernel.contr
 
 ```mlir
 func.func @send(%src: memref<8xi8>, %dst: memref<8xi8>) {
-  %buf = memref.alloca() : memref<8xi8>
+  %buf = memref.alloc() : memref<8xi8>
   %g = arith.constant 0 : index
   %ch = aref.create readers 1
   %w = aref.put.enter %ch[%g]
@@ -68,21 +72,23 @@ func.func @send(%src: memref<8xi8>, %dst: memref<8xi8>) {
   %read = aref.copy %buf to %dst after(%r : !aref.lease) : memref<8xi8> to memref<8xi8>
   aref.get.exit %r after[%read]
   aref.destroy %ch
+  aref.dealloc %buf after[%read] : memref<8xi8>
   aref.await[%read]
   return
 }
 ```
 
-- 发布依赖本代写权限下所有生产任务的完成。一个读者可执行多个任务，归还依赖该读者的全部读取完成。
-- `aref.create readers N` 要求每代恰好有 N 个读者。读者可按任意顺序归还。下一次 `put.enter` 继承所有归还时的完成依赖，代际必须递增。
-- `aref.destroy` 在所有读者已归还后关闭逻辑通道。同步释放内存和函数返回仍需覆盖所有在途任务的 `aref.await`。
+每个逻辑槽经历 `Empty → Producing → Full → Consuming → Empty`。`put.enter` 独占空槽，`put.exit` 登记发布条件，全部生产任务完成后数据才可读。此间可发射独立任务。`get.enter` 取得匹配代际的读权限，`get.exit` 登记该读者的全部完成依赖。下一代写入必须等到声明的 N 个读者都已取得权限、完成读取并归还。即使两名读者之间暂时没有活跃读取，槽仍处于 `Consuming`。
+
+- `aref.destroy` 关闭已登记全部归还的逻辑通道。`aref.dealloc` 为同一作用域的 `memref.alloc` 登记延迟释放，令牌必须覆盖其所有视图的未完成访问。登记后禁止再引用该分配。两者都不会阻塞后续独立任务，也不能替代函数返回前的等待。
+- 私有面板的延迟释放允许下一轮提前搬运。显式 `aref.await` 仍约束后续任务，同步 `memref.dealloc` 前必须确认对应访问完成。见 [dealloc.mlir](../../tests/ARef/dealloc.mlir)。
 - `aref.execute` 包含一个缓冲化 Linalg 操作，保留其索引映射和标量运算。标量计算体不能隐藏额外的内存副作用，也不能把异步句柄当作普通数据传递。
 - `--aref-verify` 按视图的底层分配检查读写冲突，保守处理外部参数间的潜在别名。读者必须使用生产者写入的同一个 SSA 视图。即使两个视图来自同一分配，写入一段切片也没有发布另一段切片。独立构造的等价视图需要先合一。
 - 生命周期信息一旦存在，验证器会按块内任务顺序复算首次和末次读取。冲突访问、过期标记、作用域逃逸、缺失的循环回边、过早释放和遗漏的读者都会被拒绝。诊断测试位于 `tests/ARef/invalid.mlir`。
 
 ## 逻辑流水与物理排程
 
-每次迭代在循环体内新建 A 和 B 逻辑通道。代际由 `(iv - lb) / step` 计算。K 偏移为 0、256、512 时，对应代际为 0、1、2。累加器沿 `scf.for` 的单个 `!aref.token` 回边传递依赖。私有面板的写入无需等待上一次累加。对于循环外分配的共享缓冲，转换保留写入对回边的依赖，调度器跳过无法独立预取的循环。
+每次迭代在循环体内新建 A 和 B 逻辑通道。代际由 `(iv - lb) / step` 计算。K 偏移为 0、256、512 时，对应代际为 0、1、2。累加器沿 `scf.for` 的单个 `!aref.token` 回边传递依赖。私有面板的写入无需等待上一次累加。对于循环外分配的共享缓冲，转换保留写入对回边的依赖，调度器保留该约束，增加逻辑槽数也无法消除这条依赖。
 
 | 优化开关 | 处理方式 |
 | --- | --- |
@@ -90,21 +96,16 @@ func.func @send(%src: memref<8xi8>, %dst: memref<8xi8>) {
 | `--aref-combine` | 对同一块内、同一代际且由同一矩阵计算消费的两个独立通道共用写权限、联合发布和归还 |
 | `--aref-reuse` | 沿源视图回溯到 B 参数，标记沿 M 维不变的搬运。验证器检查 `aref.invariant_axis`、`aref.reuse_b` 与实际数据流是否一致 |
 | `--aref-lifetime` | 按块内从零开始的 copy/execute 序号记录首次、末次读任务。实际归还仍以完成令牌为准 |
-| `--aref-schedule` | 分配逻辑级，标记 `aref.stages = 2` 和 `aref.prefetch = 1`，检查预取不依赖后一级 |
-| `--aref-optimize` | 顺序组合以上转换，前后均校验协议 |
+| `--aref-schedule` | 实例化任务图，按执行资源、队列、在途上限与发射策略调度，记录可复现的 `aref.schedule` |
+| `--aref-optimize` | 组合上述转换，前后均校验协议。已调度程序再次优化时沿用其配置重新计算排程 |
 
-三次迭代的理想排程如下。阶段 0 和阶段 1 在同一逻辑时刻可重叠，时间列只描述依赖关系。
+在 `panels.mlir` 中，深度 2 允许第 1 代搬运与第 0 代矩阵任务重叠。第 2 代再次使用第 0 代所在的槽，必须等待该代最后一次归还。每个输出块都沿 K 方向顺序累加，不同输出块可以同时推进。`order=nm` 时同一列块内的多个行块可共享 B，`order=mn` 时同一行块内的多个列块可共享 A。对原本联合发布的 AB，若仅一侧共享，调度图将两侧分开管理，每个乘加仍需同时取得两侧的读权限。详见 [任务图测试](../../tests/ARef/graph.py)。
 
-| 逻辑时刻 | 阶段 0 | 阶段 1 |
-| --- | --- | --- |
-| 0 | 预取第 0 代 | — |
-| 1 | 预取第 1 代 | 计算第 0 代 |
-| 2 | 预取第 2 代 | 计算第 1 代 |
-| 3 | — | 计算第 2 代 |
+`--aref-schedule` 也能调度手写的多读者图。超出 GEMM 分块证明范围的通道按原 SSA 关系保留。编译器保留一份结构化循环体，`--lower-aref-to-sync` 还原原始顺序与 `memref.dealloc` 位置。对于循环外共享面板，转换会记录循环中的写入，退出后用覆盖最后读取的令牌登记延迟释放。同步结果验证源计算，按调度顺序重放才能额外检查实际选中的输入切片、读权限和槽位复用。
 
-ARef 保留一份结构化循环体和逻辑级属性。同步展开始终按原始迭代顺序执行，展开后的 `memref.dealloc` 保留原位置。设备规划器重建静态 GEMM，选择物理分块、槽位、常驻策略和同步协议，生成前导、稳态与尾声。B 常驻的前提包括设备输入快照及 SPM 容量校验。即使 A/B 共享逻辑发布，物理的 DMA 完成和矩阵读取完成仍需分别证明。实际重叠和速度需要在板上测量。
+兼容路径 `--bdl-plan` 仍可读取适用循环上的 `aref.stages = 2` 和 `aref.prefetch = 1`。这两个标记只能表达旧版两级预取。完整的 `--bdl-map` 路径使用已校验的 v2 排程，具体映射见[跨块流水](Wavefront.md)。逻辑上的共享与提前搬运仍须在目标上分别证明存储容量、DMA 完成和所有读取完成。BDL 对整个入口检查依赖。模板无法保留的内部等待和额外完成边会触发诊断，这类图仍可以在 ARef 层分析。
 
-`tests/ARef/shared.mlir` 展示循环外分配的共享缓冲如何保留回边。`tests/ARef/unrolled.mlir` 展示两个展开的 K 面板如何交换 A/B 暂存区。二者都可直接作为 `bdl.py` 的输入。后一个例子中，相同的物理暂存区在两次乘加时扮演不同角色，只有从 B 参数读取的搬运才可复用。
+[shared.mlir](../../tests/ARef/shared.mlir) 展示循环外共享分配所需的回边。[unrolled.mlir](../../tests/ARef/unrolled.mlir) 展示两个展开的 K 面板如何交换 A/B 暂存区。跨输出块的复用依据源切片与遍历轴判定。
 
 ## Triton 算法复用与新前端接入
 
