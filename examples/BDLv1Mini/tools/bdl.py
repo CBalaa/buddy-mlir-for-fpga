@@ -18,6 +18,7 @@ import gemm
 import host
 import mapping
 import numpy as np
+import physical_machine
 import physical_timing
 import timeline
 from simulator import Machine
@@ -33,6 +34,8 @@ OPTIONAL_OUTPUTS = {
     "ideal_metrics.json",
     "physical_schedule.json",
     "physical_metrics.json",
+    "physical_v2.json",
+    "physical_v2_metrics.json",
     "mapping.json",
     "task_graph.json",
     "ideal_timeline.html",
@@ -290,6 +293,34 @@ class Pipeline:
             timeline.render(trace, self.out / f"{name}_timeline.html", title)
         return {k: v for k, v in projection.items() if k != "projection"}
 
+    def timing_v2(self, ideal, plan, config, image):
+        # Only a device build can supply the real control flow and relocated
+        # addresses. Never pick up a dump from an earlier output directory.
+        options = {}
+        if image is not None:
+            options.update(
+                dump=self.out / "kernel.dump", spm_base=image["spm_base"]
+            )
+        trace = physical_machine.simulate(plan, config, **options)
+        metrics = trace["metrics"]
+        # A plain --bdl-plan build has no ideal schedule. Enabling observation
+        # alone must not switch lowering to --bdl-map.
+        logical = ideal["metrics"]["makespan"] if ideal is not None else None
+        cycles = metrics["cycles"]
+        metrics.update(
+            offline_estimate=True,
+            board_run=False,
+            source=trace["source"],
+            ideal_cycles=logical,
+            mapping_efficiency=logical / cycles if logical and cycles else None,
+        )
+        # Stream the per-instruction trace to avoid a second copy in memory.
+        with (self.out / "physical_v2.json").open("w") as output:
+            json.dump(trace, output, separators=(",", ":"))
+            output.write("\n")
+        write_json(self.out / "physical_v2_metrics.json", metrics)
+        return metrics
+
     def validate(self, plan, seed, limits, run_host, check_passes, ideal=None):
         data = gemm.inputs(plan, seed)
         expected = gemm.reference(plan, *data)
@@ -430,6 +461,17 @@ def parse_args():
         help="enable timing and mapping reports (defaults to --pipeline both)",
     )
     parser.add_argument(
+        "--timing-v2",
+        action="store_true",
+        help="observe the plan or RV64 dump, add --pipeline for ideal timing",
+    )
+    parser.add_argument(
+        "--physical-machine-v2",
+        type=Path,
+        metavar="JSON",
+        help="offline instruction timing overrides (implies --timing-v2)",
+    )
+    parser.add_argument(
         "--order",
         choices=("nm", "mn", "auto"),
         help="logical outer-to-inner traversal, auto favors more input reuse",
@@ -517,6 +559,8 @@ def parse_args():
     )
     device.add_uart_option(parser)
     args = parser.parse_args()
+    if args.physical_machine_v2 is not None:
+        args.timing_v2 = True
     if args.check_bin and not args.reference:
         parser.error("--check-bin requires --reference")
     if args.no_host and args.check_passes:
@@ -632,6 +676,10 @@ def compile_kernel(args):
                     replay=exe,
                     uart_clock_hz=args.uart_clock_hz,
                 )
+        if args.timing_v2:
+            result["physical_v2"] = pipeline.timing_v2(
+                ideal, plan, args.physical_machine_v2, result["device"]
+            )
         result["options"] = {
             **options,
             "panel_k": args.panel_k,
@@ -688,6 +736,13 @@ def main():
             f"OFFLINE ESTIMATE {report['pipeline']} -> {report['actual']}: "
             f"ideal={report['ideal_cycles']} physical={report['physical_cycles']} "
             f"efficiency={report['efficiency']} {report['reason']}"
+        )
+    if "physical_v2" in result:
+        report = result["physical_v2"]
+        print(
+            f"OFFLINE ESTIMATE V2 {report['source']} "
+            f"ideal={report['ideal_cycles']} physical={report['cycles']} "
+            f"efficiency={report['mapping_efficiency']}"
         )
     print(args.out / "validation.json")
 
