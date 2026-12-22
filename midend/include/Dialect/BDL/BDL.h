@@ -47,7 +47,7 @@ struct BDLTargetInfo {
 struct Instruction {
   std::string op;
   int64_t id = 0, count = 0, desc = 0, addr = 0, reg = 0, lhs = 0, rhs = 0,
-          stride = 0, panel = 0;
+          stride = 0, panel = 0, delta = 0;
   std::string role;
   bool first = false;
 };
@@ -60,6 +60,12 @@ struct BDLPlan {
   bool nk = false, init = false, inplace = false, relu = false,
        resident = false;
   std::string mode = BDLTargetInfo::mode, banks = BDLTargetInfo::banks;
+  // Empty denotes an existing single-tile v1 program.
+  std::string pipeline, order = "nm";
+  bool bFirst = false, inputsFirst = false;
+  int64_t retireAt = 1;
+  bool inter() const { return pipeline == "inter" || pipeline == "both"; }
+  char residentRole() const { return order == "nm" ? 'B' : 'A'; }
   std::vector<Instruction> program;
 };
 

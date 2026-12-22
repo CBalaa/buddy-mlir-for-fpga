@@ -4,18 +4,101 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "BDL/BDL.h"
+#include "BDL/BDLPlan.h"
 #include "mlir/Tools/mlir-translate/Translation.h"
 #include "llvm/ADT/StringExtras.h"
-#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace mlir;
 using namespace buddy::bdl;
 
 namespace {
+// Each tile scope selects its own DMA coordinates and SPM parity. The
+// surrounding loop visits the whole grid, including the wrap from the end
+// of one stripe to the start of the next. No runtime div/rem is necessary.
+struct TileLoop {
+  const Layout layout;
+  const char outer, inner;
+  llvm::raw_ostream &os;
+  bool guarded = false, relative = false;
+
+  TileLoop(const BDLPlan &p, llvm::raw_ostream &os)
+      : layout(p), outer(p.order[0]), inner(p.order[1]), os(os) {}
+
+  void open() {
+    auto loop = [&](char idx, int64_t count) {
+      os << "for (uintptr_t " << idx << " = 0; " << idx << " < " << count
+         << "; ++" << idx << ") {\n";
+    };
+    os.indent(2);
+    loop(outer, layout.outerTiles());
+    os.indent(4);
+    loop(inner, layout.innerTiles());
+    if (layout.p.inter())
+      os << "      const uintptr_t parity = (" << outer << " * "
+         << layout.innerTiles() << " + " << inner << ") & 1;\n";
+  }
+
+  void begin(int64_t delta) {
+    guarded = true;
+    relative = delta == 1 || delta == -1;
+    auto last = layout.innerTiles() - 1;
+    os << "      if (";
+    if (delta == 0)
+      os << "!m && !n";
+    else if (delta == -1)
+      os << "m || n";
+    else {
+      os << outer << (relative ? " != " : " == ") << layout.outerTiles() - 1
+         << (relative ? " || " : " && ") << inner
+         << (relative ? " != " : " == ") << last;
+    }
+    os << ") {\n";
+    if (!relative)
+      return;
+    bool next = delta > 0;
+    os << "        const uintptr_t wrap = " << inner
+       << " == " << (next ? last : 0) << ";\n"
+       << "        const uintptr_t tile_" << inner << " = wrap ? "
+       << (next ? 0 : last) << " : " << inner << (next ? " + 1" : " - 1")
+       << ";\n"
+       << "        const uintptr_t tile_" << outer << " = " << outer
+       << (next ? " + wrap" : " - wrap")
+       << ";\n"
+       // A guarded wait on its own does not use either coordinate.
+       << "        (void)tile_m; (void)tile_n;\n";
+  }
+
+  void end() {
+    guarded = relative = false;
+    os << "      }\n";
+  }
+
+  StringRef coord(char axis) const {
+    if (axis == 'm')
+      return relative ? "tile_m" : "m";
+    return relative ? "tile_n" : "n";
+  }
+
+  void address(const Instruction &i) {
+    // Layout defines how an address in the even slot is transformed for
+    // the opposite parity. Single-panel resident data rotates by stripe.
+    int64_t even = layout.address(i, 0, 0);
+    int64_t byTile = layout.address(i, 1, 0);
+    int64_t byStripe = layout.address(i, 0, 1);
+    if (byTile != even)
+      os << "(parity ? " << (relative ? even : byTile) << " : "
+         << (relative ? byTile : even) << ")";
+    else if (byStripe != even)
+      os << "((" << coord(outer) << " & 1) ? " << byStripe << " : " << even
+         << ")";
+    else
+      os << even;
+  }
+};
+
 // Emit one HAL call per issue. The verifier checks the entire program,
-// including the repetition grammar and the first-M-tile guards. In particular,
+// including the repetition grammar and resident input guards. In particular,
 // this translation must not schedule a fresh GEMM from the shape.
 LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
   FailureOr<BDLPlan> plan = readProgram(module);
@@ -37,13 +120,19 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
   define("RELU", p.relu);
   os << "#include \"bdl.h\"\n\nvoid bdl_program(void) {\n";
   if (!p.program.empty()) {
-    os << "  for (uintptr_t n = 0; n < " << llvm::divideCeil(p.n, p.tn)
-       << "; ++n) {\n"
-       << "    for (uintptr_t m = 0; m < " << llvm::divideCeil(p.m, p.tm)
-       << "; ++m) {\n";
+    TileLoop loop(p, os);
+    loop.open();
     bool repeat = false;
     for (const Instruction &i : p.program) {
       StringRef op = i.op;
+      if (op == "tile.begin") {
+        loop.begin(i.delta);
+        continue;
+      }
+      if (op == "tile.end") {
+        loop.end();
+        continue;
+      }
       if (op == "repeat.begin") {
         os << "      for (uintptr_t pair = 0; pair < " << i.count
            << "; ++pair) {\n";
@@ -55,21 +144,23 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
         repeat = false;
         continue;
       }
-      os.indent(repeat ? 8 : 6);
+      os.indent(repeat || loop.guarded ? 8 : 6);
       if (op == "dma.load" || op == "dma.store") {
         if (i.first)
-          os << "if (m == 0) ";
+          os << "if (" << loop.coord(loop.inner) << " == 0) ";
         os << "bdl_dma_" << StringRef(i.role).lower() << "(" << i.desc << ", "
-           << i.id << ", " << i.addr << ", ";
+           << i.id << ", ";
+        loop.address(i);
+        os << ", ";
         if (i.role == "A" || i.role == "B")
-          os << (i.role == "A" ? "m" : "n") << ", "
+          os << loop.coord(i.role == "A" ? 'm' : 'n') << ", "
              << (repeat ? "2 * pair + " : "") << i.panel;
         else
-          os << "m, n";
+          os << loop.coord('m') << ", " << loop.coord('n');
       } else if (op == "event.wait") {
         os << "bdl_wait(" << i.id << ", " << i.count;
         if (i.first)
-          os << " - (m != 0)";
+          os << " - (" << loop.coord(loop.inner) << " != 0)";
       } else if (op.consume_front("event.")) {
         os << "bdl_" << op << "(" << i.id;
       } else if (op == "rvm.config") {
@@ -81,11 +172,15 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
           os << "bdl_mload_" << StringRef(i.role).lower();
         else
           os << "bdl_mstore";
-        os << "(" << i.reg << ", " << i.addr << ", " << i.stride;
+        os << "(" << i.reg << ", ";
+        loop.address(i);
+        os << ", " << i.stride;
       } else if (op == "rvm.mma") {
         os << "bdl_mma(" << i.reg << ", " << i.lhs << ", " << i.rhs;
       } else if (op == "rvv.relu") {
-        os << "bdl_relu(" << i.addr << ", " << i.count;
+        os << "bdl_relu(";
+        loop.address(i);
+        os << ", " << i.count;
       } else if (op == "rvv.fence") {
         os << "bdl_fence(";
       } else {

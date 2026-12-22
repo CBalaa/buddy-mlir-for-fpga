@@ -17,7 +17,7 @@ def BDL_Dialect : Dialect {
 
 def BDL_ProgramOp : Op<BDL_Dialect, "program",
                           [SingleBlock, NoTerminator, IsolatedFromAbove]> {
-  let summary = "Execute a tile program in column-major tile order";
+  let summary = "Execute an ordered program over an output grid";
   let arguments = (ins DictionaryAttr:$config);
   let regions = (region SizedRegion<1>:$body);
   let assemblyFormat = "$config attr-dict-with-keyword $body";
@@ -29,6 +29,11 @@ class BDL_Issue<string name, dag operands = (ins)> :
   let arguments = operands;
   let assemblyFormat = "prop-dict attr-dict";
 }
+
+// A contiguous group for the previous (-1), next (1), first (0) or last (2)
+// output tile. The first and last groups apply only at the grid boundaries.
+def BDL_TileBeginOp : BDL_Issue<"tile.begin", (ins I64Attr:$delta)>;
+def BDL_TileEndOp : BDL_Issue<"tile.end">;
 
 def BDL_RepeatBeginOp : BDL_Issue<"repeat.begin", (ins I64Attr:$count)>;
 def BDL_RepeatEndOp : BDL_Issue<"repeat.end">;

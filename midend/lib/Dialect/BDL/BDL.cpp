@@ -94,6 +94,20 @@ template <typename IO, typename P> void config(IO &io, P &p) {
   io("resident", p.resident);
   io("mode", p.mode);
   io("banks", p.banks);
+  bool v2;
+  if constexpr (std::is_same_v<IO, Reader>)
+    v2 = bool(io.dict.get("pipeline"));
+  else
+    v2 = !p.pipeline.empty();
+  if (v2) {
+    io("pipeline", p.pipeline);
+    io("order", p.order);
+    io("b_first", p.bFirst);
+    io("inputs_first", p.inputsFirst);
+    io("retire_at", p.retireAt);
+    if constexpr (std::is_same_v<IO, Reader>)
+      io.bad |= p.pipeline.empty();
+  }
 }
 
 template <typename IO, typename I> bool issue(IO &io, I &i) {
@@ -124,10 +138,13 @@ template <typename IO, typename I> bool issue(IO &io, I &i) {
   } else if (op == "rvv.relu") {
     io("addr", i.addr);
     io("count", i.count);
+  } else if (op == "tile.begin") {
+    io("delta", i.delta);
   } else if (op == "repeat.begin") {
     io("count", i.count);
   } else {
-    return op == "rvm.config" || op == "rvv.fence" || op == "repeat.end";
+    return op == "rvm.config" || op == "rvv.fence" || op == "repeat.end" ||
+           op == "tile.end";
   }
   return true;
 }
@@ -182,6 +199,7 @@ void buddy::bdl::emitProgram(ModuleOp module, const BDLPlan &plan) {
   Writer cfg(ctx);
   config(cfg, plan);
   module->removeAttr("bdl.plan");
+  module->removeAttr("bdl.mapped_from");
   // Neither the entry signature nor the v1 value IDs exist after emission.
   // Keep the source ABI and producer on the planned ARef module only.
   for (NamedAttribute attr : module->getAttrs())

@@ -51,13 +51,52 @@ struct Scheduler {
     i.role = "ABCD"[desc];
     i.addr = addr;
     i.panel = panel;
-    i.first = desc == B && p.resident;
+    i.first = p.resident && i.role[0] == p.residentRole();
+  }
+
+  void seed() {
+    add("event.bind", SeedReady);
+    dma(C, SeedReady, l.c());
   }
 
   void prefetch(int64_t panel) {
     add("event.bind", InputsReady);
+    if (p.bFirst)
+      dma(B, InputsReady, l.b(panel % p.depth), panel);
     dma(A, InputsReady, l.a(panel % p.depth), panel);
-    dma(B, InputsReady, l.b(panel % p.depth), panel);
+    if (!p.bFirst)
+      dma(B, InputsReady, l.b(panel % p.depth), panel);
+  }
+
+  // Both groups are independent and keep their own descriptor and event
+  // until acknowledged. Preserve the logical placement's preferred order.
+  void startTile() {
+    if (!p.inputsFirst)
+      seed();
+    if (l.panels())
+      prefetch(0);
+    if (p.inputsFirst)
+      seed();
+  }
+
+  void writeback() {
+    if (p.relu) {
+      Instruction &relu = add("rvv.relu");
+      relu.addr = l.d();
+      relu.count = p.tm * p.tn;
+      add("rvv.fence");
+    }
+    add("event.bind", Written);
+    dma(D, Written, l.d());
+  }
+
+  // A guard applies to the complete group of commands. Coordinates and
+  // ping-pong addresses refer to the selected tile, including at a strip
+  // boundary where the resident input must be refreshed.
+  template <class Body> void tile(int64_t delta, Body body) {
+    add("tile.begin").delta = delta;
+    body();
+    add("tile.end");
   }
 
   void memory(Descriptor role, int64_t reg, int64_t addr, int64_t stride) {
@@ -77,8 +116,9 @@ struct Scheduler {
                4 * p.tn);
   }
 
-  void compute(int64_t slot) {
+  void compute(int64_t slot, bool retirePrevious = false) {
     int64_t steps = p.tk / Target::mmaK;
+    int64_t issued = 0;
     auto group = [&](int64_t step) {
       return (step % p.groups) * (rows + cols);
     };
@@ -105,30 +145,86 @@ struct Scheduler {
           mma.reg = Target::mRegs + r * cols + c;
           mma.lhs = group(s) + r;
           mma.rhs = group(s) + rows + c;
+          // The prior D has already been drained to a different SPM
+          // slot. Start its epilogue while this tile uses the Acc file.
+          // Only acknowledge the DMA after issuing the remaining MMAs.
+          if (retirePrevious && ++issued == p.retireAt)
+            tile(-1, [&] { writeback(); });
         }
     }
+    if (retirePrevious)
+      tile(-1, [&] { wait(Written); });
   }
 
-  void step(int64_t panel, bool last) {
+  void step(int64_t panel, bool last, bool first = false) {
     wait(InputsReady, 2);
-    if (!last && p.depth == 2)
+    bool intra = p.depth == 2 && p.pipeline != "inter";
+    if (last && p.inter()) {
+      // Acknowledging the last input pair releases both descriptors.
+      // The next tile's panel 0 occupies the other input slot, including
+      // for an odd number of panels. Its completion is consumed next tile.
+      tile(1, [&] { startTile(); });
+    } else if (!last && intra) {
       prefetch(panel + 1);
-    compute(panel % p.depth);
+    }
+    compute(panel % p.depth, first);
     // In the opt-in merged schedule, the *next* panel's m.wfe and ordered
     // acknowledgement subsume this drain for the sole RVM reader.
     if (!last && p.mode != "merge-ab-drain")
       drain();
-    if (!last && p.depth == 1)
+    if (!last && !intra)
       prefetch(panel + 1);
+  }
+
+  // For t>0 the preceding iteration left C(t), AB(t,0) in flight and
+  // D(t-1) drained. Only these lifetimes cross the outer loop backedge.
+  // E0/E1/E2/E3 each have one use at a time and all waits stay contiguous.
+  void crossTile() {
+    const int64_t panels = l.panels();
+    tile(0, [&] {
+      add("rvm.config");
+      startTile();
+    });
+    wait(SeedReady);
+    if (!panels)
+      tile(1, [&] { startTile(); });
+    accumulators(C);
+    if (panels) {
+      // Peel panel 0 to finalize D(t-1) once. Repeat only interior
+      // pairs so that the next tile's transfers occur exactly once too.
+      step(0, panels == 1, true);
+      if (panels >= 4) {
+        add("repeat.begin").count = (panels - 2) / 2;
+        step(1, false);
+        step(2, false);
+        add("repeat.end");
+      }
+      if (panels >= 3 && panels % 2)
+        step(panels - 2, false);
+      if (panels >= 2)
+        step(panels - 1, true);
+    } else {
+      tile(-1, [&] {
+        writeback();
+        wait(Written);
+      });
+    }
+    accumulators(D);
+    drain();
+    tile(2, [&] {
+      writeback();
+      wait(Written);
+    });
   }
 
   void run() {
     p.program.clear();
     if (!p.m || !p.n)
       return;
+    if (p.inter())
+      return crossTile();
     add("rvm.config");
-    add("event.bind", SeedReady);
-    dma(C, SeedReady, l.c());
+    seed();
     wait(SeedReady);
     accumulators(C);
     int64_t panels = l.panels();
@@ -149,20 +245,18 @@ struct Scheduler {
     }
     accumulators(D);
     drain();
-    if (p.relu) {
-      Instruction &relu = add("rvv.relu");
-      relu.addr = l.d();
-      relu.count = p.tm * p.tn;
-      add("rvv.fence");
-    }
-    add("event.bind", Written);
-    dma(D, Written, l.d());
+    writeback();
     wait(Written);
   }
 };
 } // namespace
 
 std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident) {
+  if (!plan.pipeline.empty() && plan.pipeline != "serial" &&
+      plan.pipeline != "intra" && !plan.inter())
+    return "expected serial, intra, inter or both";
+  if (plan.order != "nm" && plan.order != "mn")
+    return "expected nm or mn tile order";
   if (plan.mode != "serial" && plan.mode != "double-buffer" &&
       plan.mode != "merge-ab-drain")
     return "expected serial, double-buffer or merge-ab-drain";
@@ -171,9 +265,11 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident) {
   if ((plan.groups != 1 && plan.groups != 2) ||
       (plan.depth != 1 && plan.depth != 2))
     return "depth and groups must each be 1 or 2";
-  if (plan.mode == "serial" || plan.depth == 1) {
+  if (plan.mode == "serial" || plan.depth == 1 || plan.pipeline == "serial") {
     plan.mode = "serial";
     plan.depth = 1;
+    if (!plan.pipeline.empty())
+      plan.pipeline = "serial";
   }
   if (plan.tm <= 0 || plan.tn <= 0 || plan.tk <= 0)
     return "tile dimensions must be positive";
@@ -189,13 +285,34 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident) {
   plan.tn = choose(plan.tn, Target::mmaN, 64);
   plan.tk = choose(plan.tk, Target::mmaK, Target::pageSize / Target::mmaM);
 
-  bool allowResident = plan.resident;
+  const bool allowResident = plan.resident;
+  const bool inputsFirst = plan.inputsFirst;
+  const int64_t retireAt = plan.retireAt;
+  std::string pipeline = plan.pipeline;
+  auto requestedMode = plan.mode;
+  auto requestedDepth = plan.depth;
   std::string error;
   for (;;) {
+    // Retiling can turn a single output into a grid, so reconsider both
+    // the outer pipeline and residency on every candidate.
+    plan.pipeline = pipeline;
+    if (plan.inter() &&
+        (!plan.m || !plan.n || (plan.m <= plan.tm && plan.n <= plan.tn)))
+      plan.pipeline = pipeline == "both" ? "intra" : "serial";
+    plan.inputsFirst = plan.inter() && plan.k && inputsFirst;
+    // Retiling can shrink the first panel. Acknowledge the old D before
+    // the end of this panel even if its ideal placement was later.
+    int64_t panelMMAs = (plan.tm / Target::mmaM) * (plan.tn / Target::mmaN) *
+                        (plan.tk / Target::mmaK);
+    plan.retireAt = plan.inter() && plan.k
+                        ? std::clamp<int64_t>(retireAt, 1, panelMMAs)
+                        : 1;
+    plan.mode = plan.pipeline == "serial" ? "serial" : requestedMode;
+    plan.depth = plan.pipeline == "serial" ? 1 : requestedDepth;
     // Register pressure and padding may force a smaller physical M tile.
     // Reevaluate the opportunity on each actual candidate.
     plan.resident = allowResident && plan.m && plan.n && plan.k &&
-                    (!autoResident || plan.m > plan.tm) &&
+                    (!autoResident || Layout(plan).innerTiles() > 1) &&
                     Layout(plan).panels() <= plan.depth;
     Scheduler(plan).run();
     error = verifyPlan(plan);
@@ -212,9 +329,13 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident) {
         plan.tn /= 2;
     } else if (plan.tk > Target::mmaK) {
       plan.tk /= 2;
+    } else if (plan.inter()) {
+      pipeline = pipeline == "both" ? "intra" : "serial";
     } else if (plan.depth > 1) {
-      plan.mode = "serial";
-      plan.depth = 1;
+      requestedMode = "serial";
+      requestedDepth = 1;
+      if (!pipeline.empty())
+        pipeline = "serial";
     } else {
       return error;
     }
@@ -225,24 +346,34 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
   using namespace llvm;
   Layout l(p);
   json::Array program;
+  int64_t m = divideCeil(p.m, p.tm), n = divideCeil(p.n, p.tn);
+  int64_t tiles = m * n;
   // Half-open ranges in the serialized issue list, including the repeat
   // markers. Short reductions have a prologue followed by a straight tail.
   int64_t end = p.program.size(), steady = end, tail = end, repetitions = 0;
-  int64_t mma = 0, sync = 0, bytes = 0, residentBytes = 0, factor = 1;
+  int64_t mma = 0, sync = 0, bytes = 0, factor = 1;
+  int64_t active = tiles, first = l.outerTiles();
   for (auto [pc, i] : llvm::enumerate(p.program)) {
-    program.emplace_back(json::Object{{"op", i.op},
-                                      {"id", i.id},
-                                      {"count", i.count},
-                                      {"desc", i.desc},
-                                      {"addr", i.addr},
-                                      {"reg", i.reg},
-                                      {"lhs", i.lhs},
-                                      {"rhs", i.rhs},
-                                      {"stride", i.stride},
-                                      {"panel", i.panel},
-                                      {"role", i.role},
-                                      {"first", i.first}});
-    if (i.op == "repeat.begin") {
+    json::Object fields{
+        {"op", i.op},       {"id", i.id},     {"count", i.count},
+        {"desc", i.desc},   {"addr", i.addr}, {"reg", i.reg},
+        {"lhs", i.lhs},     {"rhs", i.rhs},   {"stride", i.stride},
+        {"panel", i.panel}, {"role", i.role}, {"first", i.first}};
+    if (i.op == "tile.begin")
+      fields["delta"] = i.delta;
+    program.emplace_back(std::move(fields));
+    if (i.op == "tile.begin") {
+      // A first-only resident transfer occurs at each strip boundary
+      // contained in the selected range of *target* tile ordinals.
+      const bool here = i.delta == 0 || i.delta == 2;
+      active = here ? 1 : tiles - 1;
+      const int64_t lo = i.delta == 1 ? 1 : i.delta == 2 ? tiles - 1 : 0;
+      first = divideCeil(lo + active, l.innerTiles()) -
+              divideCeil(lo, l.innerTiles());
+    } else if (i.op == "tile.end") {
+      active = tiles;
+      first = l.outerTiles();
+    } else if (i.op == "repeat.begin") {
       steady = pc;
       repetitions = factor = i.count;
     } else if (i.op == "repeat.end") {
@@ -254,23 +385,24 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
       steady = tail = pc;
     }
     if (i.op == "rvm.mma")
-      mma += factor;
+      mma += factor * active;
     if (i.op == "event.wait" || i.op == "rvv.fence")
-      sync += factor;
+      sync += factor * active;
     if (i.op == "dma.load" || i.op == "dma.store") {
       int64_t size = i.desc == A   ? l.aBytes()
                      : i.desc == B ? l.bBytes()
                                    : l.cdBytes();
-      (i.first ? residentBytes : bytes) += factor * size;
+      bytes += factor * size * (i.first ? first : active);
     }
   }
   json::Object phases{{"prologue", json::Array{0, steady}},
                       {"steady", json::Array{steady, tail}},
                       {"repetitions", repetitions},
                       {"epilogue", json::Array{tail, end}}};
-  int64_t m = divideCeil(p.m, p.tm), n = divideCeil(p.n, p.tn);
-  int64_t tiles = m * n, slots = std::min(p.depth, l.panels());
-  int64_t spm = tiles ? 2 * l.cdBytes() + slots * (l.aBytes() + l.bBytes()) : 0;
+  int64_t slots = l.inputSlots();
+  int64_t spm = tiles ? 2 * l.outputSlots() * l.cdBytes() +
+                            slots * (l.aBytes() + l.bBytes())
+                      : 0;
   json::Array buffers;
   auto allocation = [&](StringRef name, int64_t slot, int64_t addr,
                         int64_t size) {
@@ -282,12 +414,14 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
                      {"bank", (addr - Target::engineBase) / Target::bankSize}});
   };
   if (tiles) {
-    allocation("C", 0, l.c(), l.cdBytes());
+    for (int64_t s = 0; s < l.outputSlots(); ++s)
+      allocation("C", s, l.c(s), l.cdBytes());
     for (int64_t s = 0; s < slots; ++s) {
       allocation("A", s, l.a(s), l.aBytes());
       allocation("B", s, l.b(s), l.bBytes());
     }
-    allocation("D", 0, l.d(), l.cdBytes());
+    for (int64_t s = 0; s < l.outputSlots(); ++s)
+      allocation("D", s, l.d(s), l.cdBytes());
   }
   int64_t rows = p.tm / Target::mmaM, cols = p.tn / Target::mmaN;
   int64_t groups = std::min(p.groups, p.tk / Target::mmaK);
@@ -299,13 +433,18 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
       {"n_tiles", n},
       {"packed_bytes", l.packedBytes()},
       {"k_panels", l.panels()}};
-  json::Object stats{{"dma_bytes", bytes * tiles + residentBytes * n},
-                     {"mma", mma * tiles},
-                     {"sync", sync * tiles},
+  int64_t conflicts = 0;
+  if (tiles && p.banks == "compact" && slots == 2) {
+    if (p.pipeline != "inter")
+      conflicts += (l.panels() - 1) * tiles;
+    if (p.inter())
+      conflicts += tiles - 1;
+  }
+  json::Object stats{{"dma_bytes", bytes},
+                     {"mma", mma},
+                     {"sync", sync},
                      {"spm_bytes", spm},
-                     {"bank_conflict_pairs", p.banks == "compact" && slots == 2
-                                                 ? (l.panels() - 1) * tiles
-                                                 : 0}};
+                     {"bank_conflict_pairs", conflicts}};
   json::Object target{{"default_base", Target::defaultBase},
                       {"engine_base", Target::engineBase},
                       {"bank_bytes", Target::bankSize},
@@ -339,5 +478,12 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
                       {"resources", std::move(resources)},
                       {"target", std::move(target)},
                       {"stats", std::move(stats)}};
+  if (!p.pipeline.empty()) {
+    result["pipeline"] = p.pipeline;
+    result["order"] = p.order;
+    result["b_first"] = p.bFirst;
+    result["inputs_first"] = p.inputsFirst;
+    result["retire_at"] = p.retireAt;
+  }
   os << json::Value(std::move(result)) << '\n';
 }

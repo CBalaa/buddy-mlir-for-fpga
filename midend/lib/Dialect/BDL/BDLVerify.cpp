@@ -7,6 +7,7 @@
 #include "BDL/BDLPlan.h"
 #include "llvm/ADT/StringRef.h"
 #include <array>
+#include <optional>
 
 using namespace buddy::bdl;
 using llvm::StringRef;
@@ -26,6 +27,14 @@ std::string checkLayout(const BDLPlan &p) {
     return "unknown synchronization mode";
   if (p.depth != (p.mode == "serial" ? 1 : 2))
     return "buffer depth incompatible with synchronization mode";
+  if (p.order != "nm" && (p.pipeline.empty() || p.order != "mn"))
+    return "invalid output tile traversal";
+  if (!p.pipeline.empty() && p.pipeline != "serial" && p.pipeline != "intra" &&
+      !p.inter())
+    return "unknown BDL pipeline";
+  if ((!p.pipeline.empty() && (p.pipeline == "serial") != (p.depth == 1)) ||
+      (p.pipeline == "inter" && p.mode != "double-buffer"))
+    return "pipeline incompatible with synchronization mode";
   if (p.banks != "split" && p.banks != "compact")
     return "unknown SPM bank policy";
   if (p.groups != 1 && p.groups != 2)
@@ -43,8 +52,18 @@ std::string checkLayout(const BDLPlan &p) {
     return "insufficient Acc registers for output tile";
 
   Layout l(p);
+  if (p.inter() && (!p.m || !p.n || (p.m <= p.tm && p.n <= p.tn)))
+    return "cross-tile pipeline requires multiple output tiles";
+  if (!p.inter() || !p.k) {
+    if (p.inputsFirst || p.retireAt != 1)
+      return "cross-tile issue order requires an active first panel";
+  } else if (p.retireAt < 1 ||
+             p.retireAt > rows * cols * (p.tk / Target::mmaK)) {
+    return "retire_at must refer to a first-panel MMA";
+  }
   if (p.resident && (!p.m || !p.n || !p.k || l.panels() > p.depth))
-    return "resident B generations exceed input slots";
+    return p.order == "nm" ? "resident B generations exceed input slots"
+                           : "resident A generations exceed input slots";
   if (!p.m || !p.n)
     return p.program.empty() ? "" : "nonempty program for an empty output";
 
@@ -75,9 +94,10 @@ std::string checkLayout(const BDLPlan &p) {
     ranges.emplace_back(addr, end);
     return true;
   };
-  if (!allocate(l.c(), l.cdBytes()) || !allocate(l.d(), l.cdBytes()))
-    return "SPM output allocation overlaps or crosses a bank";
-  for (int64_t s = 0; s < std::min(p.depth, l.panels()); ++s)
+  for (int64_t s = 0; s < l.outputSlots(); ++s)
+    if (!allocate(l.c(s), l.cdBytes()) || !allocate(l.d(s), l.cdBytes()))
+      return "SPM output allocation overlaps or crosses a bank";
+  for (int64_t s = 0; s < l.inputSlots(); ++s)
     if (!allocate(l.a(s), l.aBytes()) || !allocate(l.b(s), l.bBytes()))
       return "SPM input allocation overlaps or crosses a bank";
   return {};
@@ -107,7 +127,7 @@ struct TileVerifier {
   const BDLPlan &p;
   Layout l;
   const int64_t rows, cols, steps;
-  const bool first;
+  bool first;
   std::array<Slot, 2> input[2];
   int64_t nextPanel[2] = {};
   Operand m[Target::mRegs];
@@ -126,9 +146,10 @@ struct TileVerifier {
       : p(p), l(p), rows(p.tm / Target::mmaM), cols(p.tn / Target::mmaN),
         steps(p.tk / Target::mmaK), first(!previous) {
     if (previous) {
-      input[1] = previous->input[1];
-      for (Slot &b : input[1])
-        b.loaded = 0;
+      int role = p.residentRole() == 'A' ? 0 : 1;
+      input[role] = previous->input[role];
+      for (Slot &slot : input[role])
+        slot.loaded = 0;
     }
   }
 
@@ -145,8 +166,9 @@ struct TileVerifier {
       return "DMA must produce its single bound event";
     if (busy[desc])
       return "DMA descriptor reused while in flight";
-    if (i.first != (desc == 1 && p.resident))
-      return "conditional DMA requires resident B";
+    if (i.first != (p.resident && i.role[0] == p.residentRole()))
+      return p.order == "nm" ? "conditional DMA requires resident B"
+                             : "conditional DMA requires resident A";
     if (desc < 2) {
       if (i.panel < 0 || i.panel >= l.panels() ||
           i.panel + offset >= l.panels())
@@ -154,13 +176,26 @@ struct TileVerifier {
       int64_t panel = i.panel + offset;
       if (panel != nextPanel[desc]++)
         return "DMA skips or repeats a logical panel";
+      bool leading = desc == (p.bFirst ? 1 : 0);
+      if (!p.pipeline.empty() && nextPanel[1 - desc] != panel + !leading)
+        return "input DMA sequence disagrees with b_first";
+      if (p.inter() && !panel && busy[2] == p.inputsFirst)
+        return "C and input DMA sequence disagrees with inputs_first";
+      if (p.pipeline == "inter" && panel) {
+        for (int role = 0; role < 2; ++role) {
+          const auto &prior = input[role][(panel - 1) % p.depth];
+          if (prior.version != panel - 1 || prior.loaded != loadMask(role) ||
+              prior.borrowed || prior.pending)
+            return "inter-only pipeline prefetched a K panel before drain";
+        }
+      }
       int64_t s = panel % p.depth;
       if (i.addr != (desc ? l.b(s) : l.a(s)))
         return "DMA address outside assigned SPM slot";
       Slot &slot = input[desc][s];
       if (i.first && !first) {
         if (slot.version != panel || slot.pending || slot.borrowed)
-          return "resident B unavailable for next tile";
+          return "resident input unavailable for next tile";
         return {};
       }
       if (slot.pending || slot.borrowed ||
@@ -229,9 +264,12 @@ struct TileVerifier {
       if (i.first != (i.id == 0 && p.resident) || i.count <= 0 || !e.arrivals ||
           i.count - (i.first && !first) != e.arrivals)
         return "incorrect event arrival count or queue deadlock";
-      if (i.id == 0 && (!busy[0] || busy[1] != (!p.resident || first) ||
-                        nextPanel[0] != nextPanel[1]))
-        return "incomplete A/B event";
+      if (i.id == 0) {
+        int resident = p.residentRole() == 'A' ? 0 : 1;
+        if (!busy[1 - resident] || busy[resident] != (!p.resident || first) ||
+            nextPanel[0] != nextPanel[1])
+          return "incomplete A/B event";
+      }
       required = "event.clear";
       port = i.id;
     } else if (required.empty()) {
@@ -364,8 +402,8 @@ struct TileVerifier {
     return "unexpected or misplaced issue";
   }
 
-  // State invariant at a steady-state backedge. The next even panel is
-  // in flight in slot 0. In a two-slot plan the preceding odd panel may
+  // State invariant at a steady-state backedge. The next panel is in
+  // flight in its assigned slot. In a two-slot plan the preceding panel may
   // still have outstanding RVM reads, discharged by the next merged wait.
   // No other work or register readers carry over to the following pair.
   bool atBackedge(int64_t panel) const {
@@ -375,13 +413,14 @@ struct TileVerifier {
         events[3].bound)
       return false;
     for (int64_t role = 0; role < 2; ++role) {
-      const auto &[even, odd] = input[role];
-      if (even.version != panel || !even.pending || even.loaded ||
-          even.borrowed)
+      const auto &next = input[role][panel % p.depth];
+      const auto &last = input[role][1 - panel % p.depth];
+      if (next.version != panel || !next.pending || next.loaded ||
+          next.borrowed)
         return false;
-      if (p.depth == 2 && (odd.version != panel - 1 || odd.pending ||
-                           odd.loaded != loadMask(role) ||
-                           odd.borrowed != (p.mode == "merge-ab-drain")))
+      if (p.depth == 2 && (last.version != panel - 1 || last.pending ||
+                           last.loaded != loadMask(role) ||
+                           last.borrowed != (p.mode == "merge-ab-drain")))
         return false;
     }
     for (const Operand &reg : m)
@@ -393,66 +432,86 @@ struct TileVerifier {
     return true;
   }
 
+  // Check one compact K loop. A cross-tile plan peels panel zero to
+  // retire the preceding output once, so the loop starts at panel one.
+  std::string repeat(size_t &pc) {
+    int64_t start = p.inter() ? 1 : 0;
+    int64_t count = p.program[pc].count;
+    if (!required.empty() || count < 1 || count != (l.panels() - 1 - start) / 2)
+      return "invalid steady-state loop extent or nesting";
+    if (nextPanel[0] != start + 1 || nextPanel[1] != start + 1)
+      return "steady state requires the first panel on entry";
+    size_t begin = pc + 1;
+    for (int64_t iteration = 0; iteration < std::min<int64_t>(2, count);
+         ++iteration) {
+      for (pc = begin; pc < p.program.size(); ++pc) {
+        const Instruction &i = p.program[pc];
+        if (i.op == "repeat.end")
+          break;
+        if (std::string error = issue(i, 2 * iteration); !error.empty())
+          return "issue " + std::to_string(pc) + " (" + i.op + "): " + error;
+      }
+      if (pc == p.program.size())
+        return "missing steady-state loop end";
+      int64_t panel = start + 2 * (iteration + 1);
+      if (nextPanel[0] != panel + 1 || nextPanel[1] != nextPanel[0])
+        return "steady state failed to advance by two panels";
+      if (!atBackedge(panel))
+        return "steady-state backedge has outstanding work or incomplete panel";
+    }
+    // The first pair establishes the invariant. The second proves the
+    // inductive step, including reuse of both slots. Remaining iterations
+    // differ only by an even panel offset. No guards can occur in the loop
+    // and resident input is impossible with more than two panels.
+    if (count > 2) {
+      int64_t panel = start + 2 * count;
+      for (int64_t role = 0; role < 2; ++role) {
+        nextPanel[role] = panel + 1;
+        for (int64_t s = 0; s < p.depth; ++s)
+          input[role][s].version = panel - (s != panel % p.depth);
+      }
+      for (int64_t r = 0; r < rows * cols; ++r)
+        acc[r].next = panel * steps;
+    }
+    return {};
+  }
+
   std::string run() {
     if (p.program.empty() || p.program[0].op != "rvm.config")
       return "expected initial RVM configuration";
-    size_t loop = 0;
-    int64_t iteration = 0;
-    bool ended = false;
+    bool repeated = false;
     for (size_t pc = 1; pc < p.program.size(); ++pc) {
       const Instruction &i = p.program[pc];
       if (i.op == "repeat.begin") {
-        if (loop || ended || !required.empty() || i.count < 1 ||
-            i.count != (l.panels() - 1) / 2)
+        if (repeated)
           return "invalid steady-state loop extent or nesting";
-        if (nextPanel[0] != 1 || nextPanel[1] != 1)
-          return "steady state requires the first panel on entry";
-        loop = pc;
+        repeated = true;
+        if (auto error = repeat(pc); !error.empty())
+          return error;
         continue;
       }
-      if (i.op == "repeat.end") {
-        if (!loop || !required.empty())
-          return "unmatched steady-state loop end";
-        // An iteration advances two panels. The slot for the next pair is
-        // the same one as on entry, but holds a new generation.
-        if (nextPanel[0] != 2 * iteration + 3 || nextPanel[1] != nextPanel[0])
-          return "steady state failed to advance by two panels";
-        ++iteration;
-        int64_t count = p.program[loop].count;
-        if (!atBackedge(2 * iteration))
-          return "steady-state backedge has outstanding work or incomplete "
-                 "panel";
-        if (iteration == 2 && count > iteration) {
-          // The first pair establishes the invariant. The second proves
-          // the inductive step, including reuse of both slots. Remaining
-          // iterations differ only by an even panel offset: DMA indices
-          // advance by two, K steps by 2*steps, all guards stay constant
-          // (resident B is impossible with three or more panels). The loop
-          // extent guarantees the final prefetch is still inside DDR.
-          for (int64_t role = 0; role < 2; ++role) {
-            nextPanel[role] = 2 * count + 1;
-            for (int64_t s = 0; s < p.depth; ++s)
-              input[role][s].version = 2 * count - s;
-          }
-          for (int64_t r = 0; r < rows * cols; ++r)
-            acc[r].next = 2 * count * steps;
-          iteration = count;
-        }
-        if (iteration < count) {
-          pc = loop;
-        } else {
-          ended = true;
-          loop = 0;
-          iteration = 0;
-        }
-        continue;
-      }
-      if (std::string error = issue(i, 2 * iteration); !error.empty())
+      if (i.op == "repeat.end")
+        return "unmatched steady-state loop end";
+      if (std::string error = issue(i, 0); !error.empty())
         return "issue " + std::to_string(pc) + " (" + i.op + "): " + error;
     }
-    if (loop)
-      return "missing steady-state loop end";
-    if (!written || !required.empty() || vectorBusy)
+    return finish(true);
+  }
+
+  // The only state carried *into* a tile is an outstanding C transfer,
+  // the first A/B panel, and the retained input, if any. The other live
+  // value on this edge, D(t-1), is already drained and separately owned.
+  bool prefetched() const {
+    if (!busy[2] || events[1].arrivals != 1)
+      return false;
+    if (!l.panels())
+      return !events[0].bound;
+    return nextPanel[0] == 1 && nextPanel[1] == 1 &&
+           events[0].arrivals == (p.resident && !first ? 1u : 2u);
+  }
+
+  std::string finish(bool final) const {
+    if (!outputReady || written != final || !required.empty() || vectorBusy)
       return "return before final DMA completion or event unbind";
     for (int64_t i = 0; i < 4; ++i)
       if (busy[i] || events[i].bound)
@@ -467,6 +526,179 @@ struct TileVerifier {
     return {};
   }
 };
+
+// The three adjacent logical tiles share one physical issuer. Commands for
+// the next tile may only reserve E0/E1 and their descriptors after the last
+// corresponding acknowledgement. Commands for the preceding tile own E3.
+// A guard cannot straddle a wait/clear/ack/unbind or a K loop, so only one
+// consumer port is ever active. Addresses below are relative to each tile;
+// both physical parities have already passed the layout and page checks.
+struct WaveVerifier {
+  const BDLPlan &p;
+  TileVerifier &current, &next;
+  TileVerifier previous;
+  bool initial, final;
+
+  WaveVerifier(const BDLPlan &p, TileVerifier &current, TileVerifier &next,
+               bool initial, bool final)
+      : p(p), current(current), next(next), previous(p), initial(initial),
+        final(final) {
+    // Established by finish(false) on the preceding outer iteration.
+    previous.outputReady = !initial;
+  }
+
+  std::string handoff() {
+    auto panels = current.l.panels();
+    if (!current.seedReady || current.stored ||
+        current.nextPanel[0] != panels || current.nextPanel[1] != panels ||
+        current.events[0].bound || current.events[1].bound || current.busy[0] ||
+        current.busy[1] || current.busy[2])
+      return "next tile prefetch before releasing input events and descriptors";
+    // C(t+1) and D(t-1) always use opposite slots to C(t) and D(t).
+    // A/B panel k uses (t*P+k)%2; in current-tile coordinates the next
+    // tile's first panel therefore targets P%2. The one-panel exception
+    // for a resident input uses stripe parity: same data within the stripe
+    // (no DMA), and a distinct slot across the stripe boundary.
+    if (panels >= 2)
+      for (int role = 0; role < 2; ++role) {
+        const Slot &reuse = current.input[role][panels % 2];
+        if (reuse.version != panels - 2 || reuse.pending || reuse.borrowed ||
+            reuse.loaded != current.loadMask(role))
+          return "cross-tile SPM overwrite before all readers completed";
+      }
+    if (!next.first && p.resident) {
+      int role = p.residentRole() == 'A' ? 0 : 1;
+      for (int k = 0; k < panels; ++k) {
+        const Slot &retained = current.input[role][k];
+        if (retained.version != k || retained.pending)
+          return "resident panel lost before next tile";
+        // The consumer of next is issued only after the current tile's
+        // drain. The earlier read can remain in flight until then.
+        next.input[role][k].version = k;
+      }
+    }
+    return {};
+  }
+
+  std::string run() {
+    bool configured = !initial, repeated = false;
+    std::optional<int64_t> guard;
+    TileVerifier *target = &current;
+    for (size_t pc = 0; pc < p.program.size(); ++pc) {
+      const Instruction &i = p.program[pc];
+      StringRef op = i.op;
+      if (op == "tile.begin") {
+        if (guard || i.delta < -1 || i.delta > 2 || !current.required.empty())
+          return "invalid or nested tile guard";
+        guard = i.delta;
+        switch (i.delta) {
+        case 0:
+          target = initial ? &current : nullptr;
+          break;
+        case 1:
+          target = final ? nullptr : &next;
+          if (target)
+            if (auto error = handoff(); !error.empty())
+              return error;
+          break;
+        case -1:
+          target = initial ? nullptr : &previous;
+          if (target && !current.seedReady)
+            return "previous writeback before current tile computation";
+          break;
+        case 2:
+          target = final ? &current : nullptr;
+          if (target && !previous.written)
+            return "final tile needs the previous D descriptor and E3 released";
+          break;
+        }
+        continue;
+      }
+      if (op == "tile.end") {
+        if (!guard ||
+            (target && (!target->required.empty() || target->vectorBusy)))
+          return "unmatched tile guard or interrupted handshake";
+        guard.reset();
+        target = &current;
+        continue;
+      }
+      if (op == "repeat.begin") {
+        if (guard || repeated || !configured || next.busy[2] ||
+            (!initial && !previous.written))
+          return "invalid cross-tile steady-state loop";
+        repeated = true;
+        if (auto error = current.repeat(pc); !error.empty())
+          return error;
+        continue;
+      }
+      if (op == "repeat.end")
+        return "unmatched steady-state loop end";
+      if (!target)
+        continue;
+      if (!configured) {
+        if (guard != 0 || op != "rvm.config")
+          return "expected initial RVM configuration in tile prologue";
+        configured = true;
+        continue;
+      }
+      if (guard == 0 || guard == 1) {
+        if (!((op == "event.bind" && (i.id == 0 || i.id == 1)) ||
+              (op == "dma.load" && i.panel == 0)))
+          return "tile prefetch must contain only C and first A/B producers";
+      } else if (guard == -1 || guard == 2) {
+        if (!((op.starts_with("event.") && i.id == 3) || op == "dma.store" ||
+              op == "rvv.relu" || op == "rvv.fence"))
+          return "tile writeback must contain only the D epilogue";
+        if (guard == -1 && p.k) {
+          // Verify the specified interleaving point independently of
+          // the order in which the microkernel visits Acc registers.
+          int64_t issued = 0;
+          for (const Accumulator &acc : current.acc)
+            issued += acc.next;
+          bool submit =
+              op == "event.bind" || op == "dma.store" || op.starts_with("rvv.");
+          int64_t panel = current.rows * current.cols * current.steps;
+          if (issued != (submit ? p.retireAt : panel))
+            return "previous writeback disagrees with retire_at or panel end";
+        }
+      } else if (op == "dma.store" || op.starts_with("rvv.") ||
+                 (op.starts_with("event.") && i.id == 3) ||
+                 (op == "dma.load" && i.panel == 0)) {
+        return "missing guard for cross-tile DMA or postprocessing";
+      }
+      if (auto error = target->issue(i, 0); !error.empty())
+        return "issue " + std::to_string(pc) + " (" + i.op + "): " + error;
+    }
+    if (guard)
+      return "missing tile.end";
+    if (!initial)
+      if (auto error = previous.finish(true); !error.empty())
+        return "previous tile: " + error;
+    if (!final && !next.prefetched())
+      return "missing next tile prefetch";
+    return current.finish(final);
+  }
+};
+
+std::string verifyWave(const BDLPlan &p) {
+  Layout l(p);
+  // Check first/interior/last iterations within a stripe and both sides
+  // of a stripe change. The guarded program cannot observe any other
+  // coordinate property. Address rotations are bijections of slot pairs;
+  // handoff() proves their only cross-iteration alias by relative parity.
+  int64_t inner = std::min<int64_t>(l.innerTiles(), 3);
+  int64_t outer = std::min<int64_t>(l.outerTiles(), 3);
+  std::optional<TileVerifier> current(std::in_place, p);
+  for (int64_t t = 0; t < inner * outer; ++t) {
+    TileVerifier next(p);
+    next.first = (t + 1) % inner == 0;
+    WaveVerifier wave(p, *current, next, t == 0, t + 1 == inner * outer);
+    if (auto error = wave.run(); !error.empty())
+      return "cross-tile verification: " + error;
+    current.emplace(std::move(next));
+  }
+  return {};
+}
 } // namespace
 
 std::string buddy::bdl::verifyPlan(const BDLPlan &p) {
@@ -474,12 +706,14 @@ std::string buddy::bdl::verifyPlan(const BDLPlan &p) {
     return error;
   if (!p.m || !p.n)
     return {};
+  if (p.inter())
+    return verifyWave(p);
   TileVerifier first(p);
   if (std::string error = first.run(); !error.empty())
     return error;
-  // N is the outer loop. Only resident B carries state between M tiles.
-  // Prove the first and subsequent M-tile cases separately.
-  if (p.resident && p.m > p.tm)
+  // Prove the first and subsequent tiles of a stripe separately.
+  // Only the resident operand carries state between them.
+  if (p.resident && Layout(p).innerTiles() > 1)
     return TileVerifier(p, &first).run();
   return {};
 }

@@ -9,6 +9,8 @@
 
 #include "BDL/BDL.h"
 #include "llvm/Support/MathExtras.h"
+#include <algorithm>
+#include <limits>
 
 namespace buddy::bdl {
 
@@ -28,12 +30,47 @@ struct Layout {
     return m * panels() * aBytes() + n * panels() * bBytes() +
            2 * m * n * cdBytes();
   }
-  int64_t c() const { return BDLTargetInfo::engineBase; }
-  int64_t d() const { return c() + 3 * BDLTargetInfo::bankSize; }
+  int64_t innerTiles() const {
+    return p.order == "nm" ? llvm::divideCeil(p.m, p.tm)
+                           : llvm::divideCeil(p.n, p.tn);
+  }
+  int64_t outerTiles() const {
+    return p.order == "nm" ? llvm::divideCeil(p.n, p.tn)
+                           : llvm::divideCeil(p.m, p.tm);
+  }
+  int64_t tiles() const {
+    int64_t inner = innerTiles(), outer = outerTiles();
+    if (outer && inner > std::numeric_limits<int64_t>::max() / outer)
+      return std::numeric_limits<int64_t>::max();
+    return inner * outer;
+  }
+  int64_t inputSlots() const {
+    return p.inter() && panels() ? 2 : std::min(p.depth, panels());
+  }
+  int64_t outputSlots() const { return p.inter() ? 2 : 1; }
+  int64_t c(int64_t slot = 0) const {
+    return BDLTargetInfo::engineBase + slot * cdBytes();
+  }
+  int64_t d(int64_t slot = 0) const {
+    return c(slot) + 3 * BDLTargetInfo::bankSize;
+  }
+  int64_t slotStep() const {
+    return p.banks == "compact" ? aBytes() + bBytes() : BDLTargetInfo::bankSize;
+  }
   int64_t a(int64_t slot) const {
-    int64_t step =
-        p.banks == "compact" ? aBytes() + bBytes() : BDLTargetInfo::bankSize;
-    return c() + BDLTargetInfo::bankSize + slot * step;
+    return c() + BDLTargetInfo::bankSize + slot * slotStep();
+  }
+  // Static input slots alternate by panel. For odd panel counts the first
+  // slot flips at a tile boundary, or a stripe boundary for resident input.
+  int64_t address(const Instruction &i, int64_t tile, int64_t outer) const {
+    if (!p.inter() || !i.addr)
+      return i.addr;
+    if (i.role != "A" && i.role != "B")
+      return i.addr + (tile & 1) * cdBytes();
+    int64_t phase = p.resident && i.role[0] == p.residentRole() ? outer : tile;
+    if (!(panels() & phase & 1))
+      return i.addr;
+    return i.addr + (i.addr < a(1) ? slotStep() : -slotStep());
   }
   int64_t b(int64_t slot) const { return a(slot) + aBytes(); }
 };
