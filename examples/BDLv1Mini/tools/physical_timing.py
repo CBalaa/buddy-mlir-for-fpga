@@ -127,6 +127,8 @@ class _Storage:
         self.history = []
         self.truncated = False
         self.latest = {}
+        self.require_drain = plan.get("event_consumer") == "rvv"
+        self.pending_rvm = {}
         target = plan["target"]
         rows = plan["tm"] // target["mma_m"]
         cols = plan["tn"] // target["mma_n"]
@@ -178,6 +180,12 @@ class _Storage:
         task["buffer"] = name
         task["generation"] = self.generation[name]
         op = task["kind"]
+        if self.require_drain:
+            if op in ("rvm.load", "rvm.store"):
+                # Keep the newest access even for a shared resident slot.
+                self.pending_rvm[name] = task["id"]
+            elif op.startswith("dma.") and name in self.pending_rvm:
+                raise ValueError("DMA before explicit RVM drain")
         if op in ("dma.load", "rvm.store"):
             if not self.remaining[name]:
                 if self.latest.get(name, 0) > task["dispatch"]:
@@ -205,6 +213,24 @@ class _Storage:
 class _Timing:
     def __init__(self, plan, machine):
         self.plan = plan
+        self.event_consumer = plan.get("event_consumer", "rvm")
+        if self.event_consumer not in ("rvm", "rvv"):
+            raise ValueError("unknown event consumer")
+        if self.event_consumer == "rvv" and (
+            plan.get("pipeline") not in ("inter", "both")
+            or plan["mode"] != "double-buffer"
+            or plan["relu"]
+        ):
+            raise ValueError(
+                "RVV event consumer requires cross-tile double-buffer without ReLU"
+            )
+        self.defer_drain = plan.get("defer_drain", False)
+        if self.defer_drain and (
+            self.event_consumer != "rvv" or not 0 < plan["k"] <= plan["tk"]
+        ):
+            raise ValueError(
+                "deferred drain requires single-panel RVV event consumption"
+            )
         self.machine = machine
         self.cost = machine["dispatcher"]
         self.engines = {
@@ -228,6 +254,7 @@ class _Timing:
         self.valid_dma = Counter(A=0, B=0, C=0, D=0)
         self.banks = [[] for _ in range(plan["target"]["num_banks"])]
         self.events = {}
+        self.handshake = None
         self.descriptors = {}
         self.registers = {}
         self.readers = {}
@@ -291,7 +318,7 @@ class _Timing:
         else:
             transfer = 0
         if wait_for:
-            # WFE is local to RVM. Clear queues behind it. E6 sees the stall
+            # WFE is local to its consumer. Clear queues behind it. E6 stalls
             # only on FIFO backpressure or on observing the clear via ACK.
             released = max(start, max(d["end"] for d in wait_for))
             task["trigger"] = released
@@ -315,7 +342,7 @@ class _Timing:
                 interval = max(interval, delivery)
             cycles = params["latency"] + interval
         # The dependency lower bound excludes resource stalls. WFE can
-        # complete after both its preceding RVM work and all arrivals.
+        # complete after prior work on its own engine and all arrivals.
         path = max((d["path"] for d in (*deps, *wait_for)), default=0)
         path += self.machine["event_latency"] if wait_for else cycles
         task.update(issue=start, start=start, end=start + cycles, path=path)
@@ -342,6 +369,10 @@ class _Timing:
     def event(self, task, insn):
         op, eid = task["kind"], insn["id"]
         task["event"] = eid
+        vector = self.event_consumer == "rvv"
+        consumer = "vector" if vector else "matrix"
+        if vector and op.startswith("event."):
+            task["consumer"] = "rvv"
         if op == "event.bind":
             if eid in self.events:
                 raise ValueError("event rebound before unbind")
@@ -352,25 +383,58 @@ class _Timing:
         if not event:
             raise ValueError("unbound physical event")
         if op == "rvm.arrive":
+            if eid != 2:
+                raise ValueError("wrong RVM drain event")
+            if event["arrivals"]:
+                raise ValueError("duplicate RVM drain")
             self.submit(task, "matrix", [event["bind"]], barrier=True)
             event["arrivals"].append(task)
+            if not self.defer_drain:
+                self.handshake = ("event.wait", eid)
         elif op == "event.wait":
             if not event["arrivals"] or len(event["arrivals"]) != insn["count"]:
                 raise ValueError("physical wait deadlock or wrong event count")
             self.sync += 1
             self.submit(
-                task, "matrix", barrier=True, wait_for=event["arrivals"]
+                task, consumer, barrier=True, wait_for=event["arrivals"]
             )
             event["wait"] = task
+            self.handshake = ("event.clear", eid)
         elif op == "event.clear" and "wait" in event:
-            self.submit(task, "matrix", [event["wait"]])
+            self.submit(task, consumer, [event["wait"]])
             event["clear"] = task
+            self.handshake = ("event.ack", eid)
         elif op == "event.ack" and "clear" in event:
-            self.scalar(task, [event["clear"]], "ack")
+            if vector:
+                # v.inquire writes a GPR. Unbind consumes that response
+                # through a scalar shift, so E6 cannot pass this point.
+                self.submit(task, consumer, [event["clear"]])
+                delay = max(0, task["end"] - self.clock)
+                self.stalls["dispatcher_ack"] += delay
+                self.clock += delay + self.cost["ack"]
+                self.submission += self.cost["ack"]
+                task["shift_end"] = self.clock
+                if eid == 2:
+                    # The arrival bounds this drain. Later reads may
+                    # already be using the same resident slot.
+                    arrival = event["arrivals"][0]
+                    if (arrival["m"], arrival["n"]) != (task["m"], task["n"]):
+                        raise ValueError("wrong RVM drain tile")
+                    self.storage.pending_rvm = {
+                        slot: last
+                        for slot, last in self.storage.pending_rvm.items()
+                        if last > arrival["id"]
+                    }
+            else:
+                self.scalar(task, [event["clear"]], "ack")
             event["ack"] = task
+            self.handshake = ("event.unbind", eid)
         elif op == "event.unbind" and "ack" in event:
             self.scalar(task, [event["ack"]])
+            if vector:
+                task["path"] += self.cost["ack"]
             del self.events[eid]
+            self.handshake = None
             self.descriptors = {
                 d: ev for d, ev in self.descriptors.items() if ev != eid
             }
@@ -379,6 +443,10 @@ class _Timing:
 
     def dma(self, task, insn, tile):
         eid, desc = insn["id"], insn["desc"]
+        if not 0 <= desc < 4 or eid != (0, 0, 1, 3)[desc]:
+            raise ValueError("wrong DMA event")
+        if self.defer_drain and self.events.get(2, {}).get("arrivals"):
+            raise ValueError("DMA before E2 acknowledgement")
         if desc in self.descriptors or eid not in self.events:
             raise ValueError("busy DMA descriptor or unbound event")
         self.descriptors[desc] = eid
@@ -496,12 +564,20 @@ class _Timing:
         deps = [source]
         if reg in self.readers:
             deps.append(self.readers.pop(reg))
+        if self.event_consumer == "rvv":
+            # The descriptor may already be serving a later generation.
+            # Only an unobserved arrival for this exact transfer blocks us.
+            pending = self.events.get(source["event"], {})
+            if source in pending.get("arrivals", ()):
+                raise ValueError("matrix access before RVV DMA acknowledgement")
         self.submit(task, "matrix", deps, memory=size)
         self.registers[reg] = task
 
     def run(self):
         for pc, m, n, insn in dynamic_issues(self.plan):
             op = insn["op"]
+            if self.handshake and self.handshake != (op, insn["id"]):
+                raise ValueError("interrupted physical event handshake")
             task = {
                 "id": self.count,
                 "pc": pc,
@@ -565,6 +641,7 @@ class _Timing:
             raise ValueError("physical slots retain unread generations")
         if (
             self.events
+            or self.storage.pending_rvm
             or self.descriptors
             or self.outputs
             or self.latest_vector

@@ -158,3 +158,57 @@ for body, program, message in (
         assert message in str(error), error
     else:
         raise AssertionError(f"expected {message}")
+
+# A vector event acknowledgement must return to a GPR and feed the next
+# two instructions, even when a different GPR already contains zero.
+EVENTS = dict(
+    PLAN,
+    m=16,
+    event_consumer="rvv",
+    program=[
+        {"op": "event.bind", "id": 3},
+        {"op": "rvm.arrive", "id": 3},
+        {"op": "event.wait", "id": 3, "first": False, "count": 1},
+        {"op": "event.clear", "id": 3},
+        {"op": "event.ack", "id": 3},
+        {"op": "event.unbind", "id": 3},
+    ],
+)
+VECTOR = """
+ 1000: 6511 lui a0,0x4
+ 1002: 0541 addi a0,a0,16
+ 1004: 4585 li a1,1
+ 1006: 4681 li a3,0
+ 1008: 0305100b .insn
+ 100c: 00d0300b .insn
+ 1010: 0835a00b .insn
+ 1014: 0c30200b .insn
+ 1018: 0030260b .insn
+ 101c: 00565613 srli a2,a2,0x5
+ 1020: 0306100b .insn
+ 1024: 8082 ret
+"""
+assert verify_trace(VECTOR, EVENTS) == 6
+compressed = (
+    VECTOR.replace("00565613", "8215")
+    .replace("1020:", "101e:")
+    .replace("1024:", "1022:")
+)
+assert verify_trace(compressed, EVENTS) == 6
+for old, bad in (
+    ("0541 addi a0,a0,16", "0505 addi a0,a0,1"),
+    ("0835a00b", "00e5b00b"),  # RVM wait
+    ("0c30200b", "0c20200b"),  # wrong event
+    ("0030260b", "0030200b"),  # discarded query
+    ("0030260b", "0030a60b"),  # nonzero rs1
+    ("00565613", "00665613"),  # wrong shift still yields zero
+    ("00565613", "0056d613"),  # shift a different register
+    ("0306100b", "0306900b"),  # known zero without a dependency
+    ("0306100b", "0206100b"),  # wrong unbind ID
+):
+    try:
+        verify_trace(VECTOR.replace(old, bad), EVENTS)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"accepted invalid RVV event {bad}")

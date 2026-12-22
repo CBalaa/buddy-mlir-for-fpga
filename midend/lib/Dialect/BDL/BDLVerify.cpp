@@ -25,6 +25,11 @@ std::string checkLayout(const BDLPlan &p) {
   if (p.mode != "serial" && p.mode != "double-buffer" &&
       p.mode != "merge-ab-drain")
     return "unknown synchronization mode";
+  if (p.eventConsumer != "rvm" && p.eventConsumer != "rvv")
+    return "unknown event consumer";
+  if (p.eventConsumer == "rvv" &&
+      (!p.inter() || p.mode != "double-buffer" || p.relu))
+    return "RVV event consumer requires cross-tile double-buffer without ReLU";
   if (p.depth != (p.mode == "serial" ? 1 : 2))
     return "buffer depth incompatible with synchronization mode";
   if (p.order != "nm" && (p.pipeline.empty() || p.order != "mn"))
@@ -52,6 +57,8 @@ std::string checkLayout(const BDLPlan &p) {
     return "insufficient Acc registers for output tile";
 
   Layout l(p);
+  if (p.deferDrain && (p.eventConsumer != "rvv" || l.panels() != 1))
+    return "deferred drain requires single-panel RVV event consumption";
   if (p.inter() && (!p.m || !p.n || (p.m <= p.tm && p.n <= p.tn)))
     return "cross-tile pipeline requires multiple output tiles";
   if (!p.inter() || !p.k) {
@@ -137,7 +144,7 @@ struct TileVerifier {
   bool seedReady = false, outputReady = false, written = false;
   bool vectorBusy = false, activated = false;
   int64_t stored = 0;
-  // The single RVM0 consumer port must be clear and acknowledged by E6
+  // The selected consumer port must be clear and acknowledged by E6
   // before it can be rebound. No other issues can split this handshake.
   StringRef required;
   int64_t port = -1;
@@ -255,6 +262,13 @@ struct TileVerifier {
       if (i.id != 2 || e.arrivals)
         return "invalid RVM drain event";
       ++e.arrivals;
+      if (p.deferDrain) {
+        // A deferred arrival must cover every store, even on the final
+        // tile. No further matrix operations can enter this generation.
+        if (stored != rows * cols)
+          return "deferred drain before all matrix stores";
+        return {};
+      }
       required = "event.wait";
       port = i.id;
     } else if (i.op == "event.wait") {
@@ -498,9 +512,8 @@ struct TileVerifier {
     return finish(true);
   }
 
-  // The only state carried *into* a tile is an outstanding C transfer,
-  // the first A/B panel, and the retained input, if any. The other live
-  // value on this edge, D(t-1), is already drained and separately owned.
+  // Check the incoming C transfer, first A/B panel and retained input.
+  // WaveVerifier tracks D(t-1) and its potentially outstanding E2 separately.
   bool prefetched() const {
     if (!busy[2] || events[1].arrivals != 1)
       return false;
@@ -543,11 +556,18 @@ struct WaveVerifier {
                bool initial, bool final)
       : p(p), current(current), next(next), previous(p), initial(initial),
         final(final) {
-    // Established by finish(false) on the preceding outer iteration.
-    previous.outputReady = !initial;
+    // Reconstruct the proven state on the preceding backedge. E2 protects
+    // both input slots and the D stores until its consumer acknowledges it.
+    previous.outputReady = !initial && !p.deferDrain;
+    if (!initial && p.deferDrain) {
+      previous.stored = previous.rows * previous.cols;
+      previous.events[2] = {true, 1};
+    }
   }
 
   std::string handoff() {
+    if (!initial && previous.events[2].bound)
+      return "next tile reuses slots before the previous E2 unbind";
     auto panels = current.l.panels();
     if (!current.seedReady || current.stored ||
         current.nextPanel[0] != panels || current.nextPanel[1] != panels ||
@@ -572,8 +592,8 @@ struct WaveVerifier {
         const Slot &retained = current.input[role][k];
         if (retained.version != k || retained.pending)
           return "resident panel lost before next tile";
-        // The consumer of next is issued only after the current tile's
-        // drain. The earlier read can remain in flight until then.
+        // Shared reads can overlap. Each E2 covers only its own prefix
+        // of the read stream. Replacing the input requires a full handoff.
         next.input[role][k].version = k;
       }
     }
@@ -646,17 +666,24 @@ struct WaveVerifier {
               (op == "dma.load" && i.panel == 0)))
           return "tile prefetch must contain only C and first A/B producers";
       } else if (guard == -1 || guard == 2) {
-        if (!((op.starts_with("event.") && i.id == 3) || op == "dma.store" ||
-              op == "rvv.relu" || op == "rvv.fence"))
+        bool deferredWait = p.deferDrain && i.id == 2 &&
+                            op.starts_with("event.") && op != "event.bind";
+        if (!(deferredWait || (op.starts_with("event.") && i.id == 3) ||
+              op == "dma.store" || op == "rvv.relu" || op == "rvv.fence"))
           return "tile writeback must contain only the D epilogue";
         if (guard == -1 && p.k) {
+          // The deferred protocol allows independent matrix work but no
+          // DMA submission between an RVM arrival and its acknowledgement.
+          // The previous tile's verifier cannot see the current tile's E2.
+          if (p.deferDrain && op == "dma.store" && current.events[2].arrivals)
+            return "DMA before deferred E2 acknowledgement";
           // Verify the specified interleaving point independently of
           // the order in which the microkernel visits Acc registers.
           int64_t issued = 0;
           for (const Accumulator &acc : current.acc)
             issued += acc.next;
-          bool submit =
-              op == "event.bind" || op == "dma.store" || op.starts_with("rvv.");
+          bool submit = deferredWait || op == "event.bind" ||
+                        op == "dma.store" || op.starts_with("rvv.");
           int64_t panel = current.rows * current.cols * current.steps;
           if (issued != (submit ? p.retireAt : panel))
             return "previous writeback disagrees with retire_at or panel end";
@@ -665,6 +692,12 @@ struct WaveVerifier {
                  (op.starts_with("event.") && i.id == 3) ||
                  (op == "dma.load" && i.panel == 0)) {
         return "missing guard for cross-tile DMA or postprocessing";
+      }
+      if (p.deferDrain && !guard && i.id == 2 && op.starts_with("event.")) {
+        if (op != "event.bind")
+          return "deferred E2 consumption needs a previous or final tile guard";
+        if (previous.events[2].bound || current.outputReady)
+          return "E2 rebound before release or after completion";
       }
       if (auto error = target->issue(i, 0); !error.empty())
         return "issue " + std::to_string(pc) + " (" + i.op + "): " + error;
@@ -676,6 +709,18 @@ struct WaveVerifier {
         return "previous tile: " + error;
     if (!final && !next.prefetched())
       return "missing next tile prefetch";
+    if (!final && p.deferDrain) {
+      // Only this completed sequence of issues can cross the backedge.
+      // Check all other exit invariants on a copy after projecting the
+      // mandatory next-tile acknowledgement. No slot is released here.
+      if (!current.events[2].bound || current.events[2].arrivals != 1 ||
+          current.outputReady || current.stored != current.rows * current.cols)
+        return "missing outstanding E2 on deferred drain backedge";
+      TileVerifier projected = current;
+      projected.acknowledge(2);
+      projected.events[2] = {};
+      return projected.finish(false);
+    }
     return current.finish(final);
   }
 };

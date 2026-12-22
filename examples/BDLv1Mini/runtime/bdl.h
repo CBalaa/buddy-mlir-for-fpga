@@ -62,9 +62,9 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
                    "i"(b)                                                      \
                    : "memory")
 
-// Event consumer is RVM0 (bit 8, valid bit 14). Preserve the sequence
-// m.wfe, m.clear, ordered CSR access, unbind from the reference runtime.
-// Reading 0x811 orders operations. Its value is not a completion flag.
+#ifndef BDL_RVV_EVENTS
+#define BDL_RVV_EVENTS 0
+#endif
 #define BDL_WRITE(form, imm, value)                                            \
   __asm__ volatile(".insn i 0x0b, " #form                                      \
                    ", x0, %0, %1" ::"r"((uintptr_t)(value)),                   \
@@ -75,8 +75,31 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
                    :                                                           \
                    : "i"(imm)                                                  \
                    : "memory")
-#define bdl_bind(id) BDL_WRITE(1, 16 * (id), 0x4100)
 #define bdl_m_arrive(id) BDL_ZERO(3, 4 * (id) + 1)
+#if BDL_RVV_EVENTS
+// RVV0 (bit 4, valid bit 14) leaves unrelated RVM work in flight.
+// m.arrive still produces the explicit E2 drain. The verifier pairs every
+// acknowledgement with its immediate unbind. Emit both in one asm block:
+// v.inquire returns five bits, so the dependent shift creates a real zero
+// register value for Patch15 only after the preceding v.clear has retired.
+#define bdl_bind(id) BDL_WRITE(1, 16 * (id), 0x4010)
+#define bdl_wait(id, count) BDL_WRITE(2, 128 + (id), count)
+#define bdl_clear(id) BDL_ZERO(2, 192 + (id))
+#define bdl_ack(id) ((void)0)
+#define bdl_unbind(id)                                                         \
+  do {                                                                         \
+    uintptr_t reply;                                                           \
+    __asm__ volatile(".insn i 0x0b, 2, %0, x0, %1\n\t"                         \
+                     "srli %0, %0, 5\n\t"                                      \
+                     ".insn i 0x0b, 1, x0, %0, %2"                             \
+                     : "=&r"(reply)                                            \
+                     : "i"(id), "i"(16 * (id))                                 \
+                     : "memory");                                              \
+  } while (0)
+#else
+// RVM0 (bit 8, valid bit 14). Reading 0x811 orders operations.
+// Its value is not a completion flag.
+#define bdl_bind(id) BDL_WRITE(1, 16 * (id), 0x4100)
 #define bdl_wait(id, count) BDL_WRITE(3, 4 * (id) + 2, count)
 #define bdl_clear(id) BDL_ZERO(3, 4 * (id) + 3)
 #define bdl_ack(id) __asm__ volatile("csrr x0, 0x811" ::: "memory")
@@ -90,6 +113,8 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
                      : "i"(16 * (id))                                          \
                      : "memory");                                              \
   } while (0)
+
+#endif
 
 // E_ARRIVE configures the *next* same-hart launch. Keep them adjacent
 // and use immutable descriptors, so overlap never rewrites an in-flight

@@ -42,6 +42,7 @@ enum class Phase { Free, Bound, Waited, Cleared, Acknowledged };
 struct Event {
   Phase phase;
   Word count;
+  bool vectorConsumer;
 } events[NoEvent];
 unsigned pendingDMA = NoEvent, clearing = NoEvent;
 // Even though data copies execute synchronously in this interpreter, the
@@ -241,6 +242,33 @@ void launch(Word cmd) {
   ++dmaCount;
 }
 
+void requireRVVSetup() {
+  require((csr[0x300] & (3 << 9)) && !csr[0x802] && !csr[0x803] &&
+              csr[0x804] == 1,
+          "missing RVV setup");
+}
+
+// Both srli and c.srli are valid. Check the actual dependency in the BIN,
+// then let the ordinary scalar decoder execute it with a nonzero result.
+void acknowledgeVectorEvent(unsigned id, unsigned rd) {
+  require(rd && clearing == id && events[id].vectorConsumer,
+          "invalid v.inquire acknowledgement");
+  require(pc + 12 <= TextEnd, "truncated v.inquire acknowledgement");
+  uint32_t shift, unbind;
+  std::memcpy(&shift, memory(pc + 4, 4), 4);
+  bool compressedShift = (shift & 3) != 3;
+  require(compressedShift ? rd >= 8 && rd < 16 &&
+                                (shift & 0xffff) == (0x8015 | ((rd - 8) << 7))
+                          : shift == (0x00505013 | (rd << 15) | (rd << 7)),
+          "v.inquire requires dependent srli by 5");
+  std::memcpy(&unbind, memory(pc + (compressedShift ? 6 : 8), 4), 4);
+  require(unbind == (0x100b | (id << 24) | (rd << 15)),
+          "v.inquire requires matching Event unbind");
+  x[rd] = 0x1f; // masterId and phaseValid occupy only the low five bits.
+  events[id].phase = Phase::Acknowledged;
+  clearing = NoEvent;
+}
+
 void custom(unsigned form, unsigned rd, unsigned rs1, unsigned imm) {
   Word value = x[rs1];
   if (form == 0) {
@@ -261,14 +289,28 @@ void custom(unsigned form, unsigned rd, unsigned rs1, unsigned imm) {
     return;
   }
 
-  unsigned id = form == 1 ? imm / 16 : imm / 4;
-  require(!rd && id < NoEvent, "invalid Event ID or destination");
+  bool vector = form == 2;
+  unsigned id = form == 1 ? imm / 16 : vector ? imm & 63 : imm / 4;
+  require(id < NoEvent && (!vector || imm < 256), "invalid Event ID");
   Event &event = events[id];
+  if (vector) {
+    requireRVVSetup();
+    require(event.vectorConsumer, "wrong Event consumer");
+    if (imm < 64) {
+      require(!rs1, "invalid v.inquire source");
+      acknowledgeVectorEvent(id, rd);
+      return;
+    }
+  }
+  require(!rd, "invalid Event destination");
+  bool consumer = vector || (form == 3 && !event.vectorConsumer);
+  unsigned kind = vector ? imm / 64 : imm % 4;
   if (form == 1 && imm % 16 == 0) {
     require(rs1, "Event control requires rs1 != x0");
-    if (value == 0x4100 && event.phase == Phase::Free)
+    if ((value == 0x4100 || value == 0x4010) && event.phase == Phase::Free) {
+      event.vectorConsumer = value == 0x4010;
       event.phase = Phase::Bound;
-    else if (!value && event.phase == Phase::Acknowledged) {
+    } else if (!value && event.phase == Phase::Acknowledged) {
       for (auto &bound : descriptorEvent)
         if (bound == id)
           bound = NoEvent;
@@ -278,11 +320,11 @@ void custom(unsigned form, unsigned rd, unsigned rs1, unsigned imm) {
   } else if (form == 3 && imm % 4 == 1 && !value &&
              event.phase == Phase::Bound) {
     ++event.count;
-  } else if (form == 3 && imm % 4 == 2 && value &&
-             event.phase == Phase::Bound && event.count == value) {
+  } else if (consumer && kind == 2 && value && event.phase == Phase::Bound &&
+             event.count == value) {
     event.phase = Phase::Waited;
-  } else if (form == 3 && imm % 4 == 3 && !value &&
-             event.phase == Phase::Waited && clearing == NoEvent) {
+  } else if (consumer && kind == 3 && !rs1 && event.phase == Phase::Waited &&
+             clearing == NoEvent) {
     event.phase = Phase::Cleared;
     event.count = 0;
     clearing = id;
@@ -351,9 +393,7 @@ void ztt(unsigned op, unsigned rd, unsigned lhs, unsigned rhs) {
 
 // VLEN=256, e32/m1, all padded output tiles use full groups of eight.
 void rvv(unsigned rd, unsigned rs1) {
-  require((csr[0x300] & (3 << 9)) && !csr[0x802] && !csr[0x803] &&
-              csr[0x804] == 1,
-          "missing RVV setup");
+  requireRVVSetup();
   switch (vectorStage) {
   case 0:
     require((insn & 0xfff0707f) == 0x0d007057 && rd && rs1 && x[rs1] &&
@@ -621,7 +661,8 @@ void execute() {
     if (insn == 0x12000073) // sfence.vma
       break;
     if (insn == 0x81102073) {
-      require(clearing < NoEvent, "Event acknowledgement without clear");
+      require(clearing < NoEvent && !events[clearing].vectorConsumer,
+              "Event acknowledgement without RVM clear");
       events[clearing].phase = Phase::Acknowledged;
       clearing = NoEvent;
       break;

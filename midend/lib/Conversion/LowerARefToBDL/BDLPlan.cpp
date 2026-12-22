@@ -19,9 +19,14 @@ struct Scheduler {
   Layout l;
   int64_t rows, cols;
 
-  explicit Scheduler(BDLPlan &plan)
-      : p(plan), l(plan), rows(p.tm / Target::mmaM), cols(p.tn / Target::mmaN) {
-  }
+  bool earlyInput, lateWrite;
+
+  Scheduler(BDLPlan &plan, WaitPlacement placement)
+      : p(plan), l(plan), rows(p.tm / Target::mmaM), cols(p.tn / Target::mmaN),
+        earlyInput(placement == WaitPlacement::EarlyInput ||
+                   placement == WaitPlacement::Edges),
+        lateWrite(placement == WaitPlacement::LateWrite ||
+                  placement == WaitPlacement::Edges) {}
 
   Instruction &add(const char *name, int64_t id = 0) {
     Instruction &i = p.program.emplace_back();
@@ -42,7 +47,8 @@ struct Scheduler {
   void drain() {
     add("event.bind", Drained);
     add("rvm.arrive", Drained);
-    wait(Drained);
+    if (!p.deferDrain)
+      wait(Drained);
   }
 
   void dma(Descriptor desc, Event event, int64_t addr, int64_t panel = 0) {
@@ -145,21 +151,31 @@ struct Scheduler {
           mma.reg = Target::mRegs + r * cols + c;
           mma.lhs = group(s) + r;
           mma.rhs = group(s) + rows + c;
-          // The prior D has already been drained to a different SPM
-          // slot. Start its epilogue while this tile uses the Acc file.
+          // The prior D has its own SPM slot. Confirm any outstanding
+          // drain and start its epilogue while this tile uses the Acc file.
           // Only acknowledge the DMA after issuing the remaining MMAs.
-          if (retirePrevious && ++issued == p.retireAt)
+          if (retirePrevious && ++issued == p.retireAt) {
+            if (p.deferDrain) {
+              // The current tile's independent loads and initial MMA(s)
+              // can issue before the scalar observes the previous drain.
+              // That drain protects both D(t-1) and the input slots that
+              // the DMA for t+1 is about to reuse.
+              tile(-1, [&] { wait(Drained); });
+              tile(1, [&] { startTile(); });
+            }
             tile(-1, [&] { writeback(); });
+          }
         }
     }
-    if (retirePrevious)
+    if (retirePrevious && !lateWrite)
       tile(-1, [&] { wait(Written); });
   }
 
   void step(int64_t panel, bool last, bool first = false) {
-    wait(InputsReady, 2);
+    if (!first || !earlyInput)
+      wait(InputsReady, 2);
     bool intra = p.depth == 2 && p.pipeline != "inter";
-    if (last && p.inter()) {
+    if (last && p.inter() && !p.deferDrain) {
       // Acknowledging the last input pair releases both descriptors.
       // The next tile's panel 0 occupies the other input slot, including
       // for an odd number of panels. Its completion is consumed next tile.
@@ -177,7 +193,7 @@ struct Scheduler {
   }
 
   // For t>0 the preceding iteration left C(t), AB(t,0) in flight and
-  // D(t-1) drained. Only these lifetimes cross the outer loop backedge.
+  // D(t-1) drained or awaiting its E2 acknowledgement on the loop backedge.
   // E0/E1/E2/E3 each have one use at a time and all waits stay contiguous.
   void crossTile() {
     const int64_t panels = l.panels();
@@ -186,6 +202,10 @@ struct Scheduler {
       startTile();
     });
     wait(SeedReady);
+    // m.wfe drains prior RVM operations. Keep it ahead of the C loads
+    // when the input transfers can finish alongside the seed DMA.
+    if (earlyInput)
+      wait(InputsReady, 2);
     if (!panels)
       tile(1, [&] { startTile(); });
     accumulators(C);
@@ -210,8 +230,14 @@ struct Scheduler {
       });
     }
     accumulators(D);
+    // D(t-1) and D(t) occupy disjoint slots. Finish the previous DMA
+    // handshake after issuing the current stores, before their E2 drain.
+    if (lateWrite)
+      tile(-1, [&] { wait(Written); });
     drain();
     tile(2, [&] {
+      if (p.deferDrain)
+        wait(Drained);
       writeback();
       wait(Written);
     });
@@ -251,7 +277,10 @@ struct Scheduler {
 };
 } // namespace
 
-std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident) {
+std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
+                                 WaitPlacement placement) {
+  if (plan.eventConsumer != "rvm" && plan.eventConsumer != "rvv")
+    return "unknown event consumer";
   if (!plan.pipeline.empty() && plan.pipeline != "serial" &&
       plan.pipeline != "intra" && !plan.inter())
     return "expected serial, intra, inter or both";
@@ -314,7 +343,17 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident) {
     plan.resident = allowResident && plan.m && plan.n && plan.k &&
                     (!autoResident || Layout(plan).innerTiles() > 1) &&
                     Layout(plan).panels() <= plan.depth;
-    Scheduler(plan).run();
+    if (plan.eventConsumer == "rvv" &&
+        (!plan.inter() || plan.mode != "double-buffer" || plan.relu))
+      return "RVV event consumer requires cross-tile double-buffer without "
+             "ReLU";
+    if (plan.deferDrain &&
+        (plan.eventConsumer != "rvv" || Layout(plan).panels() != 1))
+      return "deferred drain requires single-panel RVV event consumption";
+    if (placement != WaitPlacement::Original &&
+        (!plan.inter() || Layout(plan).panels() != 1))
+      return "wait placement requires a single-panel cross-tile pipeline";
+    Scheduler(plan, placement).run();
     error = verifyPlan(plan);
     if (error.empty())
       return {};
@@ -484,6 +523,10 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
     result["b_first"] = p.bFirst;
     result["inputs_first"] = p.inputsFirst;
     result["retire_at"] = p.retireAt;
+    if (p.eventConsumer != "rvm")
+      result["event_consumer"] = p.eventConsumer;
+    if (p.deferDrain)
+      result["defer_drain"] = true;
   }
   os << json::Value(std::move(result)) << '\n';
 }

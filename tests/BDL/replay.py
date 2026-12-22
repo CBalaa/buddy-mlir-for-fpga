@@ -12,6 +12,7 @@ from pathlib import Path
 
 exe, image = sys.argv[1], Path(sys.argv[2])
 patch15 = "--patch15" in sys.argv
+rvv_events = "--rvv-events" in sys.argv
 tables = 0x30000 if patch15 else 0x20000
 data = bytearray(tables + 0x2400)
 code = [0x00008F97]  # auipc x31,8, base of literal pool
@@ -38,13 +39,21 @@ def dma_reg(reg, value):
 
 
 def bind():
-    literal(0x4100)
+    literal(0x4010 if rvv_events else 0x4100)
     code.append(0x0005100B)
 
 
 def consume():
     literal(1)
-    code.extend([0x0025300B, 0x0030300B, 0x81102073, 0x00000613, 0x0006100B])
+    if rvv_events:
+        # v.wfe, v.clear, v.inquire a2, srli a2,a2,5, unbind from a2
+        code.extend(
+            [0x0805200B, 0x0C00200B, 0x0000260B, 0x00565613, 0x0006100B]
+        )
+    else:
+        code.extend(
+            [0x0025300B, 0x0030300B, 0x81102073, 0x00000613, 0x0006100B]
+        )
 
 
 # Two identity-mapped Sv39 leaves for the engine window and shared DDR.
@@ -97,6 +106,8 @@ for i in range(128):
     write(ddr + 4096 + i * 4, 0xFDFDFDFD)
 for i in range(256):
     write(ddr + 8192 + i * 4, (0xFFFFFF38, 0x7FFFFFFF, 51)[i % 3])
+literal(3 << 9)
+code.extend([0x30052073, 0x80205073, 0x80305073, 0x8040D073])
 for i in range(3):
     transfer(i)
 code.append(0xD640002B)
@@ -118,8 +129,6 @@ code.append(0xACB5042B)
 bind()
 code.append(0x0010300B)  # RVM arrival
 consume()
-literal(3 << 9)
-code.extend([0x30052073, 0x80205073, 0x80305073, 0x8040D073])
 literal(8, 11)
 for i in range(32):
     literal(spm + 12288 + 32 * i)
@@ -174,6 +183,23 @@ def run(program, error=None, limit=10000, host_steps=0):
         }
 
 
+if rvv_events:
+    run(code)
+    for word, replacement, error in (
+        (0x0805200B, 0x0025300B, "wait count"),
+        (0x0000260B, 0x81102073, "RVM clear"),
+        (0x0000260B, 0x0000200B, "v.inquire"),
+        (0x0000260B, 0x0005260B, "v.inquire source"),
+        (0x00565613, 0x00000613, "dependent srli"),
+        (0x00565613, 0x00665613, "dependent srli"),
+        (0x0006100B, 0x0006900B, "matching Event unbind"),
+        (0x8040D073, 0x13, "RVV setup"),
+    ):
+        changed = code.copy()
+        changed[code.index(word)] = replacement
+        run(changed, error)
+    sys.exit(0)
+
 if patch15:
     # An incorrect Host reset vector must fail before the first Device fetch.
     host = [
@@ -198,6 +224,7 @@ if patch15:
     sys.exit(0)
 
 subprocess.run([sys.executable, *sys.argv, "--patch15"], check=True)
+subprocess.run([sys.executable, *sys.argv, "--rvv-events"], check=True)
 run(code)
 # Two launches using the same descriptor before the first acknowledgment
 # must fail even if the interpreter has already copied the payload.

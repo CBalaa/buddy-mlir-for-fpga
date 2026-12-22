@@ -83,6 +83,21 @@ class Machine:
         require(c.shape == (m, n) and c.dtype == np.int32, "bad C input")
         require(queue_limit >= 0, "queue limit must be nonnegative")
         self.plan = plan
+        self.event_consumer = plan.get("event_consumer", "rvm")
+        require(self.event_consumer in ("rvm", "rvv"), "unknown event consumer")
+        if self.event_consumer == "rvv":
+            require(
+                plan.get("pipeline") in ("inter", "both")
+                and plan["mode"] == "double-buffer"
+                and not plan["relu"],
+                "RVV event consumer requires cross-tile double-buffer without ReLU",
+            )
+        self.defer_drain = plan.get("defer_drain", False)
+        if self.defer_drain:
+            require(
+                self.event_consumer == "rvv" and 0 < k <= tk,
+                "deferred drain requires single-panel RVV event consumption",
+            )
         if not m or not n:
             # There are no DMA descriptors or input transfers for this ABI.
             a = b = np.empty((0, 0), dtype=np.int8)
@@ -102,6 +117,7 @@ class Machine:
         # or hand the memory to another engine.
         self.pending_dma = {}
         self.pending_matrix = []
+        self.drain_point = None
         # Pending accesses and live generations are distinct. An idle slot
         # may still hold the wrong panel of a different output tile.
         self.stream = Program(plan)
@@ -187,6 +203,8 @@ class Machine:
         require(self.events.get(eid) == "bound", "DMA without a bound event")
         require(desc not in self.pending_dma, "DMA descriptor reused in flight")
         require(eid == (0, 0, 1, 3)[desc], "wrong DMA event")
+        if self.defer_drain:
+            require(self.drain_point is None, "DMA before E2 acknowledgement")
         require(
             (desc == 3) == (insn["op"] == "dma.store"), "wrong DMA direction"
         )
@@ -382,7 +400,7 @@ class Machine:
             self.counts["rvv_vectors"] += 1
         self.slots[span].publish()
 
-    def event(self, op, eid, count):
+    def event(self, op, eid, count, tile):
         require(0 <= eid < 64, "invalid event number")
         state = self.events.get(eid)
         if op == "event.bind":
@@ -390,9 +408,12 @@ class Machine:
             self.events[eid] = "bound"
         elif op == "event.wait":
             require(state == "bound" and 0 < count <= 65535, "invalid wait")
-            # m.wfe drains preceding matrix issues. Its completion may only
-            # depend on producers that the single E6 issuer already submitted.
-            self.drain(self.rvm, self.complete_matrix)
+            # Only m.wfe drains preceding matrix issues. v.wfe waits on
+            # arrivals independently of the RVM queue. In either case the
+            # producer must have been submitted before the wait, and E2's
+            # producer remains an ordered rvm.arrive.
+            if self.event_consumer == "rvm":
+                self.drain(self.rvm, self.complete_matrix)
             while self.arrivals[eid] < count:
                 require(self.dma, "deadlock waiting for an unissued producer")
                 self.complete_dma(self.dma.popleft())
@@ -411,6 +432,10 @@ class Machine:
             self.handshake = ("event.ack", eid)
         elif op == "event.ack":
             require(state == "cleared", "scalar acknowledgement before clear")
+            if self.event_consumer == "rvv":
+                # v.inquire writes a scalar register. Its dependent shift
+                # and unbind establish observation of the preceding clear.
+                self.counts["rvv_inquires"] += 1
             if eid == 0:
                 self.panel += 1
             self.events[eid] = "acknowledged"
@@ -422,7 +447,13 @@ class Machine:
             }
             # Only the opt-in merged schedule uses the input wait as
             # proof that previous RVM readers have finished with a slot.
-            if eid == 2 or (eid == 0 and self.plan["mode"] == "merge-ab-drain"):
+            if eid == 2:
+                require(self.drain_point is not None, "missing RVM drain")
+                owner, prefix = self.drain_point
+                require(owner == tile, "wrong RVM drain tile")
+                del self.pending_matrix[:prefix]
+                self.drain_point = None
+            elif eid == 0 and self.plan["mode"] == "merge-ab-drain":
                 self.pending_matrix.clear()
         elif op == "event.unbind":
             require(
@@ -441,7 +472,7 @@ class Machine:
                 f"interrupted event handshake, expected {self.handshake}",
             )
         if op.startswith("event."):
-            self.event(op, insn["id"], insn["count"])
+            self.event(op, insn["id"], insn["count"], (m, n))
         elif op in ("dma.load", "dma.store"):
             self.launch(insn, m, n, insn["panel"])
         elif op == "rvm.config":
@@ -451,9 +482,15 @@ class Machine:
             self.configured = True
         elif op == "rvm.arrive":
             require(insn["id"] == 2, "wrong RVM drain event")
+            require(self.drain_point is None, "duplicate RVM drain")
             self.drain(self.rvm, self.complete_matrix)
+            # This E2 only covers operations through this arrival. A
+            # single-panel RVV program may issue the next tile's reads
+            # before it acknowledges the preceding tile's drain.
+            self.drain_point = ((m, n), len(self.pending_matrix))
             self.arrive(insn["id"])
-            self.handshake = ("event.wait", insn["id"])
+            if not self.defer_drain:
+                self.handshake = ("event.wait", insn["id"])
         elif op in ("rvm.load", "rvm.store", "rvm.mma"):
             self.matrix(insn, m, n)
         elif op == "rvv.relu":

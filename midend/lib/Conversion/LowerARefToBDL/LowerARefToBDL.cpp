@@ -274,6 +274,16 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
   Option<std::string> order{
       *this, "order", llvm::cl::init("nm"),
       llvm::cl::desc("Outer to inner output axes: nm or mn")};
+  Option<std::string> eventConsumer{
+      *this, "event-consumer", llvm::cl::init("rvm"),
+      llvm::cl::desc("Event consumer: rvm or rvv")};
+  Option<bool> deferDrain{
+      *this, "defer-drain", llvm::cl::init(false),
+      llvm::cl::desc("Consume the pending matrix drain on the next tile")};
+  Option<std::string> waitPlacement{
+      *this, "wait-placement", llvm::cl::init("original"),
+      llvm::cl::desc("Single-panel cross-tile waits: original, early-input, "
+                     "late-write or edges")};
   Option<std::string> mode{
       *this, "mode", llvm::cl::init(BDLTargetInfo::mode),
       llvm::cl::desc("serial, double-buffer or merge-ab-drain (default follows "
@@ -355,7 +365,21 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
     // before issuing any DMA. Reuse therefore does not depend on alias
     // annotations on the caller's original A/B/C/D pointers.
 
-    if (std::string error = schedule(p, !resident.hasValue()); !error.empty()) {
+    p.eventConsumer = eventConsumer.getValue();
+    p.deferDrain = deferDrain;
+    WaitPlacement placement = WaitPlacement::Original;
+    if (waitPlacement == "early-input")
+      placement = WaitPlacement::EarlyInput;
+    else if (waitPlacement == "late-write")
+      placement = WaitPlacement::LateWrite;
+    else if (waitPlacement == "edges")
+      placement = WaitPlacement::Edges;
+    else if (waitPlacement != "original") {
+      module.emitError("unknown wait placement");
+      return signalPassFailure();
+    }
+    if (std::string error = schedule(p, !resident.hasValue(), placement);
+        !error.empty()) {
       module.emitError("cannot plan BDL GEMM: ") << error;
       return signalPassFailure();
     }

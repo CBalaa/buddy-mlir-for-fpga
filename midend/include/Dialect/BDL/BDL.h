@@ -64,6 +64,10 @@ struct BDLPlan {
   std::string pipeline, order = "nm";
   bool bFirst = false, inputsFirst = false;
   int64_t retireAt = 1;
+  // RVM consumes events by default. RVV requires explicit matrix drains.
+  std::string eventConsumer = "rvm";
+  // Carry the outstanding E2 from the final m.arrive to the next tile.
+  bool deferDrain = false;
   bool inter() const { return pipeline == "inter" || pipeline == "both"; }
   char residentRole() const { return order == "nm" ? 'B' : 'A'; }
   std::vector<Instruction> program;

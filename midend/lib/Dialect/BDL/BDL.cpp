@@ -105,6 +105,17 @@ template <typename IO, typename P> void config(IO &io, P &p) {
     io("b_first", p.bFirst);
     io("inputs_first", p.inputsFirst);
     io("retire_at", p.retireAt);
+    if constexpr (std::is_same_v<IO, Reader>) {
+      if (io.dict.get("event_consumer"))
+        io("event_consumer", p.eventConsumer);
+      if (io.dict.get("defer_drain"))
+        io("defer_drain", p.deferDrain);
+    } else {
+      if (p.eventConsumer != "rvm")
+        io("event_consumer", p.eventConsumer);
+      if (p.deferDrain)
+        io("defer_drain", p.deferDrain);
+    }
     if constexpr (std::is_same_v<IO, Reader>)
       io.bad |= p.pipeline.empty();
   }

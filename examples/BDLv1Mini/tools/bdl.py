@@ -458,6 +458,22 @@ def parse_args():
     )
     # Send only explicit overrides. The target owns the physical defaults
     # and the requested schedule may still need a resource fallback.
+    parser.add_argument(
+        "--event-consumer",
+        choices=("rvm", "rvv"),
+        help="issue Event waits on RVM (default) or RVV (cross-tile double-buffer GEMM)",
+    )
+    parser.add_argument(
+        "--wait-placement",
+        choices=("original", "early-input", "late-write", "edges"),
+        help="place single-panel cross-tile input and writeback waits",
+    )
+    parser.add_argument(
+        "--defer-drain",
+        action="store_true",
+        default=None,
+        help="defer the E2 handshake to the next tile (single-panel RVV events)",
+    )
     parser.add_argument("--tile-m", type=int)
     parser.add_argument("--tile-n", type=int)
     parser.add_argument("--tile-k", type=int)
@@ -532,6 +548,9 @@ def compile_kernel(args):
             "groups",
             "banks",
             "resident",
+            "event_consumer",
+            "wait_placement",
+            "defer_drain",
         )
     }
     out = args.out.resolve()

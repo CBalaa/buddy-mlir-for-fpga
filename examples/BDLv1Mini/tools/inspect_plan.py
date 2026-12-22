@@ -38,6 +38,10 @@ def operands(plan, ins, m, n, panel):
             label += f" count={count}"
             if event == 0 and panel > 0 and plan["mode"] == "merge-ab-drain":
                 label += " (merged drain)"
+        if plan.get("event_consumer") == "rvv" and op.startswith("event."):
+            label += " RVV"
+            if op == "event.ack":
+                label += " (v.inquire + srli)"
         return label
     if op == "rvm.mma":
         return f"Acc{reg} += M{ins['lhs']} * M{ins['rhs']}"
@@ -213,7 +217,8 @@ def line(group):
         seq += f"-{last.seq}"
         pc += f"-{last.pc}"
         if first.op == "event.wait":
-            text += " -> clear -> ack -> unbind"
+            ack = "v.inquire + srli" if "RVV" in first.args else "ack"
+            text += f" -> clear -> {ack} -> unbind"
         else:
             counts = Counter(r.op for r in group)
             text = " + ".join(f"{op} x{count}" for op, count in counts.items())
@@ -229,6 +234,8 @@ def summary(p, m, n):
     yield f"Grid {r['m_tiles']}x{r['n_tiles']}   tile {p['tm']}x{p['tn']}x{p['tk']}   K panels={r['k_panels']}   steady pairs={p['phases']['repetitions']}"
     yield f"Kernel totals   {s['mma']} MMA   {s['dma_bytes']} B DMA   {s['sync']} sync   {s['bank_conflict_pairs']} potential bank conflicts"
     yield f"Registers   M {r['m_registers']}/{t['m_registers']}   Acc {r['acc_registers']}/{t['acc_registers']}   SPM {s['spm_bytes']} B   {p['banks']}"
+    if p.get("event_consumer") == "rvv":
+        yield "RVV consumes E0-E3   v.inquire + srli before unbind   E2 producer drains RVM"
     yield f"SPM base   default {t['default_base']:#010x}   engine {t['engine_base']:#010x}   bank size {t['bank_bytes']} B"
     for buf in r["spm"]:
         yield f"Bank {buf['bank']}   {buffer_name(buf):2}   0x{buf['addr']:08x}   {buf['bytes']:>6} B"

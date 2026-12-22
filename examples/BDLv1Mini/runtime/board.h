@@ -119,7 +119,7 @@ static void setup_board(void) {
       .insn = dma_riscv_insn, .apb = apb, .sync = sync_dma};
   if (dma_bind_port(&port) != DMA_OK)
     fail(3);
-  if (BDL_RELU)
+  if (BDL_RELU || BDL_RVV_EVENTS)
     // §5.2. Establish a linear view and acknowledge vector memory requests
     // at LSU retirement. The separate RVV fence still precedes DMA store.
     __asm__ volatile("csrs mstatus, %0\n\t"
@@ -190,7 +190,8 @@ static uint64_t execute(void) {
   if (*(volatile uint32_t *)RA_SPM_APB_BASE & 0xe)
     fail(0x22);
   // Vector MEM_IRQ_STATUS[3:0] retains LSU failures after queue retirement.
-  if (BDL_RELU && (*(volatile uint32_t *)(RA_RVV_DEBUG_BASE + 0x29c) & 0xf))
+  if ((BDL_RELU || BDL_RVV_EVENTS) &&
+      (*(volatile uint32_t *)(RA_RVV_DEBUG_BASE + 0x29c) & 0xf))
     fail(0x23);
   return elapsed;
 }

@@ -118,6 +118,8 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
   define("INIT", p.init);
   define("INPLACE", p.inplace);
   define("RELU", p.relu);
+  if (p.eventConsumer == "rvv")
+    define("RVV_EVENTS", 1);
   os << "#include \"bdl.h\"\n\nvoid bdl_program(void) {\n";
   if (!p.program.empty()) {
     TileLoop loop(p, os);

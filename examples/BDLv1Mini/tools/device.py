@@ -15,7 +15,7 @@ from collections import Counter
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from device_trace import verify_trace
+from device_trace import verify_rvv_ack, verify_trace
 
 RUNTIME = Path(__file__).resolve().parents[1] / "runtime"
 MARCH = "rv64imafdc_zicsr_zifencei_zve32x_zvl256b"
@@ -201,7 +201,11 @@ def _program(dump):
     return body[1]
 
 
-def inspect_setup(dump: str, relu: bool):
+def _rvv_events(kernel):
+    return bool(re.search(r"^#define BDL_RVV_EVENTS 1$", kernel, re.M))
+
+
+def inspect_setup(dump: str, uses_rvv: bool):
     """Check the startup instruction words independently of the microkernel."""
     words = [
         int(bits, 16)
@@ -214,7 +218,7 @@ def inspect_setup(dump: str, relu: bool):
         for w, v in zip(words, words[1:])
     ):
         raise ValueError("missing DMA bypass configuration before AME reset")
-    if relu and not any(
+    if uses_rvv and not any(
         w & 0xFFF07FFF == 0x30002073
         and words[i + 1 : i + 4] == [0x80205073, 0x80305073, 0x8040D073]
         for i, w in enumerate(words)
@@ -240,11 +244,20 @@ def inspect_dump(dump: str, kernel: str) -> dict:
         sites.add(site)
 
     vectors = []
+    rvv_events = _rvv_events(kernel)
+    query_unbinds = set()
     for i, (word, mnemonic) in enumerate(code):
         if word & 127 == 0x2B:
             record(_matrix(word))
         elif word & 127 == 0x0B:
             form, imm = (word >> 12) & 7, word >> 20
+            if rvv_events and form == 2 and imm < 64:
+                if i + 2 >= len(code):
+                    raise ValueError("truncated v.inquire acknowledgement")
+                verify_rvv_ack(word, code[i + 1][0], code[i + 2][0])
+                query_unbinds.add(i + 2)
+                counts["ack"] += 1
+                continue
             if word & 0xF80:
                 raise ValueError("DMA or Event requires rd = x0")
             rs1 = (word >> 15) & 31
@@ -268,15 +281,25 @@ def inspect_dump(dump: str, kernel: str) -> dict:
                     (rs1 << 7) | 0x13,
                     (rs1 << 7) | 0x4001,
                 )
-                record(("unbind" if zero else "bind", imm // 16))
+                unbind = i in query_unbinds if rvv_events else zero
+                record(("unbind" if unbind else "bind", imm // 16))
+            elif rvv_events and form == 2 and 128 <= imm < 256:
+                kind = "wait" if imm < 192 else "clear"
+                if bool(rs1) != (kind == "wait"):
+                    raise ValueError(f"invalid rs1 for RVV Event {kind}")
+                record((kind, imm & 63))
             elif form == 3 and imm < 256:
                 kind = ("inquire", "arrive", "wait", "clear")[imm & 3]
+                if rvv_events and kind != "arrive":
+                    raise ValueError("RVM consumer in RVV Event mode")
                 if bool(rs1) != (kind == "wait"):
                     raise ValueError(f"invalid rs1 for Event {kind}")
                 record((kind, imm // 4))
             elif form or imm not in (3, 6, 8, 9):
                 raise ValueError(f"unexpected DMA or Event word 0x{word:08x}")
         elif word == 0x81102073:
+            if rvv_events:
+                raise ValueError("RVM acknowledgement in RVV Event mode")
             counts["ack"] += 1
         elif word == 0x0FF0000F:
             counts["fence"] += 1
@@ -505,12 +528,17 @@ def build(
         (temp / "kernel.dump").write_text(dump)
         # Zero-output entries return without touching the engines.
         if config["M"] and config["N"]:
-            inspect_setup(dump, config["RELU"])
+            inspect_setup(dump, config["RELU"] or _rvv_events(kernel))
         counts = inspect_dump(dump, kernel)
         traced = None
         plan = None
         if not static_only and (out / "plan.json").is_file():
             plan = json.loads((out / "plan.json").read_text())
+            consumer = "rvv" if _rvv_events(kernel) else "rvm"
+            if plan.get("event_consumer", "rvm") != consumer:
+                raise ValueError(
+                    "kernel.c Event consumer differs from plan.json"
+                )
             if any(plan.get(key.lower()) != val for key, val in config.items()):
                 raise ValueError(
                     "kernel.c dimensions or ABI differ from plan.json"

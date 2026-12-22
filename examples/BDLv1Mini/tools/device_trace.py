@@ -49,6 +49,22 @@ REGISTERS = [
 MASK = (1 << 64) - 1
 
 
+def verify_rvv_ack(query, shift, unbind):
+    """Verify the contiguous v.inquire -> srli 5 -> control dependency."""
+    rd = (query >> 7) & 31
+    eid = query >> 20
+    if not rd or query & 0xFC0FF07F != 0x200B:
+        raise ValueError("invalid v.inquire destination, source or event ID")
+    # GCC may compress srli when rd is one of x8..x15.
+    full = 0x00505013 | (rd << 15) | (rd << 7)
+    short = 0x8015 | ((rd - 8) << 7)
+    if shift != full and not (8 <= rd < 16 and shift == short):
+        raise ValueError("v.inquire must feed srli by 5 in the same register")
+    if unbind != (0x100B | (eid << 24) | (rd << 15)):
+        raise ValueError("v.inquire must feed the matching Event unbind")
+    return rd
+
+
 def _issue(word, regs):
     """Keep literal instruction fields, resolving only integer registers."""
     opcode = word & 127
@@ -87,7 +103,12 @@ def _parse(body):
     return code
 
 
-def _execute(body):
+def _execute(body, *, on_scalar=None):
+    """Yield device issues, optionally reporting intervening scalar PCs.
+
+    The observer receives (pc, taken). Only control transfers have a Boolean
+    outcome. The normal verification path does not collect a scalar trace.
+    """
     code = _parse(body)
     if not code:
         raise ValueError("empty disassembly for bdl_program")
@@ -110,18 +131,33 @@ def _execute(body):
         if gap > len(code) + 1:
             raise ValueError("scalar loop made no progress")
         following, word, op, args = code[pc]
-        if word & 127 in (0x0B, 0x2B, 7, 0x27, 0x57, 0x73, 0x0F):
+        taken = None
+        if word & 0xFC00707F == 0x200B:  # v.inquire
+            if following not in code or code[following][0] not in code:
+                raise ValueError("truncated v.inquire acknowledgement")
+            next_pc, shift, _, _ = code[following]
+            rd = verify_rvv_ack(word, shift, code[next_pc][1])
+            # Use a nonzero masterId/phaseValid result. The scalar shift must
+            # actually clear the register before the control write.
+            regs[rd] = 0x1F
+            yield pc, (word & ~0xF80,)
+            gap = 0
+        elif word & 127 in (0x0B, 0x2B, 7, 0x27, 0x57, 0x73, 0x0F):
             yield pc, _issue(word, regs)
             gap = 0
         elif op == "ret":
             if regs[2] != 0x4000:
                 raise ValueError("unbalanced stack")
+            if on_scalar:
+                on_scalar(pc, True)
             return
         elif op == "j":
+            taken = True
             following = int(args[0], 16)
         elif op in ("bne", "beq", "bnez", "beqz"):
             rhs = 0 if op.endswith("z") else read(args[1])
-            if (read(args[0]) == rhs) == op.startswith("beq"):
+            taken = (read(args[0]) == rhs) == op.startswith("beq")
+            if taken:
                 following = int(args[-1], 16)
         elif op in ("sd", "ld", "sw", "lw", "lwu"):
             match = re.fullmatch(r"(-?\d+)\(sp\)", args[1])
@@ -182,11 +218,14 @@ def _execute(body):
                 value = _signed(value, 32)
             if rd:
                 regs[rd] = value & MASK
+        if gap and on_scalar:
+            on_scalar(pc, taken)
         pc = following
 
 
 def _expected(plan, spm_base=0x10000000):
     delta = spm_base - 0x10000000
+    rvv_events = plan.get("event_consumer", "rvm") == "rvv"
     tm, tn, tk = plan["tm"], plan["tn"], plan["tk"]
     mt = (plan["m"] + tm - 1) // tm
     nt = (plan["n"] + tn - 1) // tn
@@ -240,19 +279,23 @@ def _expected(plan, spm_base=0x10000000):
                 0x1004 | (desc << 4) | (0x8001 if desc == 3 else 0),
             )
         elif op in ("event.bind", "event.unbind"):
+            mask = 0x4010 if rvv_events else 0x4100
             yield (
                 0x100B | (eid << 24),
-                0x4100 if op == "event.bind" else 0,
+                mask if op == "event.bind" else 0,
             )
         elif op == "event.wait":
-            yield (
-                0x0020300B | (eid << 22),
-                insn["count"],
-            )
+            if rvv_events:
+                yield 0x0800200B | (eid << 20), insn["count"]
+            else:
+                yield 0x0020300B | (eid << 22), insn["count"]
         elif op == "event.clear":
-            yield 0x0030300B | (eid << 22), 0
+            if rvv_events:
+                yield 0x0C00200B | (eid << 20), 0
+            else:
+                yield 0x0030300B | (eid << 22), 0
         elif op == "event.ack":
-            yield (0x81102073,)
+            yield (0x200B | (eid << 20),) if rvv_events else (0x81102073,)
         elif op == "rvm.arrive":
             yield 0x0010300B | (eid << 22), 0
         elif op == "rvv.relu":

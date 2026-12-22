@@ -78,7 +78,10 @@ struct Layout {
 // Return the first failed proof or the empty string on success. The planner
 // can retry a smaller candidate without suppressing diagnostics globally.
 std::string verifyPlan(const BDLPlan &plan);
-std::string schedule(BDLPlan &plan, bool autoResident = false);
+// Wait placement changes the issue list directly, with no extra IR metadata.
+enum class WaitPlacement { Original, EarlyInput, LateWrite, Edges };
+std::string schedule(BDLPlan &plan, bool autoResident = false,
+                     WaitPlacement placement = WaitPlacement::Original);
 void writePlan(mlir::ModuleOp module, const BDLPlan &plan);
 mlir::FailureOr<BDLPlan> readPlan(mlir::ModuleOp module);
 void emitProgram(mlir::ModuleOp module, const BDLPlan &plan);
