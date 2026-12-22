@@ -1,0 +1,29 @@
+{
+  "name": "bdlv1-mini-offline-estimate",
+  "resources": {
+    "copy": {
+      "num_units": 1, "queue_depth": 4, "max_inflight": 8,
+      "initiation_interval": 1, "latency": 4, "rate": 32
+    },
+    "matrix": {
+      "num_units": 1, "queue_depth": 8, "max_inflight": 16,
+      "initiation_interval": 1, "latency": 1, "rate": 512
+    },
+    "vector": {
+      "num_units": 1, "queue_depth": 1, "max_inflight": 1,
+      "initiation_interval": 1, "latency": 1, "rate": 8
+    }
+  },
+  "dispatcher": {
+    "command": 1,
+    "dma_setup": 5,
+    "matrix_setup": 19,
+    "vector_group": 4,
+    "ack": 1,
+    "fence": 1
+  },
+  "spm_bytes_per_cycle": 64,
+  "bank_conflicts": true,
+  "event_latency": 1,
+  "trace_limit": 200000
+}

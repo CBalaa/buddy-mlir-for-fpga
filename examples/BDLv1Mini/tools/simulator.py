@@ -8,8 +8,10 @@ policy estimates cycle counts or assumes a silicon queue depth.
 """
 
 from collections import Counter, deque
+from dataclasses import dataclass
 
 import numpy as np
+from bdl_stream import Program, sections
 
 
 def require(condition, message):
@@ -28,22 +30,41 @@ def pack(array, height, width):
 
 
 def expand(program):
-    start = None
-    for pos, issue in enumerate(program):
-        if issue["op"] == "repeat.begin":
-            require(
-                start is None and issue["count"] > 0, "invalid panel repeat"
-            )
-            start, count = pos + 1, issue["count"]
-        elif issue["op"] == "repeat.end":
-            require(start is not None and start < pos, "unmatched repeat.end")
-            for iteration in range(count):
-                for entry in program[start:pos]:
-                    yield entry, 2 * iteration
-            start = None
-        elif start is None:
-            yield issue, 0
-    require(start is None, "missing repeat.end")
+    """Expand a legacy K loop, preserving static instruction identity."""
+    for part in sections(program):
+        require(part.delta is None, "use dynamic_issues for a tile program")
+        for pair in range(part.repeat or 1):
+            for pc in range(part.begin, part.end):
+                yield program[pc], pair * 2
+
+
+@dataclass
+class Generation:
+    """One SPM reservation, from producer dispatch to last read retirement."""
+
+    role: str
+    coord: tuple
+    readers: int
+    writers: int = 1
+    state: str = "Producing"
+
+    def publish(self):
+        require(self.state == "Producing", "SPM generation already published")
+        self.writers -= 1
+        if self.writers == 0:
+            self.state = "Full"
+
+    def acquire(self):
+        require(
+            self.state in ("Full", "Consuming"), "SPM generation unavailable"
+        )
+        self.state = "Consuming"
+
+    def release(self):
+        require(self.state == "Consuming", "invalid SPM reader return")
+        self.readers -= 1
+        if self.readers == 0:
+            self.state = "Empty"
 
 
 class Machine:
@@ -81,6 +102,24 @@ class Machine:
         # or hand the memory to another engine.
         self.pending_dma = {}
         self.pending_matrix = []
+        # Pending accesses and live generations are distinct. An idle slot
+        # may still hold the wrong panel of a different output tile.
+        self.stream = Program(plan)
+        self.slots = {}
+        # Each A/B microtile is loaded once, then shared by the MMAs.
+        rows, cols, steps = tm // 16, tn // 16, tk // 32
+        self.readers = {
+            "A": rows * steps,
+            "B": cols * steps,
+            "C": rows * cols,
+            "D": 1,
+        }
+        if plan["resident"]:
+            self.readers[self.stream.stationary] *= (
+                self.stream.mt if self.stream.nm else self.stream.nt
+            )
+        self.outputs = {}
+        self.activated = set()
         self.handshake = None
         self.dma = deque()
         self.rvm = deque()
@@ -123,6 +162,15 @@ class Machine:
     def disjoint(span, other):
         return span[1] <= other[0] or other[1] <= span[0]
 
+    def reserve(self, span, role, coord, writers=1):
+        for other, generation in self.slots.items():
+            if not self.disjoint(span, other):
+                require(
+                    generation.state == "Empty",
+                    "SPM overwrite before last reader return",
+                )
+        self.slots[span] = Generation(role, coord, self.readers[role], writers)
+
     def arrive(self, eid):
         require(
             self.events.get(eid) == "bound", "arrival without a live binding"
@@ -159,6 +207,17 @@ class Machine:
             require(self.disjoint(span, other), "DMA before RVV completion")
         for _, other in self.pending_dma.values():
             require(self.disjoint(span, other), "overlapping DMA in flight")
+        if desc == 3:
+            self.check_output(coord, span)
+            require(
+                (coord in self.activated) == self.plan["relu"],
+                "missing RVV ReLU",
+            )
+            self.activated.discard(coord)
+            del self.outputs[coord]
+            self.slots[span].acquire()
+        else:
+            self.reserve(span, insn["role"], coord)
         self.pending_dma[desc] = (eid, span)
         self.submit(self.dma, (insn, coord, tile, span), self.complete_dma)
 
@@ -168,6 +227,7 @@ class Machine:
         if insn["op"] == "dma.load":
             self.spm[begin:end] = data
             self.initialized[begin:end] = True
+            self.slots[begin, end].publish()
         else:
             require(
                 self.initialized[begin:end].all(), "DMA reading unwritten SPM"
@@ -175,12 +235,21 @@ class Machine:
             require(coord not in self.written, "duplicate DDR writeback")
             self.written.add(coord)
             data[:] = self.spm[begin:end]
+            self.slots[begin, end].release()
         self.counts["dma_bytes"] += end - begin
         self.arrive(insn["id"])
 
-    def matrix(self, insn):
+    def check_output(self, coord, span):
+        begin, regs = self.outputs.get(coord, (None, ()))
+        require(
+            begin == span[0] and len(regs) * 1024 == span[1] - span[0],
+            "output contains unwritten SPM or a stale generation",
+        )
+
+    def matrix(self, insn, m, n):
         require(self.configured, "matrix issue before rvm.config")
         span = None
+        generation = None
         if insn["op"] in ("rvm.load", "rvm.store"):
             width = 32 if insn["role"] in ("A", "B") else 64
             stride = insn["stride"]
@@ -191,14 +260,68 @@ class Machine:
                     self.disjoint(span, other),
                     "matrix access before DMA completion",
                 )
-            require(
-                not self.vector, "matrix issue while RVV stores are pending"
-            )
+            for other in self.vector:
+                require(
+                    self.disjoint(span, other),
+                    "matrix issue while RVV stores are pending",
+                )
+            if insn["op"] == "rvm.store":
+                reg = insn["reg"]
+                require(
+                    insn["role"] == "D"
+                    and 8 <= reg < 8 + self.readers["C"]
+                    and stride == 4 * self.plan["tn"],
+                    "bad Acc store",
+                )
+                row, col = divmod(reg - 8, self.plan["tn"] // 16)
+                base = span[0] - 64 * (row * self.plan["tn"] + col)
+                block = (base, base + self.stream.cd_bytes)
+                if (m, n) not in self.outputs:
+                    # D becomes visible after the final store and any
+                    # in-place activation have retired.
+                    self.reserve(
+                        block,
+                        "D",
+                        (m, n),
+                        self.readers["C"] + self.plan["relu"],
+                    )
+                    self.outputs[m, n] = (base, set())
+                start, regs = self.outputs[m, n]
+                require(
+                    start == base and reg not in regs,
+                    "incorrect output microtile",
+                )
+                regs.add(reg)
+                generation = self.slots[block]
+            else:
+                role = insn["role"]
+                expected = {
+                    "A": (m, self.panel),
+                    "B": (n, self.panel),
+                    "C": (m, n),
+                }.get(role)
+                generation = next(
+                    (
+                        value
+                        for (lo, hi), value in self.slots.items()
+                        if lo <= span[0]
+                        and span[1] <= hi
+                        and value.role == role
+                        and value.coord == expected
+                        and value.state != "Empty"
+                    ),
+                    None,
+                )
+                require(
+                    generation is not None,
+                    "wrong A/B/C load role or unwritten SPM generation",
+                )
+                generation.acquire()
             self.pending_matrix.append(span)
-        self.submit(self.rvm, (insn, span), self.complete_matrix)
+        self.submit(self.rvm, (insn, span, generation), self.complete_matrix)
 
     def complete_matrix(self, entry):
-        insn, span = entry
+        insn, span, generation = entry
         op, reg = insn["op"], insn["reg"]
         if op == "rvm.mma":
             lhs, rhs = insn["lhs"], insn["rhs"]
@@ -236,6 +359,7 @@ class Machine:
             require(role == "D" and reg in self.acc, "bad Acc store")
             tile[:] = self.acc[reg]
             valid[:] = True
+            generation.publish()
         elif op == "rvm.load":
             require(valid.all(), "matrix load from unwritten SPM")
             if narrow:
@@ -244,6 +368,7 @@ class Machine:
             else:
                 require(role == "C" and 8 <= reg < 16, "invalid Acc load")
                 self.acc[reg] = tile.copy()
+            generation.release()
         else:
             raise ValueError(f"unsupported matrix instruction {op}")
 
@@ -255,6 +380,7 @@ class Machine:
             v8 = data[pos : pos + 8]
             np.maximum(v8, 0, out=v8)
             self.counts["rvv_vectors"] += 1
+        self.slots[span].publish()
 
     def event(self, op, eid, count):
         require(0 <= eid < 64, "invalid event number")
@@ -285,6 +411,8 @@ class Machine:
             self.handshake = ("event.ack", eid)
         elif op == "event.ack":
             require(state == "cleared", "scalar acknowledgement before clear")
+            if eid == 0:
+                self.panel += 1
             self.events[eid] = "acknowledged"
             self.handshake = ("event.unbind", eid)
             self.pending_dma = {
@@ -305,7 +433,7 @@ class Machine:
         else:
             raise ValueError(f"unknown event operation {op}")
 
-    def issue(self, insn, m, n, offset):
+    def issue(self, insn, m, n):
         op = insn["op"]
         if self.handshake is not None:
             require(
@@ -313,16 +441,9 @@ class Machine:
                 f"interrupted event handshake, expected {self.handshake}",
             )
         if op.startswith("event."):
-            count = insn["count"] - int(insn["first"] and m != 0)
-            self.event(op, insn["id"], count)
+            self.event(op, insn["id"], insn["count"])
         elif op in ("dma.load", "dma.store"):
-            require(
-                insn["first"]
-                == (insn["role"] == "B" and self.plan["resident"]),
-                "conditional DMA requires resident B",
-            )
-            if not insn["first"] or m == 0:
-                self.launch(insn, m, n, offset + insn["panel"])
+            self.launch(insn, m, n, insn["panel"])
         elif op == "rvm.config":
             require(not self.configured and not self.rvm, "RVM reconfiguration")
             self.matrices.clear()
@@ -334,23 +455,26 @@ class Machine:
             self.arrive(insn["id"])
             self.handshake = ("event.wait", insn["id"])
         elif op in ("rvm.load", "rvm.store", "rvm.mma"):
-            self.matrix(insn)
+            self.matrix(insn, m, n)
         elif op == "rvv.relu":
             span = self.span(insn, insn["count"] * 4)
             require(
-                not self.rvm
-                and not self.pending_dma
-                and not self.pending_matrix,
+                all(self.disjoint(span, other) for other in self.pending_matrix)
+                and all(
+                    self.disjoint(span, other)
+                    for _, other in self.pending_dma.values()
+                ),
                 "RVV before producer completion",
             )
             require(
                 self.plan["relu"]
-                and not self.activated
+                and (m, n) not in self.activated
                 and insn["count"] == self.plan["tm"] * self.plan["tn"],
                 "unexpected or incomplete RVV ReLU",
             )
+            self.check_output((m, n), span)
             self.submit(self.vector, span, self.complete_vector)
-            self.activated = True
+            self.activated.add((m, n))
         elif op == "rvv.fence":
             require(self.vector, "fence without an RVV producer")
             self.drain(self.vector, self.complete_vector)
@@ -364,12 +488,17 @@ class Machine:
             mp and npan or not self.plan["program"],
             "issues for an empty output",
         )
-        for n in range(npan if mp else 0):
-            for m in range(mp):
+        stream = self.stream
+        for tile in range(stream.total):
+            self.panel = -1
+            if not stream.cross:
                 self.configured = False
-                self.activated = False
-                for insn, offset in expand(self.plan["program"]):
-                    self.issue(insn, m, n, offset)
+            for _, m, n, insn in stream.iteration(tile):
+                self.issue(insn, m, n)
+            # Only explicitly scheduled cross-tile work can survive a
+            # backedge. All queues, consumers and descriptors must retire
+            # before returning to the caller, even after early FIFO drains.
+            if not stream.cross or tile + 1 == stream.total:
                 require(
                     not (
                         self.events
@@ -381,8 +510,14 @@ class Machine:
                     ),
                     "tile returned with work in flight",
                 )
-                require(self.activated == self.plan["relu"], "missing RVV ReLU")
-                require((m, n) in self.written, "missing final DMA completion")
+                require(
+                    not self.outputs and len(self.written) == tile + 1,
+                    "missing final DMA completion",
+                )
+        require(
+            all(slot.state == "Empty" for slot in self.slots.values()),
+            "unreturned SPM generation at kernel exit",
+        )
         for key in ("mma", "sync", "dma_bytes"):
             require(
                 self.counts[key] == self.plan["stats"][key],

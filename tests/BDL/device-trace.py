@@ -64,6 +64,57 @@ PLAN = {
     ],
 }
 assert verify_trace(TRACE, PLAN) == 16
+
+# First iteration prefetches C for tile 1. The wait in tile 1 accounts
+# for a resident A, which is loaded only at the start of the MN stripe.
+CROSS = dict(
+    PLAN,
+    m=16,
+    n=32,
+    order="mn",
+    pipeline="both",
+    resident=True,
+    banks="split",
+    target={"engine_base": 0x10000000, "bank_bytes": 65536},
+    program=[
+        {"op": "event.wait", "id": 0, "first": True, "count": 2},
+        {"op": "tile.begin", "delta": 1},
+        {
+            "op": "rvm.load",
+            "id": 0,
+            "reg": 8,
+            "role": "C",
+            "addr": 0x10000000,
+            "stride": 64,
+        },
+        {"op": "tile.end"},
+    ],
+)
+PREFETCH = """
+ 1000: 4681 li a3,0
+ 1002: 0016b713 seqz a4,a3
+ 1006: 0705 addi a4,a4,1
+ 1008: 0027300b .insn 4,0x0027300b
+ 100c: 10000537 lui a0,0x10000
+ 1010: 40050513 addi a0,a0,1024
+ 1014: 04000293 li t0,64
+ 1018: a855042b .insn 4,0xa855042b
+ 101c: 0685 addi a3,a3,1
+ 101e: 0016b713 seqz a4,a3
+ 1022: 0705 addi a4,a4,1
+ 1024: 0027300b .insn 4,0x0027300b
+ 1028: 8082 ret
+"""
+assert verify_trace(PREFETCH, CROSS) == 3
+try:
+    verify_trace(
+        PREFETCH.replace("40050513 addi a0,a0,1024", "00050513 mv a0,a0"), CROSS
+    )
+except ValueError as error:
+    assert "issue #2 " in str(error), error
+else:
+    raise AssertionError("stale C slot accepted")
+
 local = TRACE.replace("10010537 lui a0,0x10010", "00a10537 lui a0,0xa10")
 assert verify_trace(local, PLAN, spm_base=0xA00000) == 16
 try:

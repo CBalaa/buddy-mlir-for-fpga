@@ -1,0 +1,480 @@
+<!doctype html>
+<!-- Licensed under the Apache License, Version 2.0. See LICENSE for details. -->
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{TITLE}} · Buddy ARef 离线模型估算</title>
+<style>
+:root { --ink:#132c40; --muted:#53697b; --line:#dce5ec; --blue:#185daf; --pale:#f1f6fa }
+* { box-sizing:border-box }
+body { margin:0; background:var(--pale); color:var(--ink); font:14px/1.55 system-ui,"Noto Sans CJK SC",sans-serif; font-variant-numeric:tabular-nums }
+header { background:var(--ink); color:#fff }
+header div,main { max-width:1500px; margin:auto; padding:22px 3vw }
+header div, .row { display:flex; align-items:center; flex-wrap:wrap; gap:10px }
+header small { color:#95decf; letter-spacing:.13em; font-weight:700 }
+header span { color:#ffdfa7; margin-left:auto; font-size:13px }
+h1,h2,p { margin:0 }
+h1 { font-size:22px; width:100%; line-height:1.35 }
+h2 { font-size:16px }
+p,small { color:var(--muted) }
+section,details { background:white; border:1px solid var(--line); border-radius:12px; margin-bottom:16px; padding:18px }
+summary { cursor:pointer; font-weight:600 }
+.cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(158px,1fr)); gap:12px }
+.cards section { padding:12px 16px }
+strong { display:block; font-size:23px; font-weight:650 }
+.track { background:#e7eef3; height:6px; border-radius:4px; overflow:hidden }
+.track span { display:block; height:100%; border-radius:4px }
+button,input,select { border:1px solid #c9d7e1; border-radius:6px; background:white; color:var(--ink); padding:5px 8px; font:inherit }
+button { cursor:pointer; color:var(--blue); font-weight:550 }
+button:hover,a:hover { background:#edf6ff }
+button:disabled { color:#8d9ba7; cursor:default; background:var(--pale) }
+input[type="number"] { width:6em }
+label { white-space:nowrap }
+.spacer { margin-left:auto }
+.scroll { overflow:auto; margin:10px 0 }
+#plot { max-height:440px; position:relative; background:#f8fafc; border:1px solid var(--line); border-radius:8px }
+canvas { display:block; position:sticky; top:0; width:100%; cursor:crosshair }
+input[type="range"] { width:100%; accent-color:var(--blue); padding:0 }
+#tip { position:fixed; background:var(--ink); color:white; padding:9px 12px; border-radius:7px; font-size:13px; white-space:pre-line; pointer-events:none; z-index:1; max-width:94vw }
+#notice { background:#fff3d9; color:#6b4d18; padding:10px 14px; border-radius:6px; margin-bottom:14px }
+table { border-collapse:collapse; width:100%; text-align:left; white-space:nowrap }
+th,td { padding:8px 12px; border-bottom:1px solid var(--line) }
+th { background:#f5f8fa; color:var(--muted); font-size:13px; font-weight:500 }
+tr.active { background:#def3f0 }
+td button { padding:1px 7px }
+a { color:var(--blue); text-underline-offset:3px }
+code,pre { font:13px/1.65 ui-monospace,monospace }
+pre { overflow:auto; margin-bottom:0 }
+#fields { display:flex; flex-wrap:wrap; gap:4px 22px; margin:14px 0 }
+#fields span { color:var(--muted) }
+#fields b { margin-left:6px; color:var(--ink) }
+#edges { max-height:138px; overflow:auto }
+#edges button { padding:2px 7px }
+.dot { display:inline-block; width:9px; height:9px; margin-right:6px; border-radius:50% }
+@media(max-width:720px) {
+  section { padding:12px }
+  header span { margin-left:0 }
+  .cards { grid-template-columns:repeat(2,1fr); gap:6px; margin-bottom:14px }
+  .cards section { margin:0; padding:9px }
+}
+</style>
+<header><div><small>BUDDY  /  AREF · BDL</small><span>离线模型估算 · 未上板测量</span><h1>{{TITLE}}</h1></div></header>
+<main>
+<div id="compare" hidden></div>
+<div id="viewer" hidden>
+<div class="cards" id="metrics"></div>
+<p id="notice" hidden>此页只显示部分任务或状态记录。上方统计覆盖整个程序，预览之外的依赖无法跳转。</p>
+<section>
+  <div class="row">
+    <h2>执行时间线</h2>
+    <label>引擎 <select id="engine"><option value="">全部</option></select></label>
+    <label>M <input id="m" type="number" min="0" placeholder="全部"></label>
+    <label>N <input id="n" type="number" min="0" placeholder="全部"></label>
+    <label>K 面板 <input id="panel" type="number" min="0" placeholder="全部"></label>
+    <label hidden id="event-label">Event <select id="event"><option value="">全部</option></select></label>
+    <button id="reset">重置</button>
+    <div class="row spacer">
+      <button id="out" aria-label="缩小">−</button>
+      <button id="in" aria-label="放大">＋</button>
+      <button id="fit">适配筛选</button>
+    </div>
+  </div>
+  <div id="plot" class="scroll"><div id="surface"><canvas id="chart" aria-label="各执行单元的任务时间线"></canvas></div></div>
+  <input type="range" id="pan" aria-label="平移窗口" min="0" value="0" step="1">
+  <p id="status"></p>
+  <p>横轴为模型周期。细线表示从提交到开始的等待，色块表示执行，圆点表示瞬时操作。同一单元的重叠任务分行绘制。点击任务查看依赖，双击放大，拖动滑块平移。</p>
+</section>
+<section>
+  <div class="row">
+    <h2 id="heading">任务详情</h2>
+    <div class="row spacer">
+      <button id="prev">上一项</button><button id="next">下一项</button>
+      <label>编号 <input id="find" type="number" min="0"></label><button id="go">定位</button>
+    </div>
+  </div>
+  <div id="fields"></div>
+  <div id="edges" class="row"></div>
+</section>
+<section id="buffers" hidden>
+  <div class="row">
+    <h2>缓冲区状态</h2>
+    <label>槽位 <select id="buffer"></select></label>
+    <span id="location"></span>
+    <div class="row spacer"><span id="page"></span><button id="back">上一页</button><button id="forward">下一页</button></div>
+  </div>
+  <div class="scroll">
+    <table>
+      <thead><tr><th>周期</th><th>任务</th><th>槽位</th><th>代际</th><th>操作</th><th>操作后状态</th><th id="readers">预期读者</th><th>输出块</th><th>K 面板</th></tr></thead>
+      <tbody id="history"></tbody>
+    </table>
+  </div>
+</section>
+<details><summary>机器配置与完整指标</summary><pre id="raw"></pre></details>
+<div id="tip" hidden></div>
+</div>
+</main>
+<script type="application/json" id="data">{{DATA}}</script>
+<script>
+"use strict";
+const data=JSON.parse(document.getElementById("data").textContent);
+document.getElementById("data").remove();
+const $=id=>document.getElementById(id);
+const fmt=x=>x==null || x<0 ? "—" : x.toLocaleString("en-US");
+const pct=x=>x==null ? "—" : (x*100).toFixed(1)+"%";
+const color=r=>({copy:"#276ac1",matrix:"#007f72",vector:"#ab5b08",dispatcher:"#7556b1",state:"#637589"})[r] || "#516575";
+function add(parent,tag,text,cls) {
+  const el=document.createElement(tag);
+  if(text!=null) el.textContent=text;
+  if(cls) el.className=cls;
+  parent.append(el);
+  return el;
+}
+function bar(parent,ratio,ink) {
+  const fill=add(add(parent,"div",null,"track"),"span");
+  fill.style.background=ink;
+  fill.style.width=Math.min(100,Math.max(0,100*ratio))+"%";
+}
+function metric(title,value,ratio,ink) {
+  const card=add($("metrics"),"section");
+  add(card,"p",title);
+  add(card,"strong",value);
+  if(ratio!=null) bar(card,ratio,ink);
+}
+function compare(rows) {
+  const root=$("compare");
+  root.hidden=false;
+  const scale=Math.max(1,...rows.flatMap(row=>[row.ideal.makespan,row.physical.makespan]));
+  const labels={serial:"串行",intra:"仅 Tile 内",inter:"仅 Tile 间",both:"Tile 内与 Tile 间"};
+  for(const r of rows) {
+    const card=add(root,"section"), top=add(card,"div",null,"row");
+    add(top,"h2",(labels[r.pipeline] || "")+" · "+r.pipeline);
+    add(top,r.pipeline===r.actual?"p":"b","实际映射 "+r.actual);
+    add(top,"b","映射效率 "+pct(r.efficiency),"spacer");
+    if(r.logical) {
+      const l=r.logical;
+      const depth=["intra","both"].includes(l.pipeline)?l.depth:1;
+      const windowSize=["inter","both"].includes(l.pipeline)?l.window:1;
+      add(card,"p","逻辑分块 "+l.tile_m+" × "+l.tile_n+" · 深度上限 "+depth+" · 窗口 "+windowSize+
+        " · "+l.order+(l.reuse && windowSize>1?" · 允许共享":""));
+    }
+    if(r.configuration) {
+      const c=r.configuration;
+      add(card,"p","物理分块 "+[c.tm,c.tn,c.tk].join(" × ")+" · 深度 "+c.depth+" · "+c.order+" · "+c.mode+
+        (c.resident?" · "+(c.order==="nm"?"B":"A")+" 常驻":""));
+    }
+    const table=add(add(card,"div",null,"scroll"),"table");
+    const header=add(table,"tr");
+    const resources=["copy","matrix","vector"];
+    for(const label of ["模型时间线","总周期",...resources]) add(header,"th",label);
+    for(const [key,title] of [["ideal","理想"],["physical","物理"]]) {
+      const metrics=r[key], line=add(table,"tr");
+      const link=add(add(line,"td"),"a",title+" ↗");
+      link.href=r.path+"/"+key+"_timeline.html";
+      const cell=add(line,"td",fmt(metrics.makespan));
+      cell.style.width="35%";
+      bar(cell,metrics.makespan/scale,"#334c6b");
+      for(const res of resources) {
+        const value=metrics.utilization?.[res], util=add(line,"td",pct(value));
+        if(value!=null) bar(util,value,color(res));
+      }
+    }
+    if(r.reason) add(card,"p",r.reason);
+  }
+  add(root,"p","总周期按统一比例绘制。各引擎显示忙碌时间占比。映射效率为理想周期除以物理模型周期，工作量或成本口径不可比时不显示该值。");
+}
+if(Array.isArray(data)) compare(data);
+else timeline(data);
+function timeline(report) {
+  const {tasks,metrics,states}=report;
+  $("viewer").hidden=false;
+  $("notice").hidden=!(report.tasks_truncated || report.states_truncated);
+  $("raw").textContent=JSON.stringify({metrics,machine:report.machine,spm:report.spm},null,2);
+  metric("总周期",fmt(metrics.makespan));
+  for(const [name,ratio] of Object.entries(metrics.utilization || {}))
+    metric(name+" 利用率",pct(ratio),ratio,color(name));
+  if(metrics.dispatcher_utilization!=null)
+    metric("dispatcher 利用率",pct(metrics.dispatcher_utilization),metrics.dispatcher_utilization,color("dispatcher"));
+  const duration=Math.max(1,metrics.makespan);
+  const plot=$("plot"), canvas=$("chart"), ctx=canvas.getContext("2d");
+  const index=new Map(), buffers=new Map(), changes=new Map();
+  const engine=t=>t.resource || "state";
+  const unitName=t=>t.unit<0?engine(t):engine(t)+" · "+t.unit;
+  const slotName=t=>t.chunk==null?t.buffer:"["+t.chunk+"] "+t.buffer;
+  const coord=t=>"M"+(t.m>=0?t.m:"–")+" N"+(t.n>=0?t.n:"–");
+  const summary=t=>"#"+t.id+" "+t.kind+" · "+coord(t)+(t.panel>=0?" K"+t.panel:"");
+  const fields=["m","n","panel","event"];
+  const stateColors={Producing:"#276ac1",Full:"#007f72",Consuming:"#ab5b08",Empty:"#637589"};
+  let page=0;
+  const pageSize=8;
+  for(const event of states) {
+    if(!buffers.has(slotName(event))) buffers.set(slotName(event),[]);
+    buffers.get(slotName(event)).push(event);
+    if(!changes.has(event.id)) changes.set(event.id,[]);
+    changes.get(event.id).push(event);
+  }
+  for(const [buffer,list] of buffers) {
+    list.sort((a,b)=>a.time-b.time);
+    add($("buffer"),"option",buffer).value=buffer;
+  }
+  $("buffers").hidden=!states.length;
+  if(report.spm) $("readers").textContent="剩余读取";
+  else if(states[0]?.remaining!=null) $("readers").textContent="剩余 / 总读者";
+  const resources=new Set(), events=new Set();
+  tasks.sort((a,b)=>a.start-b.start || (a.sequence??a.id)-(b.sequence??b.id));
+  for(const t of tasks) {
+    index.set(t.id,t);
+    resources.add(engine(t));
+    if(t.event!=null) events.add(t.event);
+  }
+  for(const r of resources) add($("engine"),"option",r).value=r;
+  $("event-label").hidden=!events.size;
+  for(const id of [...events].sort((a,b)=>a-b)) add($("event"),"option","E"+id).value=id;
+  let selected, visible=[], lanes=[], origin=0, span=duration;
+  let hits=[], left, width, height;
+  const row=36, head=30;
+  function history() {
+    const body=$("history"), list=buffers.get($("buffer").value) || [];
+    body.replaceChildren();
+    const slot=report.spm?.find(s=>s.role+s.slot===$("buffer").value);
+    $("location").textContent=slot?"SPM 0x"+slot.addr.toString(16)+" · "+fmt(slot.bytes)+" B":"";
+    $("back").disabled=page===0;
+    $("forward").disabled=page+pageSize>=list.length;
+    $("page").textContent=(page+1)+"–"+Math.min(page+pageSize,list.length)+" / "+list.length;
+    for(const e of list.slice(page,page+pageSize)) {
+      const line=add(body,"tr",null,selected?.id===e.id?"active":"");
+      add(line,"td",fmt(e.time));
+      const link=add(add(line,"td"),"button","#"+e.id);
+      link.disabled=!index.has(e.id);
+      link.onclick=()=>locate(e.id);
+      for(const x of [e.buffer,e.generation,e.kind]) add(line,"td",x);
+      const cell=add(line,"td");
+      add(cell,"span",null,"dot").style.background=stateColors[e.state];
+      add(cell,"b",e.state);
+      const count=e.remaining==null?e.readers:e.remaining+" / "+e.readers;
+      for(const x of [count,coord(e),fmt(e.panel)]) add(line,"td",x);
+    }
+  }
+  $("buffer").onchange=()=>{page=0; history()};
+  $("back").onclick=()=>{page-=pageSize; history()};
+  $("forward").onclick=()=>{page+=pageSize; history()};
+  function detail(task) {
+    selected=task;
+    $("heading").textContent=task?summary(task):"筛选范围内没有任务";
+    $("fields").replaceChildren();
+    $("edges").replaceChildren();
+    const i=visible.indexOf(task);
+    $("prev").disabled=i<=0;
+    $("next").disabled=i<0 || i+1===visible.length;
+    $("find").value=task?.id ?? "";
+    if(!task) return;
+    $("prev").onclick=()=>locate(visible[i-1].id);
+    $("next").onclick=()=>locate(visible[i+1].id);
+    const transitions=changes.get(task.id) || [], state=transitions[0];
+    if(state) {
+      $("buffer").value=slotName(state);
+      const list=buffers.get(slotName(state));
+      page=Math.floor(list.indexOf(state)/pageSize)*pageSize;
+    } else if(task.buffer && buffers.has(slotName(task))) {
+      $("buffer").value=slotName(task);
+      const list=buffers.get(slotName(task));
+      page=Math.max(0,Math.floor(list.findIndex(e=>e.generation===task.generation)/pageSize)*pageSize);
+    }
+    if(states.length) history();
+    const {deps=[],wait_for=[],id,kind,resource,unit,start,end,issue,dispatch,addr,...extra}=task;
+    const labels={"执行单元":unitName(task),"提交":dispatch,"发射":issue,"开始":start,"完成":end,"等待周期":start-dispatch,"执行周期":end-start,...extra};
+    if(addr) labels["SPM 地址"]="0x"+addr.toString(16);
+    if(state) labels["状态"]=transitions.map(e=>e.buffer+" g"+e.generation+" "+e.state+" @"+e.time).join(" · ");
+    if(task.trigger!=null) labels["引擎等待周期"]=task.trigger-start;
+    for(const [name,value] of Object.entries(labels)) {
+      if(value==null || value==="" || value===-1) continue;
+      const text=typeof value==="object"?JSON.stringify(value):value;
+      add(add($("fields"),"span",name),"b",text);
+    }
+    if(!deps.length && !wait_for.length) add($("edges"),"p","未记录前置依赖");
+    for(const [label,ids] of [["前置依赖",deps],["等待到达",wait_for]]) {
+      if(ids.length) add($("edges"),"p",label);
+      for(const dep of ids) {
+        const prior=index.get(dep);
+        const link=add($("edges"),"button",prior?summary(prior):"#"+dep);
+        link.disabled=!prior;
+        link.onclick=()=>locate(dep);
+      }
+    }
+  }
+  // A lane contains non-overlapping execution intervals. This permits
+  // seeking to an arbitrary cycle without walking earlier loop iterations.
+  function filter() {
+    const filters=fields.filter(k=>$(k).value!=="").map(k=>[k,+$(k).value]);
+    const r=$("engine").value;
+    visible=tasks.filter(t=>(!r || r===engine(t)) && filters.every(([k,v])=>t[k]===v));
+    const groups=new Map();
+    for(const t of visible) {
+      const key=unitName(t);
+      if(!groups.has(key)) groups.set(key,[]);
+      const group=groups.get(key);
+      let lane=group.find(items=>items.at(-1).end<=t.start);
+      if(!lane) group.push(lane=[]);
+      lane.push(t);
+    }
+    lanes=Array.from(groups.values()).flat();
+    plot.scrollTop=0;
+    detail(visible.includes(selected)?selected:visible[0]);
+    resize();
+  }
+  function reset() {
+    for(const name of [...fields,"engine"]) $(name).value="";
+    origin=0; span=duration;
+    filter();
+  }
+  function frame(x,length) {
+    span=Math.min(duration,Math.max(1,Math.ceil(length)));
+    origin=Math.max(0,Math.min(duration-span,Math.floor(x)));
+    draw();
+  }
+  function fit() {
+    let lo=duration, hi=0;
+    for(const t of visible) {lo=Math.min(lo,t.dispatch); hi=Math.max(hi,t.end)}
+    frame(lo,hi-lo);
+  }
+  function locate(id,focus=false) {
+    const task=index.get(id);
+    if(!task) return;
+    if(!visible.includes(task)) reset();
+    detail(task);
+    const pos=lanes.findIndex(lane=>lane.includes(task))*row;
+    if(pos<plot.scrollTop || pos+head+row>plot.scrollTop+height)
+      plot.scrollTop=Math.max(0,pos-row);
+    const mid=(task.start+task.end)/2;
+    if(focus) {
+      const length=Math.max(12,4*(task.end-task.dispatch));
+      frame(mid-length/2,length);
+    } else if(task.start<origin || task.end>origin+span) {
+      const length=Math.max(span,2*(task.end-task.start));
+      frame(mid-length/2,length);
+    } else draw();
+  }
+  function resize() {
+    const total=head+Math.max(2,lanes.length)*row;
+    $("surface").style.height=total+"px";
+    height=Math.min(plot.clientHeight,total);
+    width=plot.clientWidth;
+    left=width>600?140:92;
+    const ratio=window.devicePixelRatio || 1;
+    canvas.width=width*ratio; canvas.height=height*ratio;
+    canvas.style.height=height+"px";
+    ctx.scale(ratio,ratio);
+    draw();
+  }
+  function draw() {
+    $("tip").hidden=true;
+    $("pan").max=duration-span;
+    $("pan").value=origin;
+    $("pan").disabled=duration===span;
+    $("in").disabled=span<=1; $("out").disabled=span===duration;
+    $("fit").disabled=!visible.length;
+    $("status").textContent=fmt(visible.length)+" / "+fmt(tasks.length)+" 项 · 周期 "+fmt(origin)+" – "+fmt(origin+span);
+    ctx.clearRect(0,0,width,height);
+    ctx.font="12px system-ui";
+    const scale=(width-left-14)/span, x=time=>left+(time-origin)*scale;
+    const ticks=Math.max(1,Math.min(span,Math.floor((width-left)/95)));
+    for(let i=0;i<=ticks;i++) {
+      const tick=origin+Math.round(i*span/ticks);
+      ctx.fillStyle="#dce5ec";
+      ctx.fillRect(x(tick),head,1,height);
+      ctx.fillStyle="#53697b";
+      ctx.textAlign=i===ticks?"right":i?"center":"left";
+      ctx.fillText(fmt(tick),x(tick),19);
+    }
+    ctx.textAlign="left";
+    const scroll=plot.scrollTop, deps=new Set([...(selected?.deps||[]),...(selected?.wait_for||[])]);
+    hits=[];
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0,head,width,height-head); ctx.clip();
+    for(let i=Math.floor(scroll/row);i<lanes.length && i*row-scroll+head<height;i++) {
+      const lane=lanes[i], first=lane[0], y=i*row-scroll+head;
+      const resource=engine(first);
+      ctx.fillStyle=color(resource);
+      ctx.fillText(unitName(first),10,y+22,left-18);
+      ctx.fillStyle="#e6edf2";
+      ctx.fillRect(0,y,width,1);
+      let a=0,b=lane.length;
+      while(a<b) {
+        const mid=(a+b)>>1;
+        if(lane[mid].end<origin) a=mid+1;
+        else b=mid;
+      }
+      let last=-1;
+      for(let j=a;j<lane.length && lane[j].start<=origin+span;j++) {
+        const t=lane[j], start=Math.max(left,x(t.start));
+        const marked=selected===t || deps.has(t.id);
+        // Collapse subpixel runs when fully zoomed out. Re-evaluate
+        // individual records when zooming or following dependencies.
+        if(!marked && Math.floor(start)===last) continue;
+        last=Math.floor(start);
+        const w=Math.max(1,Math.min(width,x(t.end))-start);
+        const ink=resource==="state" ? (stateColors[changes.get(t.id)?.[0].state] || color(resource)) : color(resource);
+        ctx.fillStyle=ink+(selected===t?"ff":"55");
+        const queued=Math.max(left,x(t.dispatch));
+        ctx.fillRect(queued,y+1,start-queued,3);
+        ctx.fillStyle=ink;
+        if(t.start===t.end) {
+          ctx.beginPath(); ctx.arc(start,y+18,4,0,Math.PI*2); ctx.fill();
+        } else {
+          ctx.fillRect(start,y+7,Math.max(1,w-1),22);
+          if(w>38) {
+            ctx.save(); ctx.beginPath(); ctx.rect(start,y+7,w-3,22); ctx.clip();
+            const labels=[summary(t),"#"+t.id+" "+t.kind,t.kind,"#"+t.id];
+            ctx.fillStyle="white"; ctx.fillText(labels.find(s=>ctx.measureText(s).width<=w-10)||"",start+5,y+22);
+            ctx.restore();
+          }
+        }
+        if(marked) {
+          ctx.lineWidth=2; ctx.strokeStyle=selected===t?"#132c40":"#d35517";
+          ctx.strokeRect(start-2,y+5,w+3,26);
+        }
+        hits.push([start,w,y,t]);
+      }
+    }
+    if(!visible.length) {
+      ctx.fillStyle="#53697b";
+      ctx.fillText(tasks.length?"没有匹配的任务":"空程序",14,head+32);
+    }
+    ctx.restore();
+  }
+  function hit(event) {
+    const {offsetX:x,offsetY:y}=event;
+    if(y<head) return null;
+    const pick=hits.findLast(([start,w,top])=>y>=top && y<top+row && x>=start-1 && x<=start+Math.max(3,w));
+    return pick?.[3];
+  }
+  canvas.onmousemove=ev=>{
+    const t=hit(ev), tip=$("tip");
+    tip.hidden=!t;
+    if(!t) return;
+    const state=changes.get(t.id)?.[0];
+    tip.textContent=summary(t)+"\n提交 "+t.dispatch+"   发射 "+t.issue+"   执行 "+t.start+" – "+t.end+
+      (state?"\n"+state.buffer+"   g"+state.generation+"   "+state.state:"");
+    tip.style.left=Math.max(0,Math.min(innerWidth-tip.offsetWidth-8,ev.clientX+16))+"px";
+    tip.style.top=Math.max(0,Math.min(innerHeight-tip.offsetHeight-8,ev.clientY+16))+"px";
+  };
+  canvas.onmouseleave=()=>$("tip").hidden=true;
+  canvas.onclick=ev=>{const t=hit(ev); if(t) locate(t.id)};
+  canvas.ondblclick=ev=>{const t=hit(ev); if(t) locate(t.id,true)};
+  for(const key of [...fields,"engine"]) $(key).onchange=()=>{filter(); if(visible.length) fit()};
+  $("fit").onclick=fit;
+  $("reset").onclick=reset;
+  $("in").onclick=()=>frame(origin+span/4,span/2);
+  $("out").onclick=()=>frame(origin-span/2,span*2);
+  $("pan").oninput=()=>frame(+$("pan").value,span);
+  $("go").onclick=()=>{
+    const el=$("find"), id=el.valueAsNumber;
+    el.setCustomValidity(index.has(id)?"":"预览中没有这个任务");
+    if(el.reportValidity()) locate(id,true);
+  };
+  $("find").onkeydown=ev=>{if(ev.key==="Enter") $("go").click()};
+  plot.onscroll=()=>requestAnimationFrame(draw);
+  window.addEventListener("resize",resize);
+  reset();
+}
+</script>
+</html>

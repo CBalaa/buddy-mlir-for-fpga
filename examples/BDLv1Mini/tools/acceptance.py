@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # Licensed under the Apache License, Version 2.0. See LICENSE for details.
-"""Run the offline matrix, including equivalence across all three issue modes."""
+"""Compare numerical results across BDL issue modes or ARef pipeline policies."""
 
 import argparse
 import itertools
 import random
 import tempfile
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -84,15 +85,40 @@ def run_case(item):
         ).read_text()
     else:
         text = gemm.source(*shape, layout, initial, relu)
-    result = {"case": label, "seed": seed, "modes": {}}
+    variants = {}
+    result = {
+        "case": label,
+        "seed": seed,
+        "pipelines" if args.pipelines else "modes": variants,
+    }
     with tempfile.TemporaryDirectory(prefix="bdl-case-") as tmp:
         pipeline = bdl.Pipeline(tmp, args.build, args.llvm)
         pipeline.optimize(text, 256)
         result["source_sha256"] = bdl.digest(pipeline.out / "kernel.input.mlir")
         if pipeline.grid_origin != layout.startswith("grid"):
             raise ValueError(f"{label} unexpected grid recognition")
-        for mode in bdl.MODES:
-            plan = pipeline.lower({"mode": mode})
+        for variant in bdl.PIPELINES if args.pipelines else bdl.MODES:
+            ideal = None
+            if args.pipelines:
+                ideal = pipeline.schedule(variant)
+                plan = pipeline.lower({}, scheduled=True)
+                # With a single output tile (or none) there is no adjacent
+                # tile to overlap. Keep the intra-tile choice unchanged.
+                mapped = variant
+                resources = plan["resources"]
+                if resources["m_tiles"] * resources["n_tiles"] < 2:
+                    mapped = {"inter": "serial", "both": "intra"}.get(
+                        variant, variant
+                    )
+                if ideal["pipeline"] != variant or plan["pipeline"] != mapped:
+                    raise ValueError(
+                        f"{label} expected {variant} -> {mapped}, "
+                        f"got {ideal['pipeline']} -> {plan['pipeline']}"
+                    )
+                mode = "serial" if mapped == "serial" else "double-buffer"
+            else:
+                mode = variant
+                plan = pipeline.lower({"mode": mode})
             actual = (
                 plan["m"],
                 plan["n"],
@@ -113,8 +139,8 @@ def run_case(item):
             )
             if actual != expected:
                 raise ValueError(f"{label} expected {expected}, got {actual}")
-            # The modes share the same ARef input. Compile the host IR once.
-            first = not result["modes"]
+            # All variants share the synchronous input. Compile it once.
+            first = not variants
             run_host = first and not args.no_host
             validation = pipeline.validate(
                 plan,
@@ -122,6 +148,7 @@ def run_case(item):
                 [0, 1],
                 run_host,
                 run_host and (args.check_passes or layout == "panels"),
+                ideal=ideal,
             )
             if first:
                 result.update(
@@ -139,6 +166,16 @@ def run_case(item):
                 "resident": plan["resident"],
                 "simulation": validation["simulations_by_queue_limit"],
             }
+            if args.pipelines:
+                replay = validation["aref_replay"]
+                if replay["matched"] != result["matched"]:
+                    raise ValueError(f"{label} incomplete ARef replay")
+                data.update(
+                    aref_replay=replay,
+                    physical_pipeline=plan["pipeline"],
+                    order=plan["order"],
+                    mode=plan["mode"],
+                )
             if args.check_c:
                 data["generated_c"] = bdl.check_generated_c(pipeline.out, plan)
             if args.reference:
@@ -151,6 +188,7 @@ def run_case(item):
             data["artifacts"] = {
                 name: bdl.digest(pipeline.out / name)
                 for name in (
+                    *(("kernel.scheduled.mlir",) if args.pipelines else ()),
                     "plan.json",
                     "kernel.bdl.mlir",
                     "kernel.c",
@@ -161,13 +199,13 @@ def run_case(item):
                     ),
                 )
             }
-            result["modes"][mode] = data
+            variants[variant] = data
     bdl.write_json(args.out / f"{label}.json", result)
     return result
 
 
 def run_matrix(args):
-    """Keep each report private until all modes and all cases have passed."""
+    """Keep each report private until all variants and cases have passed."""
     items = list(cases(args.full, args.seed))
     jobs = [(args, i, case) for i, case in enumerate(items)]
     results = []
@@ -183,6 +221,11 @@ def run_matrix(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--pipelines",
+        action="store_true",
+        help="replay serial, intra, inter and both in ARef and mapped BDL",
+    )
     parser.add_argument(
         "--full",
         action="store_true",
@@ -201,7 +244,7 @@ def main():
     parser.add_argument(
         "--no-host",
         action="store_true",
-        help="only run BDL simulation and optional RV64 build",
+        help="skip native LLVM execution while retaining numerical simulation",
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--build", type=Path, default=bdl.ROOT / "build")
@@ -241,8 +284,9 @@ def main():
 
 
 def summarize(args, results):
-    programs = [program for row in results for program in row["modes"].values()]
-    return {
+    key = "pipelines" if args.pipelines else "modes"
+    programs = [program for row in results for program in row[key].values()]
+    summary = {
         "toolchain": bdl.toolchain(
             args.build,
             args.llvm,
@@ -267,11 +311,25 @@ def summarize(args, results):
         "simulations": sum(len(p["simulation"]) for p in programs),
         "device_builds": sum("device" in p for p in programs),
         "host_checks": sum(len(row["host"]) for row in results),
-        "elements_per_mode": sum(row["matched"] for row in results),
+        "elements_per_pipeline" if args.pipelines else "elements_per_mode": sum(
+            row["matched"] for row in results
+        ),
         "board_run": False,
         "seed": args.seed,
         "reports": [row["case"] + ".json" for row in results],
     }
+    if args.pipelines:
+        summary["aref_replays"] = len(programs)
+        summary["aref_tasks"] = sum(p["aref_replay"]["tasks"] for p in programs)
+        summary["mapped_pipelines"] = {
+            variant: dict(
+                Counter(
+                    row[key][variant]["physical_pipeline"] for row in results
+                )
+            )
+            for variant in bdl.PIPELINES
+        }
+    return summary
 
 
 if __name__ == "__main__":

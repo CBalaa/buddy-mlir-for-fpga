@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 
+from bdl_stream import Program, advance_panel
+
 
 @dataclass(frozen=True)
 class Issue:
@@ -22,15 +24,17 @@ class Issue:
 
 def buffer_name(buf):
     role = buf["role"]
-    return role + str(buf["slot"]) if role in ("A", "B") else role
+    return (
+        role + str(buf["slot"]) if role in ("A", "B") or buf["slot"] else role
+    )
 
 
-def operands(plan, ins, m, n, offset, panel):
+def operands(plan, ins, m, n, panel):
     op, role, reg, event = ins["op"], ins["role"], ins["reg"], ins["id"]
     if op.startswith("event.") or op == "rvm.arrive":
         label = f"E{event}"
         if op == "event.wait":
-            count = ins["count"] - int(ins["first"] and m != 0)
+            count = ins["count"]
             label += f" count={count}"
             if event == 0 and panel > 0 and plan["mode"] == "merge-ab-drain":
                 label += " (merged drain)"
@@ -47,7 +51,7 @@ def operands(plan, ins, m, n, offset, panel):
     else:
         raise ValueError(f"no SPM allocation at {addr:#x}")
     if op.startswith("dma."):
-        k = offset + ins["panel"]
+        k = ins["panel"]
         coords = {"A": (m, k), "B": (n, k), "C": (m, n), "D": (m, n)}
         i, j = coords[role]
         ddr = f"{role}[{i},{j}]"
@@ -99,57 +103,76 @@ def window(plan, m, n, panel, count):
     elif begin != tail:
         raise ValueError("unexpected steady phase without repetitions")
 
-    def active(start, stop):
-        return [
-            pc
-            for pc in range(start, stop)
-            if not (
-                m and program[pc]["op"] == "dma.load" and program[pc]["first"]
-            )
-        ]
-
-    def section(name, pcs, base, first=0, offset=0):
-        current = first - 1
-        writeback = False
-        for seq, pc in enumerate(pcs, base):
-            ins = program[pc]
-            op = ins["op"]
-            if op == "event.wait" and ins["id"] == 0:
-                current += 1
-            if op == "rvm.store":
-                writeback = True
+    stream = Program(plan)
+    if not stream.total:
+        return
+    tile = stream.ordinal(m, n)
+    seq = 0
+    current = -1
+    writeback = False
+    for part in stream.sections:
+        rows = list(stream.resolve(tile, part))
+        repeat = part.repeat or 1
+        start, stop = 0, repeat
+        if part.repeat is not None:
+            # The first step can be peeled for the prior tile's writeback.
+            # Skip pairs outside the window using the actual leading wait count.
             if (
-                name != "prologue"
-                and not writeback
-                and not panel <= current < end
+                part.begin != begin + 1
+                or part.end != tail - 1
+                or part.repeat != pairs
             ):
-                continue
-            label = (
-                "out"
-                if writeback
-                else ("seed" if current < 0 else f"K{current}")
-            )
-            yield Issue(
-                seq,
-                pc,
-                name,
-                label,
-                op,
-                operands(plan, ins, m, n, offset, current),
-            )
-
-    prologue, body, epilogue = (
-        active(0, begin),
-        active(begin + 1, tail - 1),
-        active(tail, len(program)),
-    )
-    yield from section("prologue", prologue, 0)
-    for pair in range(panel // 2, min(pairs, (end + 1) // 2)):
-        base = len(prologue) + pair * len(body)
-        yield from section(f"steady[{pair}]", body, base, 2 * pair, 2 * pair)
-    yield from section(
-        "epilogue", epilogue, len(prologue) + pairs * len(body), 2 * pairs
-    )
+                raise ValueError("invalid steady-state section")
+            if (
+                sum(
+                    ins["op"] == "event.wait" and ins["id"] == 0
+                    for *_, ins in rows
+                )
+                != 2
+            ):
+                raise ValueError("expected two input waits per K pair")
+            start = min(repeat, max(0, (panel - current - 1) // 2))
+            stop = min(repeat, max(0, (end - current) // 2))
+            current += 2 * start
+        for pair in range(start, stop):
+            for index, (pc, target_m, target_n, ins) in enumerate(rows):
+                op = ins["op"]
+                if op == "event.wait" and ins["id"] == 0:
+                    current += 1
+                if op == "rvm.store":
+                    writeback = True
+                if part.delta in (-1, 1):
+                    label = "prev" if part.delta == -1 else "next"
+                elif writeback:
+                    label = "out"
+                elif current == -1:
+                    label = "seed"
+                elif panel <= current < end:
+                    label = f"K{current}"
+                else:
+                    continue
+                phase = (
+                    f"steady[{pair}]"
+                    if part.repeat is not None
+                    else ("prologue" if pc < begin else "epilogue")
+                )
+                yield Issue(
+                    seq + pair * len(rows) + index,
+                    pc,
+                    phase,
+                    label,
+                    op,
+                    operands(
+                        plan,
+                        advance_panel(ins, pair * 2),
+                        target_m,
+                        target_n,
+                        current,
+                    ),
+                )
+        seq += repeat * len(rows)
+        if part.repeat is not None:
+            current += 2 * (repeat - stop)
 
 
 def groups(rows):
@@ -212,10 +235,17 @@ def summary(p, m, n):
     if not p["program"]:
         yield "Empty output. No device operations."
         return
+    stream = Program(p)
+    if stream.cross:
+        yield f"Pipeline {p['pipeline']}   traversal {p['order']}   prev/next work is addressed relative to the selected tile"
+    role = stream.stationary
+    inner = m if stream.nm else n
     strategy = (
-        "reload B"
+        f"reload {role}"
         if not p["resident"]
-        else ("reuse resident B" if m else "populate resident B")
+        else (
+            f"reuse resident {role}" if inner else f"populate resident {role}"
+        )
     )
     if not r["k_panels"]:
         strategy = "no input panels"

@@ -394,19 +394,21 @@ def add_uart_option(parser):
 
 def check_bin(exe, image, plan, clock_hz=DEFAULT_UART_CLOCK):
     # The interpreter sees only the binary. Check counts independently
-    # against the compiler's chosen decomposition, including B residency.
+    # against the compiler's chosen decomposition, including the input
+    # reused along the inner grid axis (B for NM, A for MN).
     report = json.loads(subprocess.check_output([exe, image], text=True))
     mt, nt, panels = (
         (plan[d] + plan["t" + d] - 1) // plan["t" + d] for d in "mnk"
     )
     tiles = mt * nt
-    b_loads = nt * panels if plan["resident"] and mt else tiles * panels
+    stripes = nt if plan.get("order", "nm") == "nm" else mt
+    shared = stripes if plan["resident"] and tiles else tiles
     expected = {
         "matched": plan["m"] * plan["n"],
         "guards": True,
         "uart_divisor": uart_divisor(clock_hz),
         "mma": plan["stats"]["mma"],
-        "dma": tiles * (2 + panels) + b_loads,
+        "dma": tiles * 2 + (tiles + shared) * panels,
         "rvv": tiles * plan["tm"] * plan["tn"] // 8 if plan["relu"] else 0,
     }
     for key, value in expected.items():

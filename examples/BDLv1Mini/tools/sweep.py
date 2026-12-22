@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 # Licensed under the Apache License, Version 2.0. See LICENSE for details.
-"""Scan BDL plans for one GEMM. All metrics are counts, not timing estimates."""
+"""Scan BDL plans for one GEMM, optionally estimating ARef and BDL timing offline."""
 
 import argparse
 import csv
 import itertools
 import tempfile
 
+import aref_replay
 import bdl
 import gemm
+import mapping
 import numpy as np
+import physical_timing
 from simulator import Machine
 
 
@@ -17,7 +20,22 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     bdl.input_arguments(parser)
     parser.add_argument(
-        "--mode", choices=bdl.MODES, nargs="+", default=bdl.MODES
+        "--pipeline",
+        choices=bdl.PIPELINES,
+        nargs="+",
+        help="map these ARef policies to BDL and estimate both timelines offline",
+    )
+    parser.add_argument(
+        "--order",
+        choices=("auto", "nm", "mn"),
+        nargs="+",
+        help="logical tile traversal (default nm, implies --pipeline both)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=bdl.MODES,
+        nargs="+",
+        help="default scans all modes, or follows the mapper with --pipeline",
     )
     parser.add_argument("--tile-m", type=int, nargs="+", default=[32])
     parser.add_argument("--tile-n", type=int, nargs="+", default=[32])
@@ -42,7 +60,54 @@ def parse_args():
         action="store_true",
         help="compare each distinct emitted program with i64",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.order and not args.pipeline:
+        args.pipeline = ["both"]
+    if not args.order:
+        args.order = ["nm"]
+    if not args.mode:
+        args.mode = [None] if args.pipeline else bdl.MODES
+    if (
+        args.pipeline
+        and "inter" in args.pipeline
+        and "merge-ab-drain" in args.mode
+    ):
+        parser.error(
+            "merge-ab-drain requires panel pipelining and cannot map inter"
+        )
+    return args
+
+
+def timing(ideal, plan, order):
+    # The scan consumes whole-program metrics only. Replay all issues while
+    # retaining no per-instruction trace for the potentially large grid.
+    physical = physical_timing.simulate(plan, {"trace_limit": 0})
+    projection = mapping.analyze(ideal, physical, plan)
+    if projection["reason"] == "useful work mismatch":
+        raise ValueError("ARef and BDL disagree about valid GEMM work")
+    fields = {
+        "request_pipeline": ideal["pipeline"],
+        "pipeline": projection["actual"],
+        "request_order": order,
+        "ideal_order": ideal["order"],
+        "order": plan["order"],
+        "retiled": projection["retile"]["changed"],
+    }
+    for name in (
+        "offline_estimate",
+        "ideal_cycles",
+        "physical_cycles",
+        "efficiency",
+        "comparable",
+        "reason",
+    ):
+        fields[name] = projection[name]
+    for name, report in (("ideal", ideal), ("physical", physical)):
+        for unit in ("copy", "matrix", "vector"):
+            fields[f"{name}_{unit}_utilization"] = report["metrics"][
+                "utilization"
+            ].get(unit, 0)
+    return fields
 
 
 def scan(args):
@@ -56,18 +121,30 @@ def scan(args):
         "banks",
         "resident",
     )
-    options = itertools.product(*(getattr(args, key) for key in keys))
+    options = itertools.product(
+        args.pipeline or [None],
+        args.order,
+        *(getattr(args, key) for key in keys),
+    )
     rows = []
     verified = set()
     data = expected = None
     with tempfile.TemporaryDirectory(prefix="buddy-bdl-sweep-") as tmp:
         pipeline = bdl.Pipeline(tmp, args.build, args.llvm)
         pipeline.optimize(bdl.make_input(args), args.panel_k, args.passes)
-        for combination in options:
+        ideal = None
+        current = None
+        for policy, order, *combination in options:
+            # Keep the ideal graph fixed as physical tile sizes, depths and
+            # banks vary. kernel.scheduled.mlir is reused for this entire group.
+            if policy and current != (policy, order):
+                current = (policy, order)
+                ideal = pipeline.schedule(policy, order)
+                replayed = False
             request = dict(zip(keys, combination))
             if request["resident"] == "auto":
                 request["resident"] = None
-            p = pipeline.lower(request)
+            p = pipeline.lower(request, scheduled=ideal is not None)
             actual = {
                 key: p[short]
                 for key, short in zip(
@@ -76,11 +153,20 @@ def scan(args):
             }
             row = {f"request_{key}": v for key, v in zip(keys, combination)}
             row.update(actual)
-            row["adjusted"] = any(
-                str(actual[k]).lower() != str(v).lower()
+            changes = [
+                k
                 for k, v in request.items()
-                if v is not None
-            )
+                if v is not None and str(actual[k]).lower() != str(v).lower()
+            ]
+            if ideal is not None:
+                row["request_mode"] = request["mode"] or "auto"
+                row.update(timing(ideal, p, order))
+                if row["pipeline"] != policy:
+                    changes.append("pipeline")
+                if row["order"] != ideal["order"]:
+                    changes.append("order")
+                row["adjustments"] = ",".join(changes)
+            row["adjusted"] = bool(changes)
             program = bdl.digest(pipeline.out / "kernel.bdl.mlir")
             row["program_sha256"] = program
             row.update(p["stats"])
@@ -89,6 +175,9 @@ def scan(args):
                 if data is None:
                     data = gemm.inputs(p, args.seed)
                     expected = gemm.reference(p, *data)
+                if ideal is not None and not replayed:
+                    aref_replay.validate(ideal, p, data, expected)
+                    replayed = True
                 if program not in verified:
                     output, _ = Machine(p, *data).run()
                     np.testing.assert_array_equal(output, expected)

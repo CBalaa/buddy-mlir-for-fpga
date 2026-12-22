@@ -10,6 +10,8 @@ data, matrix arithmetic and queue behavior are checked by simulator.py.
 import re
 from itertools import zip_longest
 
+from bdl_stream import dynamic_issues
+
 REGISTERS = [
     "zero",
     "ra",
@@ -151,6 +153,8 @@ def _execute(body):
                 value = _signed(int(args[1], 0) << 12, 32)
             elif op in ("mv", "sext.w", "neg"):
                 value = read(args[1]) * (-1 if op == "neg" else 1)
+            elif op in ("seqz", "snez"):
+                value = int((read(args[1]) == 0) == (op == "seqz"))
             elif len(args) == 3:
                 lhs = read(args[1])
                 rhs = read(args[2]) if args[2] in REGISTERS else int(args[2], 0)
@@ -181,26 +185,6 @@ def _execute(body):
         pc = following
 
 
-def _expand(program):
-    start = None
-    for i, insn in enumerate(program):
-        if insn["op"] == "repeat.begin":
-            if start is not None or insn["count"] < 1:
-                raise ValueError("invalid BDL repeat.begin")
-            start, count = i + 1, insn["count"]
-        elif insn["op"] == "repeat.end":
-            if start is None or start == i:
-                raise ValueError("invalid BDL repeat.end")
-            for pair in range(count):
-                for issue in program[start:i]:
-                    yield issue, pair * 2
-            start = None
-        elif start is None:
-            yield insn, 0
-    if start is not None:
-        raise ValueError("unterminated BDL repeat.begin")
-
-
 def _expected(plan, spm_base=0x10000000):
     delta = spm_base - 0x10000000
     tm, tn, tk = plan["tm"], plan["tn"], plan["tk"]
@@ -211,80 +195,76 @@ def _expected(plan, spm_base=0x10000000):
     if not mt or not nt:
         return
 
-    for n in range(nt):
-        for m in range(mt):
-            for insn, offset in _expand(plan["program"]):
-                op, eid = insn["op"], insn["id"]
-                if op == "rvm.config":
-                    yield 0xD640002B, 0
-                    yield 0xD600002B, 16
-                    yield 0xD620002B, 16
-                    yield 0xD610002B, 32
-                    for reg in range(8):
-                        yield 0xA230002B | (reg << 7), 0x40000008
-                    for reg in range(8, 16):
-                        yield 0xA210002B | (reg << 7), 0x40000020
-                elif op in ("rvm.load", "rvm.store"):
-                    rd = insn["reg"] + (16 if insn["role"] == "B" else 0)
-                    base = 0xA800002B if op == "rvm.load" else 0xAC00002B
-                    yield base | (rd << 7), insn["addr"] + delta, insn["stride"]
-                elif op == "rvm.mma":
-                    yield (
-                        0x9400002B
-                        | (insn["reg"] << 7)
-                        | (insn["lhs"] << 15)
-                        | (insn["rhs"] << 20),
-                    )
-                elif op in ("dma.load", "dma.store"):
-                    if insn["first"] and m:
-                        continue
-                    desc = insn["desc"]
-                    p = insn["panel"] + offset
-                    row = (
-                        (m * panels + p) * tm
-                        if desc == 0
-                        else (n * panels + p) * tn
-                        if desc == 1
-                        else (m * nt + n) * tm
-                    )
-                    z, y = divmod(row, 4096) if rows[desc] > 65536 else (0, row)
-                    h = tn if desc == 1 else tm
-                    w = tk if desc < 2 else tn
-                    yield 0x0060000B, insn["addr"] + delta
-                    yield 0x0030000B, (h << 16) | w
-                    yield 0x0080000B, y << 16
-                    yield 0x0090000B, z
-                    yield 0x1800000B | (eid << 20), 0
-                    yield (
-                        0x0CB0000B,
-                        0x1004 | (desc << 4) | (0x8001 if desc == 3 else 0),
-                    )
-                elif op in ("event.bind", "event.unbind"):
-                    yield (
-                        0x100B | (eid << 24),
-                        0x4100 if op == "event.bind" else 0,
-                    )
-                elif op == "event.wait":
-                    yield (
-                        0x0020300B | (eid << 22),
-                        insn["count"] - int(insn["first"] and m > 0),
-                    )
-                elif op == "event.clear":
-                    yield 0x0030300B | (eid << 22), 0
-                elif op == "event.ack":
-                    yield (0x81102073,)
-                elif op == "rvm.arrive":
-                    yield 0x0010300B | (eid << 22), 0
-                elif op == "rvv.relu":
-                    for idx in range(0, insn["count"], 8):
-                        yield 0x0D007057, insn["count"] - idx
-                        yield 0x02006407, insn["addr"] + delta + idx * 4
-                        yield (0x1E804457,)
-                        yield 0x02006427, insn["addr"] + delta + idx * 4
-                elif op == "rvv.fence":
-                    yield (0x0FF0000F,)
-                else:
-                    raise ValueError(f"unexpected BDL opcode {op}")
+    for _, m, n, insn in dynamic_issues(plan):
+        op, eid = insn["op"], insn["id"]
+        if op == "rvm.config":
+            yield 0xD640002B, 0
+            yield 0xD600002B, 16
+            yield 0xD620002B, 16
+            yield 0xD610002B, 32
+            for reg in range(8):
+                yield 0xA230002B | (reg << 7), 0x40000008
+            for reg in range(8, 16):
+                yield 0xA210002B | (reg << 7), 0x40000020
+        elif op in ("rvm.load", "rvm.store"):
+            rd = insn["reg"] + (16 if insn["role"] == "B" else 0)
+            base = 0xA800002B if op == "rvm.load" else 0xAC00002B
+            yield base | (rd << 7), insn["addr"] + delta, insn["stride"]
+        elif op == "rvm.mma":
+            yield (
+                0x9400002B
+                | (insn["reg"] << 7)
+                | (insn["lhs"] << 15)
+                | (insn["rhs"] << 20),
+            )
+        elif op in ("dma.load", "dma.store"):
+            desc = insn["desc"]
+            p = insn["panel"]
+            row = (
+                (m * panels + p) * tm
+                if desc == 0
+                else (n * panels + p) * tn
+                if desc == 1
+                else (m * nt + n) * tm
+            )
+            z, y = divmod(row, 4096) if rows[desc] > 65536 else (0, row)
+            h = tn if desc == 1 else tm
+            w = tk if desc < 2 else tn
+            yield 0x0060000B, insn["addr"] + delta
+            yield 0x0030000B, (h << 16) | w
+            yield 0x0080000B, y << 16
+            yield 0x0090000B, z
+            yield 0x1800000B | (eid << 20), 0
+            yield (
+                0x0CB0000B,
+                0x1004 | (desc << 4) | (0x8001 if desc == 3 else 0),
+            )
+        elif op in ("event.bind", "event.unbind"):
+            yield (
+                0x100B | (eid << 24),
+                0x4100 if op == "event.bind" else 0,
+            )
+        elif op == "event.wait":
+            yield (
+                0x0020300B | (eid << 22),
+                insn["count"],
+            )
+        elif op == "event.clear":
+            yield 0x0030300B | (eid << 22), 0
+        elif op == "event.ack":
+            yield (0x81102073,)
+        elif op == "rvm.arrive":
+            yield 0x0010300B | (eid << 22), 0
+        elif op == "rvv.relu":
+            for idx in range(0, insn["count"], 8):
+                yield 0x0D007057, insn["count"] - idx
+                yield 0x02006407, insn["addr"] + delta + idx * 4
+                yield (0x1E804457,)
+                yield 0x02006427, insn["addr"] + delta + idx * 4
+        elif op == "rvv.fence":
+            yield (0x0FF0000F,)
+        else:
+            raise ValueError(f"unexpected BDL opcode {op}")
 
 
 def verify_trace(body, plan, *, spm_base=0x10000000):

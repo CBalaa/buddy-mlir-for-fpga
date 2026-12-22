@@ -20,6 +20,9 @@ static _Alignas(128) unsigned char ddr[254 * 1024 * 1024], spm[256 * 1024];
 #define DDR_END (DDR_BEGIN + sizeof(ddr))
 static unsigned char *buffers[4];
 static unsigned heights[4], widths[4], bytes[4], arrivals[64];
+enum phase { FREE, BOUND, WAITED, CLEARED, ACKNOWLEDGED };
+static enum phase events[64];
+static int descriptor_event[4] = {-1, -1, -1, -1};
 static int8_t matrices[8][16][32];
 static uint32_t acc[8][16][16];
 
@@ -49,6 +52,8 @@ static void transfer(unsigned store, unsigned desc, unsigned event,
                      unsigned height, unsigned width) {
   assert(desc < 4 && heights[desc] == rows && widths[desc] == width);
   assert(store == (desc == 3) && event < 64 && addr % 32 == 0);
+  assert(events[event] == BOUND && descriptor_event[desc] == -1);
+  descriptor_event[desc] = (int)event;
   assert(BDL_COORD_ROW(row, rows) <= UINT16_MAX &&
          BDL_COORD_SLICE(row, rows) <= UINT16_MAX);
   assert(rows <= 65536 || BDL_COORD_ROW(row, rows) + height <= BDL_SLICE_ROWS);
@@ -101,16 +106,52 @@ static void bdl_relu(unsigned addr, unsigned n) {
   }
 }
 
+// Events may now survive a loop backedge. Do not reset their state as
+// each tile starts. Check quiescence only after the entire program exits.
+static void bdl_bind(unsigned id) {
+  assert(id < 64 && events[id] == FREE && arrivals[id] == 0);
+  events[id] = BOUND;
+}
+
+static void bdl_m_arrive(unsigned id) {
+  assert(id < 64 && events[id] == BOUND);
+  ++arrivals[id];
+}
+
+static void bdl_wait(unsigned id, unsigned count) {
+  assert(id < 64 && events[id] == BOUND && count && arrivals[id] == count);
+  events[id] = WAITED;
+}
+
+static void bdl_clear(unsigned id) {
+  assert(id < 64 && events[id] == WAITED);
+  arrivals[id] = 0;
+  events[id] = CLEARED;
+}
+
+static void bdl_ack(unsigned id) {
+  assert(id < 64 && events[id] == CLEARED);
+  events[id] = ACKNOWLEDGED;
+}
+
+static void bdl_unbind(unsigned id) {
+  assert(id < 64 && events[id] == ACKNOWLEDGED);
+  events[id] = FREE;
+  for (unsigned desc = 0; desc < 4; ++desc)
+    if (descriptor_event[desc] == (int)id)
+      descriptor_event[desc] = -1;
+}
+
+static uint64_t check_completion(void) {
+  for (int i = 0; i < 64; ++i)
+    assert(events[i] == FREE);
+  return 0;
+}
+
 #define bdl_config()
-#define bdl_bind(id) assert(arrivals[id] == 0)
-#define bdl_m_arrive(id) (++arrivals[id])
-#define bdl_wait(id, count) assert(arrivals[id] == (count))
-#define bdl_clear(id) (arrivals[id] = 0)
-#define bdl_ack(id)
-#define bdl_unbind(id)
 #define bdl_fence()
 #define setup_board()
-#define execute() (bdl_program(), 0)
+#define execute() (bdl_program(), check_completion())
 #define uart_put_hex32(i) printf("%x", i)
 #define uart_put_hex64(i) printf("%llx", (unsigned long long)(i))
 #define uart_put_dec32(i) printf("%u", (unsigned)(i))

@@ -199,6 +199,10 @@ if patch15:
 
 subprocess.run([sys.executable, *sys.argv, "--patch15"], check=True)
 run(code)
+# Two launches using the same descriptor before the first acknowledgment
+# must fail even if the interpreter has already copied the payload.
+pos = code.index(0x1800000B)
+run(code[:pos] + code[pos : pos + 2] + code[pos:], "descriptor still in flight")
 missing_divisor = code.copy()
 missing_divisor[uart_start + 5] = 0x13  # omit DLL store
 run(missing_divisor, "missing UART clock divisor")

@@ -44,6 +44,9 @@ struct Event {
   Word count;
 } events[NoEvent];
 unsigned pendingDMA = NoEvent, clearing = NoEvent;
+// Even though data copies execute synchronously in this interpreter, the
+// descriptor is not reusable until its own Event handshake has retired.
+unsigned descriptorEvent[4] = {NoEvent, NoEvent, NoEvent, NoEvent};
 unsigned dims[3];
 bool configured[16], initialized[16], bRole[8];
 int8_t matrix[8][16][32];
@@ -187,6 +190,8 @@ void launch(Word cmd) {
   require(desc < 4 && write == (desc == 3) &&
               cmd == (0x1004 | desc << 4 | (write ? 0x8001 : 0)),
           "bad DMA descriptor, direction or event role");
+  require(descriptorEvent[desc] == NoEvent, "DMA descriptor still in flight");
+  descriptorEvent[desc] = pendingDMA;
   auto field = [desc](unsigned offset, unsigned width) {
     Word value = 0;
     for (unsigned i = 0; i < width; ++i) {
@@ -263,9 +268,12 @@ void custom(unsigned form, unsigned rd, unsigned rs1, unsigned imm) {
     require(rs1, "Event control requires rs1 != x0");
     if (value == 0x4100 && event.phase == Phase::Free)
       event.phase = Phase::Bound;
-    else if (!value && event.phase == Phase::Acknowledged)
+    else if (!value && event.phase == Phase::Acknowledged) {
+      for (auto &bound : descriptorEvent)
+        if (bound == id)
+          bound = NoEvent;
       event.phase = Phase::Free;
-    else
+    } else
       fail("invalid Event binding");
   } else if (form == 3 && imm % 4 == 1 && !value &&
              event.phase == Phase::Bound) {

@@ -12,16 +12,31 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import aref_replay
 import device
 import gemm
 import host
+import mapping
 import numpy as np
+import physical_timing
+import timeline
 from simulator import Machine
 
 ROOT = Path(__file__).resolve().parents[3]
 OPTIMIZATIONS = ("canonicalize", "combine", "reuse", "lifetime", "schedule")
 MODES = ("serial", "double-buffer", "merge-ab-drain")
+PIPELINES = ("serial", "intra", "inter", "both")
 OPTIONAL_OUTPUTS = {
+    "kernel.scheduled.mlir",
+    "kernel.scheduled.sync.mlir",
+    "ideal_schedule.json",
+    "ideal_metrics.json",
+    "physical_schedule.json",
+    "physical_metrics.json",
+    "mapping.json",
+    "task_graph.json",
+    "ideal_timeline.html",
+    "physical_timeline.html",
     "kernel.bin",
     "kernel.elf",
     "kernel.dump",
@@ -101,13 +116,13 @@ def check_generated_c(out, plan):
     return {"matched": count, "guards": True, "emulated_hal": True}
 
 
-def options_string(options):
+def options_string(options, name="bdl-plan"):
     params = " ".join(
         f"{name.replace('_', '-')}={str(value).lower()}"
         for name, value in options.items()
         if value is not None
     )
-    return f"--bdl-plan={params}" if params else "--bdl-plan"
+    return f"--{name}={params}" if params else f"--{name}"
 
 
 class Pipeline:
@@ -173,11 +188,44 @@ class Pipeline:
             "kernel.aref.mlir", "kernel.optimized.mlir", *flags, "--aref-verify"
         )
 
-    def lower(self, options):
-        before = self.run(
+    def schedule(
+        self,
+        pipeline,
+        order="nm",
+        tile_m=32,
+        tile_n=32,
+        depth=2,
+        window=4,
+        reuse=True,
+        machine=None,
+    ):
+        options = {
+            "pipeline": pipeline,
+            "order": order,
+            "tile_m": tile_m,
+            "tile_n": tile_n,
+            "depth": depth,
+            "window": window,
+            "reuse": reuse,
+        }
+        flag = options_string(options, "aref-schedule")
+        if machine is not None:
+            # Keep case-sensitive paths out of options_string's enum folding.
+            flag += f' machine="{machine}"'
+        return self.run(
             "kernel.optimized.mlir",
+            "kernel.scheduled.mlir",
+            flag,
+            "--aref-schedule-verify",
+            "--aref-print-schedule",
+            report=True,
+        )
+
+    def lower(self, options, scheduled=False):
+        before = self.run(
+            "kernel.scheduled.mlir" if scheduled else "kernel.optimized.mlir",
             "kernel.planned.mlir",
-            options_string(options),
+            options_string(options, "bdl-map" if scheduled else "bdl-plan"),
             "--bdl-plan-verify",
             "--bdl-print-plan",
             report=True,
@@ -203,9 +251,53 @@ class Pipeline:
         )
         return after
 
-    def validate(self, plan, seed, limits, run_host, check_passes):
+    def timing(self, ideal, plan, config):
+        physical = physical_timing.simulate(plan, config)
+        projection = mapping.analyze(ideal, physical, plan)
+        if projection["reason"] == "useful work mismatch":
+            raise ValueError("ARef and BDL disagree about valid GEMM work")
+        for key in ("dma_bytes", "mma", "sync"):
+            if physical["metrics"][key] != plan["stats"][key]:
+                raise ValueError(f"BDL timing count mismatch for {key}")
+        # The graph excludes all assignments and cycle estimates. Keep the
+        # chunk IDs because the join between successive chunks is implicit.
+        placement = {
+            "unit",
+            "issuer",
+            "dispatch",
+            "issue",
+            "start",
+            "end",
+            "sequence",
+        }
+        graph = {
+            key: value
+            for key, value in ideal.items()
+            if key not in ("tasks", "states", "machine", "metrics")
+        }
+        graph["tasks"] = [
+            {k: v for k, v in task.items() if k not in placement}
+            for task in ideal["tasks"]
+        ]
+        write_json(self.out / "task_graph.json", graph)
+        write_json(self.out / "mapping.json", projection)
+        for name, trace, title in (
+            ("ideal", ideal, "ARef 理想机器"),
+            ("physical", physical, "BDLv1-mini 物理映射"),
+        ):
+            write_json(self.out / f"{name}_schedule.json", trace)
+            write_json(self.out / f"{name}_metrics.json", trace["metrics"])
+            timeline.render(trace, self.out / f"{name}_timeline.html", title)
+        return {k: v for k, v in projection.items() if k != "projection"}
+
+    def validate(self, plan, seed, limits, run_host, check_passes, ideal=None):
         data = gemm.inputs(plan, seed)
         expected = gemm.reference(plan, *data)
+        replay = {}
+        if ideal is not None:
+            replay["aref_replay"] = aref_replay.validate(
+                ideal, plan, data, expected
+            )
         simulations = {}
         for limit in limits:
             result, counts = Machine(plan, *data, queue_limit=limit).run()
@@ -236,12 +328,17 @@ class Pipeline:
         for name in (
             "aref",
             "optimized",
+            *(("scheduled",) if ideal is not None else ()),
             *(OPTIMIZATIONS if check_passes else ()),
         ):
-            extra = () if name in ("aref", "optimized") else (f"--aref-{name}",)
+            extra = (
+                ()
+                if name in ("aref", "optimized", "scheduled")
+                else (f"--aref-{name}",)
+            )
             src = (
-                "kernel.optimized.mlir"
-                if name == "optimized"
+                f"kernel.{name}.mlir"
+                if name in ("optimized", "scheduled")
                 else "kernel.aref.mlir"
             )
             dest = f"kernel.{name}.sync.mlir"
@@ -258,6 +355,7 @@ class Pipeline:
                     self.llvm, self.out / dest, plan, data, expected, **abi
                 )
         return {
+            **replay,
             "seed": seed,
             "matched": expected.size,
             "reference": "signed i64, low 32 bits, optional signed ReLU",
@@ -322,6 +420,38 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     input_arguments(parser)
     parser.add_argument(
+        "--pipeline",
+        choices=PIPELINES,
+        help="schedule ARef, map to BDL and report both offline timelines",
+    )
+    parser.add_argument(
+        "--timing",
+        action="store_true",
+        help="enable timing and mapping reports (defaults to --pipeline both)",
+    )
+    parser.add_argument(
+        "--order",
+        choices=("nm", "mn", "auto"),
+        help="logical outer-to-inner traversal, auto favors more input reuse",
+    )
+    parser.add_argument("--logical-tile-m", type=int)
+    parser.add_argument("--logical-tile-n", type=int)
+    parser.add_argument(
+        "--logical-depth", type=int, help="logical input generations per output"
+    )
+    parser.add_argument(
+        "--tile-window", type=int, help="number of concurrently active outputs"
+    )
+    parser.add_argument(
+        "--reuse",
+        action=argparse.BooleanOptionalAction,
+        help="share invariant logical input transfers across consumers",
+    )
+    parser.add_argument("--ideal-machine", type=Path, help="ARef resource JSON")
+    parser.add_argument(
+        "--physical-machine", type=Path, help="offline BDL timing JSON"
+    )
+    parser.add_argument(
         "--mode",
         choices=MODES,
         help="default follows the verified ARef schedule",
@@ -337,7 +467,7 @@ def parse_args():
     parser.add_argument(
         "--resident",
         action=argparse.BooleanOptionalAction,
-        help="request resident B, default follows ARef reuse analysis",
+        help="request physical B (nm) or A (mn) residency",
     )
     parser.add_argument(
         "--queue-limits",
@@ -377,6 +507,15 @@ def parse_args():
         parser.error("--check-passes requires native host execution")
     if min(args.queue_limits) < 0:
         parser.error("queue limits must be nonnegative")
+    for key in (
+        "logical_tile_m",
+        "logical_tile_n",
+        "logical_depth",
+        "tile_window",
+    ):
+        value = getattr(args, key)
+        if value is not None and value <= 0:
+            parser.error(f"--{key.replace('_', '-')} must be positive")
     return args
 
 
@@ -401,7 +540,32 @@ def compile_kernel(args):
     with tempfile.TemporaryDirectory(prefix=".bdl-", dir=out.parent) as tmp:
         pipeline = Pipeline(tmp, args.build, args.llvm)
         pipeline.optimize(text, args.panel_k, args.passes)
-        plan = pipeline.lower(options)
+        ideal = None
+        if args.timing or any(
+            value is not None
+            for value in (
+                args.pipeline,
+                args.order,
+                args.logical_tile_m,
+                args.logical_tile_n,
+                args.logical_depth,
+                args.tile_window,
+                args.reuse,
+                args.ideal_machine,
+                args.physical_machine,
+            )
+        ):
+            ideal = pipeline.schedule(
+                args.pipeline or "both",
+                args.order or "nm",
+                args.logical_tile_m or 32,
+                args.logical_tile_n or 32,
+                args.logical_depth or 2,
+                args.tile_window or 4,
+                args.reuse is not False,
+                args.ideal_machine,
+            )
+        plan = pipeline.lower(options, scheduled=ideal is not None)
         if args.reference or args.check_c:
             # The board self-test also needs the original tensors, guards
             # and alignment gaps. Reject over-budget images before allocating
@@ -413,7 +577,24 @@ def compile_kernel(args):
             args.queue_limits,
             not args.no_host,
             args.check_passes,
+            ideal=ideal,
         )
+        if ideal is not None:
+            result["mapping"] = pipeline.timing(
+                ideal, plan, args.physical_machine
+            )
+            options["aref"] = {
+                k: ideal[k]
+                for k in (
+                    "pipeline",
+                    "order",
+                    "tile_m",
+                    "tile_n",
+                    "depth",
+                    "window",
+                    "reuse",
+                )
+            }
         if args.check_c:
             result["generated_c"] = check_generated_c(pipeline.out, plan)
         result["toolchain"] = toolchain(
@@ -482,6 +663,13 @@ def main():
         f"host_checks={len(result['host'])} device_built={bool(result['device'])}"
     )
     print(json.dumps(plan["stats"], sort_keys=True))
+    if "mapping" in result:
+        report = result["mapping"]
+        print(
+            f"OFFLINE ESTIMATE {report['pipeline']} -> {report['actual']}: "
+            f"ideal={report['ideal_cycles']} physical={report['physical_cycles']} "
+            f"efficiency={report['efficiency']} {report['reason']}"
+        )
     print(args.out / "validation.json")
 
 
