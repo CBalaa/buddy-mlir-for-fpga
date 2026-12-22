@@ -36,6 +36,8 @@ def operands(plan, ins, m, n, panel):
         if op == "event.wait":
             count = ins["count"]
             label += f" count={count}"
+            if event == 0 and plan.get("input_events") == "merged":
+                label += " (A/B + C)"
             if event == 0 and panel > 0 and plan["mode"] == "merge-ab-drain":
                 label += " (merged drain)"
         if plan.get("event_consumer") == "rvv" and op.startswith("event."):
@@ -143,10 +145,12 @@ def window(plan, m, n, panel, count):
                 op = ins["op"]
                 if op == "event.wait" and ins["id"] == 0:
                     current += 1
-                if op == "rvm.store":
+                if op == "rvm.store" and part.delta != -1:
                     writeback = True
-                if part.delta in (-1, 1):
-                    label = "prev" if part.delta == -1 else "next"
+                if part.delta in (-2, -1, 1):
+                    label = {-2: "prev2", -1: "prev", 1: "next"}[part.delta]
+                elif part.delta == 2 and (target_m, target_n) != (m, n):
+                    label = "prev"
                 elif writeback:
                     label = "out"
                 elif current == -1:
@@ -155,11 +159,16 @@ def window(plan, m, n, panel, count):
                     label = f"K{current}"
                 else:
                     continue
-                phase = (
-                    f"steady[{pair}]"
-                    if part.repeat is not None
-                    else ("prologue" if pc < begin else "epilogue")
-                )
+                if stream.independent:
+                    # The plan's steady range describes repeated K pairs.
+                    # Here the steady work is across output tiles instead.
+                    phase = {0: "prologue", 2: "epilogue"}.get(
+                        part.delta, "tile"
+                    )
+                elif part.repeat is not None:
+                    phase = f"steady[{pair}]"
+                else:
+                    phase = "prologue" if pc < begin else "epilogue"
                 yield Issue(
                     seq + pair * len(rows) + index,
                     pc,
@@ -232,10 +241,26 @@ def summary(p, m, n):
     r, s, t = p["resources"], p["stats"], p["target"]
     yield f"BDLv1-mini   {p['m']}x{p['n']}x{p['k']}   {p['mode']}   B={'NK' if p['nk'] else 'KN'}   ReLU={p['relu']}"
     yield f"Grid {r['m_tiles']}x{r['n_tiles']}   tile {p['tm']}x{p['tn']}x{p['tk']}   K panels={r['k_panels']}   steady pairs={p['phases']['repetitions']}"
-    yield f"Kernel totals   {s['mma']} MMA   {s['dma_bytes']} B DMA   {s['sync']} sync   {s['bank_conflict_pairs']} potential bank conflicts"
+    conflicts = (
+        "shared bank 0 (C and A2/B2), see V2 bank_conflict"
+        if p.get("input_stages") == 3
+        else f"{s['bank_conflict_pairs']} potential bank conflicts"
+    )
+    yield f"Kernel totals   {s['mma']} MMA   {s['dma_bytes']} B DMA   {s['sync']} sync   {conflicts}"
     yield f"Registers   M {r['m_registers']}/{t['m_registers']}   Acc {r['acc_registers']}/{t['acc_registers']}   SPM {s['spm_bytes']} B   {p['banks']}"
     if p.get("event_consumer") == "rvv":
-        yield "RVV consumes E0-E3   v.inquire + srli before unbind   E2 producer drains RVM"
+        events = "E0/E2/E3" if p.get("input_events") == "merged" else "E0-E3"
+        yield f"RVV consumes {events}   v.inquire + srli before unbind   E2 producer drains RVM"
+    if p.get("drain_at"):
+        yield (
+            f"Inputs {p['input_stages']} stages ({p['input_events']} events)   "
+            f"Acc groups {p['acc_groups']}   interleave C/D {p['interleave_cd']}"
+        )
+        yield (
+            f"After MMA   E3(t-2) wait {p['writeback_wait_at']}   "
+            f"E2(t-1) wait {p['drain_at']}   prefetch(t+1) {p['prefetch_at']}   "
+            f"writeback(t-1) {p['writeback_at']}"
+        )
     yield f"SPM base   default {t['default_base']:#010x}   engine {t['engine_base']:#010x}   bank size {t['bank_bytes']} B"
     for buf in r["spm"]:
         yield f"Bank {buf['bank']}   {buffer_name(buf):2}   0x{buf['addr']:08x}   {buf['bytes']:>6} B"

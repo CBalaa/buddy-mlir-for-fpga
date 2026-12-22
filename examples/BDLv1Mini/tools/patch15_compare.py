@@ -4,6 +4,7 @@
 
 Replay both complete success paths between their two mcycle reads. The first
 post-warmup sample is the comparison point, retaining all other samples.
+Use --image for a local 256^3 benchmark without UART or board results.
 No script in the supplied archive is executed. No board or network is used.
 """
 
@@ -11,6 +12,8 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
+import tempfile
 from collections import Counter
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
@@ -21,6 +24,12 @@ from device_trace import REGISTERS, _parse, _signed
 
 PRIMARY = ("control", "rvv", "deferred", "library")
 EXTRA = ("early", "late", "edges", "edges_rvv")
+
+
+# dense8-25856.zip, int8-int32/256/input.raw with C and D tiled 32x32.
+PAYLOAD_SHA256 = (
+    "b1ed1f517192eb0ef8ece11018907355ecb2f827e740b3388f9a120b56166a47"
+)
 
 
 def _samples(uart, library):
@@ -144,6 +153,18 @@ def _buddy_timed(plan, dump_path):
     raise ValueError("incomplete Buddy timed call")
 
 
+def _verify_words(stream, binary, name):
+    digest = hashlib.sha256()
+    for issue in stream:
+        offset = issue["pc"] - 0x80000000
+        width = 2 if issue["compressed"] else 4
+        word = issue["word"].to_bytes(width, "little")
+        if offset < 0 or word != binary[offset : offset + width]:
+            raise ValueError(f"{name} BIN mismatch at 0x{issue['pc']:x}")
+        digest.update(word)
+    return digest.hexdigest()
+
+
 def load_case(root, name):
     """Return independently qualified board evidence and the timed issue list."""
     if name not in PRIMARY + EXTRA:
@@ -193,15 +214,7 @@ def load_case(root, name):
         verify(folder / "plan.json")
         plan = json.loads((folder / "plan.json").read_text())
         stream = list(_buddy_timed(plan, folder / "kernel.dump"))
-    for issue in stream:
-        offset = issue["pc"] - 0x80000000
-        width = 2 if issue["compressed"] else 4
-        if (
-            offset < 0
-            or issue["word"].to_bytes(width, "little")
-            != binary[offset : offset + width]
-        ):
-            raise ValueError(f"{name} BIN mismatch at 0x{issue['pc']:x}")
+    _verify_words(stream, binary, name)
     evidence = {
         "job": job["seq"],
         "uart_verdict": next(
@@ -260,6 +273,135 @@ def distance(stream):
     }
 
 
+def _verify_elf(folder, binary, dump):
+    """Regenerate both files independently with the device build toolchain."""
+    from device import PREFIX
+
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "image.bin"
+        subprocess.run(
+            [PREFIX + "objcopy", "-O", "binary", "kernel.elf", target],
+            cwd=folder,
+            check=True,
+        )
+        if target.read_bytes() != binary:
+            raise ValueError("ELF/BIN mismatch")
+        actual = subprocess.check_output(
+            [PREFIX + "objdump", "-d", "kernel.elf"], cwd=folder, text=True
+        )
+        if actual != dump:
+            raise ValueError("stale disassembly for kernel.elf")
+
+
+def score_image(folder, config=None, *, trace=None):
+    """Time a local Buddy 256^3 benchmark without asserting a UART verdict.
+
+    Expects plan.json, kernel.dump and kernel.bin. When present, kernel.elf
+    is checked with the same cross-binutils as device.build. The model takes
+    the successful status branches. Numerical validation is a separate step.
+    """
+    from physical_buffers import track
+    from physical_machine import simulate_stream
+
+    folder = Path(folder)
+    plan_bytes = (folder / "plan.json").read_bytes()
+    plan = json.loads(plan_bytes)
+    abi = {
+        "m": 256,
+        "n": 256,
+        "k": 256,
+        "tm": 32,
+        "tn": 32,
+        "tk": 256,
+        "nk": True,
+        "init": True,
+        "inplace": False,
+        "relu": False,
+    }
+    for key, value in abi.items():
+        if plan.get(key) != value:
+            raise ValueError(f"wrong Patch15 GEMM fixture ABI for {key}")
+    binary = (folder / "kernel.bin").read_bytes()
+    payload_hash = hashlib.sha256(binary[0x40000:]).hexdigest()
+    if payload_hash != PAYLOAD_SHA256:
+        raise ValueError("BIN does not contain the packed website fixture")
+    dump = folder / "kernel.dump"
+    text = dump.read_text()
+    elf = folder / "kernel.elf"
+    if elf.exists():
+        _verify_elf(folder, binary, text)
+    # Include both mcycle reads in consistency checks even though the timed
+    # issue stream excludes the counter instructions.
+    for pc, (end, word, _, _) in _parse(text).items():
+        if pc < 0x80000000 or binary[
+            pc - 0x80000000 : end - 0x80000000
+        ] != word.to_bytes(end - pc, "little"):
+            raise ValueError(f"dump/BIN mismatch at 0x{pc:x}")
+    stream = list(_buddy_timed(plan, dump))
+    dynamic_hash = _verify_words(stream, binary, folder.name)
+    sim = simulate_stream(stream, config, complete=True)
+    rows = sim["instructions"]
+    metrics = sim["metrics"]
+    counts = metrics["counts"]
+    stats = plan["stats"]
+    waits = counts["m.wfe"] + counts["v.wfe"]
+    # The outer execute() fences count in V2 sync, outside the plan's WFE.
+    if (
+        metrics["dma_bytes"] != stats["dma_bytes"]
+        or metrics["mma"] != stats["mma"]
+        or waits != stats["sync"]
+    ):
+        raise ValueError("timed call differs from plan statistics")
+    for name, expected in (
+        ("m.mma", 2048),
+        ("m.store", 256),
+        ("dma.store", 64),
+        ("fence", 2),
+    ):
+        if counts[name] != expected:
+            raise ValueError(f"unexpected {name} count for 256^3 GEMM")
+    buffers = track(plan, rows)
+    if len(buffers) != counts["dma.load"] + counts["dma.store"] or any(
+        b["notes"] for b in buffers
+    ):
+        raise ValueError("incomplete SPM generation proof")
+    wait_cycles = Counter()
+    for inst in rows:
+        if inst["op"] in ("m.wfe", "v.wfe"):
+            wait_cycles[inst["event"]] += max(
+                0, inst["event_time"] - inst["start"]
+            )
+    spans = distance(rows)
+    if trace:
+        with Path(trace).open("w") as out:
+            json.dump({**sim, "buffers": buffers}, out, separators=(",", ":"))
+            out.write("\n")
+    return {
+        "tag": folder.name,
+        "source": "ELF/BIN" if elf.exists() else "dump/BIN",
+        "scope": "Successful full call between mcycle reads, including timed and execute wrapper",
+        "offline_estimate": True,
+        "board_run": False,
+        "model": sim["model"],
+        "machine": sim["machine"],
+        "metrics": metrics,
+        "cycles": metrics["cycles"],
+        "predicted_cycles": metrics["cycles"],
+        "distance": spans,
+        "waits": waits,
+        "wait_cycles_by_event": wait_cycles,
+        "buffer_generations": len(buffers),
+        "bin_sha256": hashlib.sha256(binary).hexdigest(),
+        "elf_sha256": hashlib.sha256(elf.read_bytes()).hexdigest()
+        if elf.exists()
+        else None,
+        "dump_sha256": hashlib.sha256(dump.read_bytes()).hexdigest(),
+        "plan_sha256": hashlib.sha256(plan_bytes).hexdigest(),
+        "payload_sha256": payload_hash,
+        "dynamic_sha256": dynamic_hash,
+    }
+
+
 def compare(root, config, *, all_cases=False, traces=None):
     from physical_machine import configuration, simulate_stream
 
@@ -311,6 +453,11 @@ def main():
     parser.add_argument(
         "archive", type=Path, help="directory of archived board runs"
     )
+    parser.add_argument(
+        "--image",
+        action="store_true",
+        help="score a local benchmark directory without UART",
+    )
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--config", type=Path, help="JSON model overrides")
     parser.add_argument(
@@ -322,22 +469,42 @@ def main():
         help="include four additional wait-placement variants",
     )
     args = parser.parse_args()
+    if args.image and args.all:
+        parser.error("--all only applies to archived board data")
     try:
         for output in (args.output, args.traces):
-            if output and output.resolve().is_relative_to(
-                args.archive.resolve()
+            if (
+                not args.image
+                and output
+                and output.resolve().is_relative_to(args.archive.resolve())
             ):
                 raise ValueError(
                     "write comparison outputs outside the input archive"
                 )
         config = json.loads(args.config.read_text()) if args.config else {}
-        report = compare(
-            args.archive, config, all_cases=args.all, traces=args.traces
-        )
+        if args.image:
+            trace = None
+            if args.traces:
+                args.traces.mkdir(parents=True, exist_ok=True)
+                trace = args.traces / (args.archive.resolve().name + ".json")
+            report = score_image(args.archive, config, trace=trace)
+        else:
+            report = compare(
+                args.archive, config, all_cases=args.all, traces=args.traces
+            )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2) + "\n")
-    except (KeyError, ValueError, OSError, BadZipFile) as exc:
+    except (
+        KeyError,
+        ValueError,
+        OSError,
+        BadZipFile,
+        subprocess.CalledProcessError,
+    ) as exc:
         parser.error(str(exc))
+    if args.image:
+        print(f"{report['tag']} {report['cycles']} estimated cycles (offline)")
+        return
     print("case       UART cycles  estimated cycles  signed error")
     for name, row in report["cases"].items():
         print(

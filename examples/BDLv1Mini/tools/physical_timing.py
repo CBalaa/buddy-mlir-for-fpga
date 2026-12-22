@@ -17,7 +17,7 @@ import json
 from collections import Counter, deque
 from pathlib import Path
 
-from bdl_stream import dynamic_issues
+from bdl_stream import Program
 
 DEFAULT = Path(__file__).resolve().parents[1] / "machines/bdl.json"
 
@@ -231,6 +231,7 @@ class _Timing:
             raise ValueError(
                 "deferred drain requires single-panel RVV event consumption"
             )
+        self.stream = Program(plan)
         self.machine = machine
         self.cost = machine["dispatcher"]
         self.engines = {
@@ -257,6 +258,7 @@ class _Timing:
         self.handshake = None
         self.descriptors = {}
         self.registers = {}
+        self.pending_writeback = None
         self.readers = {}
         self.inputs = {}
         self.outputs = {}
@@ -382,6 +384,11 @@ class _Timing:
         event = self.events.get(eid)
         if not event:
             raise ValueError("unbound physical event")
+        if self.stream.independent and (
+            event["bind"]["m"],
+            event["bind"]["n"],
+        ) != (task["m"], task["n"]):
+            raise ValueError("wrong event tile")
         if op == "rvm.arrive":
             if eid != 2:
                 raise ValueError("wrong RVM drain event")
@@ -434,6 +441,8 @@ class _Timing:
             if vector:
                 task["path"] += self.cost["ack"]
             del self.events[eid]
+            if eid == 3:
+                self.pending_writeback = None
             self.handshake = None
             self.descriptors = {
                 d: ev for d, ev in self.descriptors.items() if ev != eid
@@ -443,20 +452,38 @@ class _Timing:
 
     def dma(self, task, insn, tile):
         eid, desc = insn["id"], insn["desc"]
-        if not 0 <= desc < 4 or eid != (0, 0, 1, 3)[desc]:
+        if not 0 <= desc < 4 or eid != self.stream.dma_event(desc):
             raise ValueError("wrong DMA event")
-        if self.defer_drain and self.events.get(2, {}).get("arrivals"):
+        if self.stream.needs_drain(desc) and self.events.get(2, {}).get(
+            "arrivals"
+        ):
             raise ValueError("DMA before E2 acknowledgement")
         if desc in self.descriptors or eid not in self.events:
             raise ValueError("busy DMA descriptor or unbound event")
         self.descriptors[desc] = eid
         event = self.events[eid]
+        if (
+            self.stream.independent
+            and (event["bind"]["m"], event["bind"]["n"]) != tile
+        ):
+            raise ValueError("wrong DMA event tile")
         tm, tn, tk = (self.plan[name] for name in ("tm", "tn", "tk"))
         size = (tm * tk, tn * tk, tm * tn * 4, tm * tn * 4)[desc]
         task.update(event=eid, desc=desc, bytes=size)
         deps = [event["bind"]]
         if desc == 3:
-            writers = self.outputs.pop(tile)
+            writers = self.outputs.pop(tile, None)
+            if not writers or (
+                self.stream.independent
+                and (
+                    len(writers) != self.stream.acc_count
+                    or min(t["addr"] for t in writers) != task["addr"]
+                )
+            ):
+                raise ValueError(
+                    "DMA writeback without complete output generation"
+                )
+            self.pending_writeback = task
             writer = max(writers, key=lambda t: t["end"])
             self.storage.change(writer, writer["end"], "Full")
             deps.extend(writers)
@@ -539,6 +566,14 @@ class _Timing:
         size = {"A": h * k, "B": w * k, "C": h * w * 4, "D": h * w * 4}[role]
         task["bytes"] = size
         if op == "rvm.store":
+            pending = self.pending_writeback
+            if (
+                pending
+                and pending["addr"]
+                <= task["addr"]
+                < pending["addr"] + pending["bytes"]
+            ):
+                raise ValueError("D overwrite before E3 acknowledgement")
             self.submit(task, "matrix", [self.registers[reg]], memory=size)
             self.outputs.setdefault(tile, []).append(task)
             self.readers[reg] = task
@@ -556,6 +591,11 @@ class _Timing:
         )
         if not source:
             raise ValueError("missing physical DMA source")
+        if self.stream.independent and (
+            (role != "B" and task["m"] != source["m"])
+            or (role != "A" and task["n"] != source["n"])
+        ):
+            raise ValueError("wrong physical input generation")
         task["panel"] = source["panel"]
         if role in ("A", "B"):
             task["line"], task["offset"] = divmod(
@@ -574,7 +614,7 @@ class _Timing:
         self.registers[reg] = task
 
     def run(self):
-        for pc, m, n, insn in dynamic_issues(self.plan):
+        for pc, m, n, insn in self.stream:
             op = insn["op"]
             if self.handshake and self.handshake != (op, insn["id"]):
                 raise ValueError("interrupted physical event handshake")

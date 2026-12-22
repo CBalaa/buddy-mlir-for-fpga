@@ -68,6 +68,13 @@ struct BDLPlan {
   std::string eventConsumer = "rvm";
   // Carry the outstanding E2 from the final m.arrive to the next tile.
   bool deferDrain = false;
+  // Independent issue points count MMAs of the current output tile. The
+  // legacy schedule has no such points and retains its original encoding.
+  int64_t drainAt = 0, prefetchAt = 0, writebackAt = 0, writebackWaitAt = 0;
+  int64_t inputStages = 2, accGroups = 1;
+  bool interleaveCD = false;
+  std::string inputEvents = "split";
+  bool independent() const { return drainAt != 0; }
   bool inter() const { return pipeline == "inter" || pipeline == "both"; }
   char residentRole() const { return order == "nm" ? 'B' : 'A'; }
   std::vector<Instruction> program;

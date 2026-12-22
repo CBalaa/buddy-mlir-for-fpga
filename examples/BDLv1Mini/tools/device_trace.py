@@ -154,6 +154,15 @@ def _execute(body, *, on_scalar=None):
         elif op == "j":
             taken = True
             following = int(args[0], 16)
+        elif op in ("bgeu", "bltu", "bge", "blt"):
+            # GCC uses range tests for the two-tile E3 guard and stage
+            # rotation. Registers hold unsigned RV64 bit patterns.
+            lhs, rhs = read(args[0]), read(args[1])
+            if not op.endswith("u"):
+                lhs, rhs = _signed(lhs), _signed(rhs)
+            taken = (lhs < rhs) == op.startswith("blt")
+            if taken:
+                following = int(args[-1], 16)
         elif op in ("bne", "beq", "bnez", "beqz"):
             rhs = 0 if op.endswith("z") else read(args[1])
             taken = (read(args[0]) == rhs) == op.startswith("beq")

@@ -31,7 +31,8 @@ class BDL_Issue<string name, dag operands = (ins)> :
 }
 
 // A contiguous group for the previous (-1), next (1), first (0) or last (2)
-// output tile. The first and last groups apply only at the grid boundaries.
+// output tile. A -2 guard acknowledges the DMA from two tiles back.
+// The first and last groups apply only at the grid boundaries.
 def BDL_TileBeginOp : BDL_Issue<"tile.begin", (ins I64Attr:$delta)>;
 def BDL_TileEndOp : BDL_Issue<"tile.end">;
 

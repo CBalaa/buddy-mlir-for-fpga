@@ -280,6 +280,30 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
   Option<bool> deferDrain{
       *this, "defer-drain", llvm::cl::init(false),
       llvm::cl::desc("Consume the pending matrix drain on the next tile")};
+  Option<int64_t> drainAt{
+      *this, "drain-at", llvm::cl::init(1),
+      llvm::cl::desc("Acknowledge E2(t-1) after this many MMAs")};
+  Option<int64_t> prefetchAt{
+      *this, "prefetch-at",
+      llvm::cl::desc("Prefetch inputs for t+1 after this many MMAs")};
+  Option<int64_t> writebackAt{
+      *this, "writeback-at",
+      llvm::cl::desc("Submit D(t-1) after this many MMAs")};
+  Option<int64_t> writebackWaitAt{
+      *this, "writeback-wait-at", llvm::cl::init(1),
+      llvm::cl::desc("Acknowledge E3(t-2) after this many MMAs")};
+  Option<int64_t> inputStages{
+      *this, "input-stages", llvm::cl::init(2),
+      llvm::cl::desc("Independent cross-tile A/B/C slots (2 or 3)")};
+  Option<int64_t> accGroups{
+      *this, "acc-groups", llvm::cl::init(1),
+      llvm::cl::desc("Alternating output accumulator sets (1 or 2)")};
+  Option<bool> interleaveCD{
+      *this, "interleave-cd", llvm::cl::init(false),
+      llvm::cl::desc("Alternate previous D stores with current C loads")};
+  Option<std::string> inputEvents{
+      *this, "input-events", llvm::cl::init("split"),
+      llvm::cl::desc("Use split or merged input events")};
   Option<std::string> waitPlacement{
       *this, "wait-placement", llvm::cl::init("original"),
       llvm::cl::desc("Single-panel cross-tile waits: original, early-input, "
@@ -367,6 +391,24 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
 
     p.eventConsumer = eventConsumer.getValue();
     p.deferDrain = deferDrain;
+    if (drainAt.hasValue() || prefetchAt.hasValue() || writebackAt.hasValue() ||
+        writebackWaitAt.hasValue() || inputStages.hasValue() ||
+        accGroups.hasValue() || interleaveCD.hasValue() ||
+        inputEvents.hasValue()) {
+      if (drainAt <= 0) {
+        module.emitError("drain-at must be positive");
+        return signalPassFailure();
+      }
+      p.drainAt = drainAt;
+      p.prefetchAt = prefetchAt.hasValue() ? prefetchAt.getValue() : p.drainAt;
+      p.writebackAt =
+          writebackAt.hasValue() ? writebackAt.getValue() : p.drainAt;
+      p.writebackWaitAt = writebackWaitAt;
+      p.inputStages = inputStages;
+      p.accGroups = accGroups;
+      p.interleaveCD = interleaveCD;
+      p.inputEvents = inputEvents.getValue();
+    }
     WaitPlacement placement = WaitPlacement::Original;
     if (waitPlacement == "early-input")
       placement = WaitPlacement::EarlyInput;

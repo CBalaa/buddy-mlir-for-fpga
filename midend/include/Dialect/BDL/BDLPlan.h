@@ -45,9 +45,16 @@ struct Layout {
     return inner * outer;
   }
   int64_t inputSlots() const {
-    return p.inter() && panels() ? 2 : std::min(p.depth, panels());
+    return p.inter() && panels() ? p.inputStages : std::min(p.depth, panels());
   }
   int64_t outputSlots() const { return p.inter() ? 2 : 1; }
+  int64_t cSlots() const { return p.inter() ? p.inputStages : 1; }
+  int64_t reg(const Instruction &i, int64_t tile) const {
+    if (i.reg < BDLTargetInfo::mRegs || p.accGroups == 1)
+      return i.reg;
+    return i.reg + (tile & 1) * (p.tm / BDLTargetInfo::mmaM) *
+                       (p.tn / BDLTargetInfo::mmaN);
+  }
   int64_t c(int64_t slot = 0) const {
     return BDLTargetInfo::engineBase + slot * cdBytes();
   }
@@ -58,6 +65,9 @@ struct Layout {
     return p.banks == "compact" ? aBytes() + bBytes() : BDLTargetInfo::bankSize;
   }
   int64_t a(int64_t slot) const {
+    // The third pair shares bank 0 with C, on separate pages.
+    if (slot == 2)
+      return llvm::alignTo(c(cSlots()), BDLTargetInfo::pageSize);
     return c() + BDLTargetInfo::bankSize + slot * slotStep();
   }
   // Static input slots alternate by panel. For odd panel counts the first
@@ -65,9 +75,13 @@ struct Layout {
   int64_t address(const Instruction &i, int64_t tile, int64_t outer) const {
     if (!p.inter() || !i.addr)
       return i.addr;
+    if (i.role == "C")
+      return i.addr + (tile % cSlots()) * cdBytes();
     if (i.role != "A" && i.role != "B")
       return i.addr + (tile & 1) * cdBytes();
     int64_t phase = p.resident && i.role[0] == p.residentRole() ? outer : tile;
+    if (p.inputStages == 3)
+      return i.addr + a(phase % 3) - a(0);
     if (!(panels() & phase & 1))
       return i.addr;
     return i.addr + (i.addr < a(1) ? slotStep() : -slotStep());

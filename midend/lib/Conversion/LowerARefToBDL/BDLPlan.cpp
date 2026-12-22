@@ -65,8 +65,9 @@ struct Scheduler {
     dma(C, SeedReady, l.c());
   }
 
-  void prefetch(int64_t panel) {
-    add("event.bind", InputsReady);
+  void prefetch(int64_t panel, bool bind = true) {
+    if (bind)
+      add("event.bind", InputsReady);
     if (p.bFirst)
       dma(B, InputsReady, l.b(panel % p.depth), panel);
     dma(A, InputsReady, l.a(panel % p.depth), panel);
@@ -77,6 +78,15 @@ struct Scheduler {
   // Both groups are independent and keep their own descriptor and event
   // until acknowledged. Preserve the logical placement's preferred order.
   void startTile() {
+    if (p.inputEvents == "merged") {
+      add("event.bind", InputsReady);
+      if (!p.inputsFirst)
+        dma(C, InputsReady, l.c());
+      prefetch(0, false);
+      if (p.inputsFirst)
+        dma(C, InputsReady, l.c());
+      return;
+    }
     if (!p.inputsFirst)
       seed();
     if (l.panels())
@@ -113,13 +123,30 @@ struct Scheduler {
     i.stride = stride;
   }
 
-  void accumulators(Descriptor role) {
+  void accumulator(Descriptor role, int64_t r, int64_t c) {
     int64_t base = role == C ? l.c() : l.d();
+    memory(role, Target::mRegs + r * cols + c,
+           base + 4 * (r * Target::mmaM * p.tn + c * Target::mmaN), 4 * p.tn);
+  }
+
+  void accumulators(Descriptor role) {
     for (int64_t r = 0; r < rows; ++r)
       for (int64_t c = 0; c < cols; ++c)
-        memory(role, Target::mRegs + r * cols + c,
-               base + 4 * (r * Target::mmaM * p.tn + c * Target::mmaN),
-               4 * p.tn);
+        accumulator(role, r, c);
+  }
+
+  // At equal distances finish ownership handoffs before reusing either
+  // the D descriptor or a two-stage input slot. The three-stage layout
+  // permits t+1 to be prefetched before the acknowledgement for t-1.
+  void issueTransfers(int64_t issued) {
+    if (issued == p.writebackWaitAt)
+      tile(-2, [&] { wait(Written); });
+    if (issued == p.drainAt)
+      tile(-1, [&] { wait(Drained); });
+    if (issued == p.prefetchAt)
+      tile(1, [&] { startTile(); });
+    if (issued == p.writebackAt)
+      tile(-1, [&] { writeback(); });
   }
 
   void compute(int64_t slot, bool retirePrevious = false) {
@@ -151,6 +178,10 @@ struct Scheduler {
           mma.reg = Target::mRegs + r * cols + c;
           mma.lhs = group(s) + r;
           mma.rhs = group(s) + rows + c;
+          if (p.independent()) {
+            issueTransfers(++issued);
+            continue;
+          }
           // The prior D has its own SPM slot. Confirm any outstanding
           // drain and start its epilogue while this tile uses the Acc file.
           // Only acknowledge the DMA after issuing the remaining MMAs.
@@ -243,10 +274,57 @@ struct Scheduler {
     });
   }
 
+  // One K panel per tile. The input and output rings are independent.
+  // D(t-1) uses the opposite accumulator group when stored in iteration t.
+  void independentTiles() {
+    tile(0, [&] {
+      add("rvm.config");
+      startTile();
+    });
+    bool split = p.inputEvents == "split";
+    if (split)
+      wait(SeedReady);
+    else
+      wait(InputsReady, 3);
+    if (p.interleaveCD) {
+      if (split)
+        wait(InputsReady, 2);
+      for (int64_t r = 0; r < rows; ++r)
+        for (int64_t c = 0; c < cols; ++c) {
+          tile(-1, [&] { accumulator(D, r, c); });
+          accumulator(C, r, c);
+        }
+      tile(-1, [&] { drain(); });
+    } else {
+      accumulators(C);
+      if (split)
+        wait(InputsReady, 2);
+    }
+    compute(0);
+    if (!p.interleaveCD) {
+      accumulators(D);
+      drain();
+    }
+    // There is no further iteration to consume either outstanding event.
+    // Even a two-tile grid has a D(t-1) here, but no guard -2 ever ran.
+    tile(2, [&] {
+      wait(Written);
+      if (p.interleaveCD) {
+        accumulators(D);
+        drain();
+      }
+      wait(Drained);
+      writeback();
+      wait(Written);
+    });
+  }
+
   void run() {
     p.program.clear();
     if (!p.m || !p.n)
       return;
+    if (p.independent())
+      return independentTiles();
     if (p.inter())
       return crossTile();
     add("rvm.config");
@@ -310,6 +388,18 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
       max /= 2;
     return max;
   };
+  if (plan.independent()) {
+    if (!plan.deferDrain || placement != WaitPlacement::Original ||
+        !plan.inter() || plan.mode != "double-buffer" || plan.depth != 2)
+      return "independent transfers require a deferred cross-tile "
+             "double-buffer "
+             "schedule with original wait placement";
+    if (plan.tm != choose(plan.tm, Target::mmaM, 64) ||
+        plan.tn != choose(plan.tn, Target::mmaN, 64) ||
+        plan.tk !=
+            choose(plan.tk, Target::mmaK, Target::pageSize / Target::mmaM))
+      return "independent transfers require exact supported tile dimensions";
+  }
   plan.tm = choose(plan.tm, Target::mmaM, 64);
   plan.tn = choose(plan.tn, Target::mmaN, 64);
   plan.tk = choose(plan.tk, Target::mmaK, Target::pageSize / Target::mmaM);
@@ -355,8 +445,8 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
       return "wait placement requires a single-panel cross-tile pipeline";
     Scheduler(plan, placement).run();
     error = verifyPlan(plan);
-    if (error.empty())
-      return {};
+    if (error.empty() || plan.independent())
+      return error;
     // Reduce live M groups, then reduce pressure on the Acc file by
     // retiling, then try a single-slot serial schedule.
     if (plan.groups > 1) {
@@ -405,7 +495,7 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
       // A first-only resident transfer occurs at each strip boundary
       // contained in the selected range of *target* tile ordinals.
       const bool here = i.delta == 0 || i.delta == 2;
-      active = here ? 1 : tiles - 1;
+      active = here ? 1 : tiles - (i.delta == -2 ? 2 : 1);
       const int64_t lo = i.delta == 1 ? 1 : i.delta == 2 ? tiles - 1 : 0;
       first = divideCeil(lo + active, l.innerTiles()) -
               divideCeil(lo, l.innerTiles());
@@ -439,7 +529,7 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
                       {"repetitions", repetitions},
                       {"epilogue", json::Array{tail, end}}};
   int64_t slots = l.inputSlots();
-  int64_t spm = tiles ? 2 * l.outputSlots() * l.cdBytes() +
+  int64_t spm = tiles ? (l.cSlots() + l.outputSlots()) * l.cdBytes() +
                             slots * (l.aBytes() + l.bBytes())
                       : 0;
   json::Array buffers;
@@ -453,7 +543,7 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
                      {"bank", (addr - Target::engineBase) / Target::bankSize}});
   };
   if (tiles) {
-    for (int64_t s = 0; s < l.outputSlots(); ++s)
+    for (int64_t s = 0; s < l.cSlots(); ++s)
       allocation("C", s, l.c(s), l.cdBytes());
     for (int64_t s = 0; s < slots; ++s) {
       allocation("A", s, l.a(s), l.aBytes());
@@ -467,7 +557,7 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
   json::Object resources{
       {"spm", std::move(buffers)},
       {"m_registers", tiles && slots ? (rows + cols) * groups : 0},
-      {"acc_registers", tiles ? rows * cols : 0},
+      {"acc_registers", tiles ? rows * cols * p.accGroups : 0},
       {"m_tiles", m},
       {"n_tiles", n},
       {"packed_bytes", l.packedBytes()},
@@ -523,6 +613,16 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
     result["b_first"] = p.bFirst;
     result["inputs_first"] = p.inputsFirst;
     result["retire_at"] = p.retireAt;
+    if (p.independent()) {
+      result["drain_at"] = p.drainAt;
+      result["prefetch_at"] = p.prefetchAt;
+      result["writeback_at"] = p.writebackAt;
+      result["writeback_wait_at"] = p.writebackWaitAt;
+      result["input_stages"] = p.inputStages;
+      result["acc_groups"] = p.accGroups;
+      result["interleave_cd"] = p.interleaveCD;
+      result["input_events"] = p.inputEvents;
+    }
     if (p.eventConsumer != "rvm")
       result["event_consumer"] = p.eventConsumer;
     if (p.deferDrain)

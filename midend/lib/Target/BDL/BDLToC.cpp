@@ -21,6 +21,8 @@ struct TileLoop {
   const char outer, inner;
   llvm::raw_ostream &os;
   bool guarded = false, relative = false;
+  int64_t parity = 0;
+  unsigned indent = 6;
 
   TileLoop(const BDLPlan &p, llvm::raw_ostream &os)
       : layout(p), outer(p.order[0]), inner(p.order[1]), os(os) {}
@@ -30,22 +32,61 @@ struct TileLoop {
       os << "for (uintptr_t " << idx << " = 0; " << idx << " < " << count
          << "; ++" << idx << ") {\n";
     };
+    // Carry the three-stage input rotation across stripe boundaries. A
+    // resident operand advances once per stripe instead of once per tile.
+    if (layout.p.inputStages == 3) {
+      os << "  uintptr_t stage = 0;\n";
+      if (layout.p.resident)
+        os << "  uintptr_t stripe = 0;\n";
+    }
     os.indent(2);
     loop(outer, layout.outerTiles());
+    if (layout.p.inputStages == 3 && layout.p.resident)
+      os << "    const uintptr_t next_stripe = stripe == 2 ? 0 : stripe + 1;\n";
     os.indent(4);
     loop(inner, layout.innerTiles());
+    if (layout.p.inputStages == 3)
+      os << "      const uintptr_t next_stage = stage == 2 ? 0 : stage + 1;\n";
     if (layout.p.inter())
       os << "      const uintptr_t parity = (" << outer << " * "
          << layout.innerTiles() << " + " << inner << ") & 1;\n";
+  }
+
+  void close() {
+    if (layout.p.inputStages == 3)
+      os << "      stage = next_stage;\n";
+    os << "    }\n";
+    if (layout.p.inputStages == 3 && layout.p.resident)
+      os << "    stripe = next_stripe;\n";
+    os << "  }\n";
+  }
+
+  // Ztt register numbers are immediate fields. Specialize the entire issue
+  // stream once per Acc bank so only a single parity test is needed per tile.
+  void beginBody(int64_t group) {
+    parity = group;
+    if (layout.p.accGroups == 2) {
+      os << (group == 0 ? "      if (!parity) {\n" : "      } else {\n");
+      indent = 8;
+    }
+  }
+
+  int64_t reg(const Instruction &i) const {
+    return layout.reg(i, parity ^ relative);
   }
 
   void begin(int64_t delta) {
     guarded = true;
     relative = delta == 1 || delta == -1;
     auto last = layout.innerTiles() - 1;
-    os << "      if (";
+    os.indent(indent) << "if (";
     if (delta == 0)
       os << "!m && !n";
+    else if (delta == -2)
+      // The t-2 guard only acknowledges an outstanding E3. It never
+      // addresses a buffer or uses DMA coordinates.
+      os << "(" << outer << " * " << layout.innerTiles() << " + " << inner
+         << ") & ~(uintptr_t)1";
     else if (delta == -1)
       os << "m || n";
     else {
@@ -57,21 +98,20 @@ struct TileLoop {
     if (!relative)
       return;
     bool next = delta > 0;
-    os << "        const uintptr_t wrap = " << inner
-       << " == " << (next ? last : 0) << ";\n"
-       << "        const uintptr_t tile_" << inner << " = wrap ? "
-       << (next ? 0 : last) << " : " << inner << (next ? " + 1" : " - 1")
-       << ";\n"
-       << "        const uintptr_t tile_" << outer << " = " << outer
-       << (next ? " + wrap" : " - wrap")
-       << ";\n"
-       // A guarded wait on its own does not use either coordinate.
-       << "        (void)tile_m; (void)tile_n;\n";
+    os.indent(indent + 2) << "const uintptr_t wrap = " << inner
+                          << " == " << (next ? last : 0) << ";\n";
+    os.indent(indent + 2) << "const uintptr_t tile_" << inner << " = wrap ? "
+                          << (next ? 0 : last) << " : " << inner
+                          << (next ? " + 1" : " - 1") << ";\n";
+    os.indent(indent + 2) << "const uintptr_t tile_" << outer << " = " << outer
+                          << (next ? " + wrap" : " - wrap") << ";\n";
+    // A guarded wait on its own does not use either coordinate.
+    os.indent(indent + 2) << "(void)tile_m; (void)tile_n;\n";
   }
 
   void end() {
     guarded = relative = false;
-    os << "      }\n";
+    os.indent(indent) << "}\n";
   }
 
   StringRef coord(char axis) const {
@@ -81,6 +121,21 @@ struct TileLoop {
   }
 
   void address(const Instruction &i) {
+    // In the three-stage template, input transfers in relative scopes
+    // always target t+1. The third A/B pair is on a separate page in bank 0.
+    if (layout.p.inputStages == 3 &&
+        (i.role == "A" || i.role == "B" || i.role == "C")) {
+      StringRef stage = relative ? "next_stage" : "stage";
+      if (i.role == "C") {
+        os << i.addr << " + " << stage << " * " << layout.cdBytes();
+        return;
+      }
+      if (layout.p.resident && i.role[0] == layout.p.residentRole())
+        stage = relative ? "(wrap ? next_stripe : stripe)" : "stripe";
+      os << "(" << stage << " == 2 ? " << layout.address(i, 2, 2) << " : "
+         << i.addr << " + " << stage << " * " << layout.slotStep() << ")";
+      return;
+    }
     // Layout defines how an address in the even slot is transformed for
     // the opposite parity. Single-panel resident data rotates by stripe.
     int64_t even = layout.address(i, 0, 0);
@@ -124,73 +179,78 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
   if (!p.program.empty()) {
     TileLoop loop(p, os);
     loop.open();
-    bool repeat = false;
-    for (const Instruction &i : p.program) {
-      StringRef op = i.op;
-      if (op == "tile.begin") {
-        loop.begin(i.delta);
-        continue;
+    for (int64_t group = 0; group < p.accGroups; ++group) {
+      loop.beginBody(group);
+      bool repeat = false;
+      for (const Instruction &i : p.program) {
+        StringRef op = i.op;
+        if (op == "tile.begin") {
+          loop.begin(i.delta);
+          continue;
+        }
+        if (op == "tile.end") {
+          loop.end();
+          continue;
+        }
+        if (op == "repeat.begin") {
+          os.indent(loop.indent) << "for (uintptr_t pair = 0; pair < "
+                                 << i.count << "; ++pair) {\n";
+          repeat = true;
+          continue;
+        }
+        if (op == "repeat.end") {
+          os.indent(loop.indent) << "}\n";
+          repeat = false;
+          continue;
+        }
+        os.indent(loop.indent + (repeat || loop.guarded ? 2 : 0));
+        if (op == "dma.load" || op == "dma.store") {
+          if (i.first)
+            os << "if (" << loop.coord(loop.inner) << " == 0) ";
+          os << "bdl_dma_" << StringRef(i.role).lower() << "(" << i.desc << ", "
+             << i.id << ", ";
+          loop.address(i);
+          os << ", ";
+          if (i.role == "A" || i.role == "B")
+            os << loop.coord(i.role == "A" ? 'm' : 'n') << ", "
+               << (repeat ? "2 * pair + " : "") << i.panel;
+          else
+            os << loop.coord('m') << ", " << loop.coord('n');
+        } else if (op == "event.wait") {
+          os << "bdl_wait(" << i.id << ", " << i.count;
+          if (i.first)
+            os << " - (" << loop.coord(loop.inner) << " != 0)";
+        } else if (op.consume_front("event.")) {
+          os << "bdl_" << op << "(" << i.id;
+        } else if (op == "rvm.config") {
+          os << "bdl_config(";
+        } else if (op == "rvm.arrive") {
+          os << "bdl_m_arrive(" << i.id;
+        } else if (op == "rvm.load" || op == "rvm.store") {
+          if (op == "rvm.load")
+            os << "bdl_mload_" << StringRef(i.role).lower();
+          else
+            os << "bdl_mstore";
+          os << "(" << loop.reg(i) << ", ";
+          loop.address(i);
+          os << ", " << i.stride;
+        } else if (op == "rvm.mma") {
+          os << "bdl_mma(" << loop.reg(i) << ", " << i.lhs << ", " << i.rhs;
+        } else if (op == "rvv.relu") {
+          os << "bdl_relu(";
+          loop.address(i);
+          os << ", " << i.count;
+        } else if (op == "rvv.fence") {
+          os << "bdl_fence(";
+        } else {
+          return module.emitError("unhandled BDL instruction ") << op;
+        }
+        os << ");\n";
       }
-      if (op == "tile.end") {
-        loop.end();
-        continue;
-      }
-      if (op == "repeat.begin") {
-        os << "      for (uintptr_t pair = 0; pair < " << i.count
-           << "; ++pair) {\n";
-        repeat = true;
-        continue;
-      }
-      if (op == "repeat.end") {
-        os << "      }\n";
-        repeat = false;
-        continue;
-      }
-      os.indent(repeat || loop.guarded ? 8 : 6);
-      if (op == "dma.load" || op == "dma.store") {
-        if (i.first)
-          os << "if (" << loop.coord(loop.inner) << " == 0) ";
-        os << "bdl_dma_" << StringRef(i.role).lower() << "(" << i.desc << ", "
-           << i.id << ", ";
-        loop.address(i);
-        os << ", ";
-        if (i.role == "A" || i.role == "B")
-          os << loop.coord(i.role == "A" ? 'm' : 'n') << ", "
-             << (repeat ? "2 * pair + " : "") << i.panel;
-        else
-          os << loop.coord('m') << ", " << loop.coord('n');
-      } else if (op == "event.wait") {
-        os << "bdl_wait(" << i.id << ", " << i.count;
-        if (i.first)
-          os << " - (" << loop.coord(loop.inner) << " != 0)";
-      } else if (op.consume_front("event.")) {
-        os << "bdl_" << op << "(" << i.id;
-      } else if (op == "rvm.config") {
-        os << "bdl_config(";
-      } else if (op == "rvm.arrive") {
-        os << "bdl_m_arrive(" << i.id;
-      } else if (op == "rvm.load" || op == "rvm.store") {
-        if (op == "rvm.load")
-          os << "bdl_mload_" << StringRef(i.role).lower();
-        else
-          os << "bdl_mstore";
-        os << "(" << i.reg << ", ";
-        loop.address(i);
-        os << ", " << i.stride;
-      } else if (op == "rvm.mma") {
-        os << "bdl_mma(" << i.reg << ", " << i.lhs << ", " << i.rhs;
-      } else if (op == "rvv.relu") {
-        os << "bdl_relu(";
-        loop.address(i);
-        os << ", " << i.count;
-      } else if (op == "rvv.fence") {
-        os << "bdl_fence(";
-      } else {
-        return module.emitError("unhandled BDL instruction ") << op;
-      }
-      os << ");\n";
     }
-    os << "    }\n  }\n";
+    if (p.accGroups == 2)
+      os << "      }\n";
+    loop.close();
   }
   os << "}\n";
   return success();

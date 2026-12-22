@@ -116,8 +116,23 @@ template <typename IO, typename P> void config(IO &io, P &p) {
       if (p.deferDrain)
         io("defer_drain", p.deferDrain);
     }
+    bool independent;
     if constexpr (std::is_same_v<IO, Reader>)
-      io.bad |= p.pipeline.empty();
+      independent = bool(io.dict.get("drain_at"));
+    else
+      independent = p.independent();
+    if (independent) {
+      io("drain_at", p.drainAt);
+      io("prefetch_at", p.prefetchAt);
+      io("writeback_at", p.writebackAt);
+      io("writeback_wait_at", p.writebackWaitAt);
+      io("input_stages", p.inputStages);
+      io("acc_groups", p.accGroups);
+      io("interleave_cd", p.interleaveCD);
+      io("input_events", p.inputEvents);
+    }
+    if constexpr (std::is_same_v<IO, Reader>)
+      io.bad |= p.pipeline.empty() || independent != p.independent();
   }
 }
 

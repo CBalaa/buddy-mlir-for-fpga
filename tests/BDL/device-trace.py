@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[2] / "examples/BDLv1Mini/tools")
 )
-from device_trace import verify_trace
+from device_trace import _execute, verify_trace
 
 # Two iterations over M. Both visit the same static issue sites. Only
 # replaying the backedge can detect the wrong row coordinate on iteration 2.
@@ -212,3 +212,20 @@ for old, bad in (
         pass
     else:
         raise AssertionError(f"accepted invalid RVV event {bad}")
+
+# The delayed E3 guard can compile to a range comparison. Include a negative
+# signed operand to distinguish unsigned branches when replaying the ELF.
+for op, word, taken in (
+    ("bgeu", "00b57463", True),
+    ("bltu", "00b56463", False),
+    ("bge", "00b55463", False),
+    ("blt", "00b54463", True),
+):
+    body = f"""
+    1000: fff00513 li a0,-1
+    1004: 00100593 li a1,1
+    1008: {word} {op} a0,a1,1010
+    100c: 00d0300b .insn
+    1010: 8082 ret
+    """
+    assert len(list(_execute(body))) == int(not taken)

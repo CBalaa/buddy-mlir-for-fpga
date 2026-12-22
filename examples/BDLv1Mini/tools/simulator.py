@@ -111,6 +111,7 @@ class Machine:
         self.spm = np.full(4 * 65536, 0xA5, dtype=np.uint8)
         self.initialized = np.zeros_like(self.spm, dtype=bool)
         self.events = {}
+        self.event_tiles = {}
         self.arrivals = Counter()
         # A full FIFO can force a transfer to retire early. Even then the
         # issuer must observe its event before it can reuse the descriptor
@@ -143,6 +144,7 @@ class Machine:
         self.configured = False
         self.matrices = {}
         self.acc = {}
+        self.acc_tiles = {}
         self.queue_limit = queue_limit
         self.counts = Counter(dma_bytes=0, mma=0, sync=0)
         self.base = 0x10000000
@@ -202,8 +204,10 @@ class Machine:
         )
         require(self.events.get(eid) == "bound", "DMA without a bound event")
         require(desc not in self.pending_dma, "DMA descriptor reused in flight")
-        require(eid == (0, 0, 1, 3)[desc], "wrong DMA event")
-        if self.defer_drain:
+        require(eid == self.stream.dma_event(desc), "wrong DMA event")
+        if self.stream.independent:
+            require(self.event_tiles[eid] == (m, n), "wrong DMA event tile")
+        if self.stream.needs_drain(desc):
             require(self.drain_point is None, "DMA before E2 acknowledgement")
         require(
             (desc == 3) == (insn["op"] == "dma.store"), "wrong DMA direction"
@@ -266,6 +270,9 @@ class Machine:
 
     def matrix(self, insn, m, n):
         require(self.configured, "matrix issue before rvm.config")
+        tile = self.stream.ordinal(m, n)
+        if self.stream.independent:
+            self.stream.check_acc(self.acc_tiles, insn, tile)
         span = None
         generation = None
         if insn["op"] in ("rvm.load", "rvm.store"):
@@ -285,13 +292,14 @@ class Machine:
                 )
             if insn["op"] == "rvm.store":
                 reg = insn["reg"]
+                base_reg = self.stream.acc_base(tile)
                 require(
                     insn["role"] == "D"
-                    and 8 <= reg < 8 + self.readers["C"]
+                    and base_reg <= reg < base_reg + self.readers["C"]
                     and stride == 4 * self.plan["tn"],
                     "bad Acc store",
                 )
-                row, col = divmod(reg - 8, self.plan["tn"] // 16)
+                row, col = divmod(reg - base_reg, self.plan["tn"] // 16)
                 base = span[0] - 64 * (row * self.plan["tn"] + col)
                 block = (base, base + self.stream.cd_bytes)
                 if (m, n) not in self.outputs:
@@ -403,9 +411,12 @@ class Machine:
     def event(self, op, eid, count, tile):
         require(0 <= eid < 64, "invalid event number")
         state = self.events.get(eid)
+        if self.stream.independent and state is not None:
+            require(self.event_tiles[eid] == tile, "wrong event tile")
         if op == "event.bind":
             require(state is None, "event rebound before unbind")
             self.events[eid] = "bound"
+            self.event_tiles[eid] = tile
         elif op == "event.wait":
             require(state == "bound" and 0 < count <= 65535, "invalid wait")
             # Only m.wfe drains preceding matrix issues. v.wfe waits on
@@ -460,6 +471,7 @@ class Machine:
                 state == "acknowledged", "unbind without scalar acknowledgement"
             )
             del self.events[eid]
+            del self.event_tiles[eid]
             self.handshake = None
         else:
             raise ValueError(f"unknown event operation {op}")
@@ -483,6 +495,10 @@ class Machine:
         elif op == "rvm.arrive":
             require(insn["id"] == 2, "wrong RVM drain event")
             require(self.drain_point is None, "duplicate RVM drain")
+            if self.stream.independent:
+                require(
+                    self.event_tiles.get(2) == (m, n), "wrong RVM drain tile"
+                )
             self.drain(self.rvm, self.complete_matrix)
             # This E2 only covers operations through this arrival. A
             # single-panel RVV program may issue the next tile's reads
@@ -544,6 +560,7 @@ class Machine:
                         or self.dma
                         or self.rvm
                         or self.vector
+                        or self.acc_tiles
                     ),
                     "tile returned with work in flight",
                 )

@@ -6,14 +6,32 @@ import argparse
 import csv
 import itertools
 import tempfile
+from pathlib import Path
 
 import aref_replay
 import bdl
 import gemm
 import mapping
 import numpy as np
+import physical_machine
 import physical_timing
 from simulator import Machine
+
+POINTS = ("drain_at", "prefetch_at", "writeback_at", "writeback_wait_at")
+PLACEMENT = (
+    *POINTS,
+    "input_stages",
+    "acc_groups",
+    "interleave_cd",
+    "input_events",
+)
+
+
+def positive(value):
+    count = int(value)
+    if count <= 0:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return count
 
 
 def parse_args():
@@ -60,13 +78,75 @@ def parse_args():
         action="store_true",
         help="compare each distinct emitted program with i64",
     )
+    parser.add_argument(
+        "--timing-v2",
+        action="store_true",
+        help="estimate instruction cycles from each distinct plan without a device build",
+    )
+    parser.add_argument(
+        "--physical-machine-v2",
+        type=Path,
+        metavar="JSON",
+        help="instruction timing overrides (implies --timing-v2)",
+    )
+    parser.add_argument(
+        "--top-v2",
+        type=positive,
+        metavar="N",
+        help="also list the N fastest distinct plans by V2 cycles (implies --timing-v2)",
+    )
+    parser.add_argument("--event-consumer", choices=("rvm", "rvv"), nargs="+")
+    parser.add_argument("--defer-drain", action="store_true")
+    for key, command in zip(
+        POINTS,
+        ("E2 wait", "input prefetch", "D writeback", "E3 wait for tile t-2"),
+    ):
+        parser.add_argument(
+            "--" + key.replace("_", "-"),
+            type=positive,
+            nargs="+",
+            metavar="MMA",
+            help=f"issue {command} after these one-based MMA indices",
+        )
+    parser.add_argument("--input-stages", choices=(2, 3), type=int, nargs="+")
+    parser.add_argument("--acc-groups", choices=(1, 2), type=int, nargs="+")
+    parser.add_argument(
+        "--interleave-cd",
+        choices=("true", "false"),
+        nargs="*",
+        help="interleave C loads and D stores (bare flag means true)",
+    )
+    parser.add_argument(
+        "--input-events", choices=("split", "merged"), nargs="+"
+    )
     args = parser.parse_args()
-    if args.order and not args.pipeline:
+    args.timing_v2 = (
+        args.timing_v2
+        or args.physical_machine_v2 is not None
+        or args.top_v2 is not None
+    )
+    if (args.order or args.timing_v2) and not args.pipeline:
         args.pipeline = ["both"]
     if not args.order:
         args.order = ["nm"]
     if not args.mode:
         args.mode = [None] if args.pipeline else bdl.MODES
+    if args.interleave_cd is not None:
+        args.interleave_cd = [
+            s == "true" for s in args.interleave_cd or ["true"]
+        ]
+    if any(getattr(args, key) is not None for key in PLACEMENT):
+        if not (
+            args.event_consumer == ["rvv"]
+            and args.defer_drain
+            and args.pipeline
+            and set(args.pipeline) <= {"inter", "both"}
+            and args.mode == ["double-buffer"]
+        ):
+            parser.error(
+                "independent issue points require --event-consumer rvv "
+                "--defer-drain --pipeline both|inter --mode double-buffer"
+            )
     if (
         args.pipeline
         and "inter" in args.pipeline
@@ -110,7 +190,21 @@ def timing(ideal, plan, order):
     return fields
 
 
-def scan(args):
+def timing_v2(plan, config):
+    # Plan expansion excludes scalar address arithmetic, spills and branches.
+    # Re-evaluate shortlisted programs with bdl.py --reference --timing-v2.
+    metrics = physical_machine.simulate(plan, config)["metrics"]
+    return {
+        "physical_v2_cycles": metrics["cycles"],
+        "physical_v2_instructions": metrics["instructions"],
+        "physical_v2_issue_utilization": metrics["e6_issue_utilization"],
+        "physical_v2_mma_utilization": metrics["unit_utilization"].get(
+            "m.mma", 0
+        ),
+    }
+
+
+def scan(args, *, rejected=None):
     keys = (
         "mode",
         "tile_m",
@@ -121,12 +215,28 @@ def scan(args):
         "banks",
         "resident",
     )
+    dimensions = {key: getattr(args, key) for key in keys}
+    if args.event_consumer:
+        dimensions["event_consumer"] = args.event_consumer
+    if args.defer_drain:
+        dimensions["defer_drain"] = [True]
+    if any(getattr(args, key) is not None for key in PLACEMENT):
+        for key in PLACEMENT:
+            dimensions[key] = getattr(args, key) or [None]
     options = itertools.product(
         args.pipeline or [None],
         args.order,
-        *(getattr(args, key) for key in keys),
+        *dimensions.values(),
+    )
+    config = (
+        physical_machine.configuration(args.physical_machine_v2)
+        if args.timing_v2
+        else None
     )
     rows = []
+    estimates = {}
+    if rejected is None:
+        rejected = []
     verified = set()
     data = expected = None
     with tempfile.TemporaryDirectory(prefix="buddy-bdl-sweep-") as tmp:
@@ -141,17 +251,44 @@ def scan(args):
                 current = (policy, order)
                 ideal = pipeline.schedule(policy, order)
                 replayed = False
-            request = dict(zip(keys, combination))
+            request = dict(zip(dimensions, combination))
             if request["resident"] == "auto":
                 request["resident"] = None
-            p = pipeline.lower(request, scheduled=ideal is not None)
+            try:
+                p = pipeline.lower(request, scheduled=ideal is not None)
+            except RuntimeError as exc:
+                # The Cartesian product can contain infeasible placements.
+                # Only skip an explicit planner diagnostic. Verification,
+                # code generation and numerical errors remain hard failures.
+                _, diagnostic, message = str(exc).partition(
+                    "error: cannot plan BDL GEMM: "
+                )
+                if "drain_at" not in request or not diagnostic:
+                    raise
+                rejected.append(
+                    {
+                        "pipeline": policy,
+                        "order": order,
+                        **request,
+                        "reason": message.splitlines()[0],
+                    }
+                )
+                continue
             actual = {
                 key: p[short]
                 for key, short in zip(
                     keys, ("mode", "tm", "tn", "tk", *keys[4:])
                 )
             }
-            row = {f"request_{key}": v for key, v in zip(keys, combination)}
+            if args.event_consumer:
+                actual["event_consumer"] = p.get("event_consumer", "rvm")
+            if args.defer_drain:
+                actual["defer_drain"] = p.get("defer_drain", False)
+            if "drain_at" in request:
+                actual.update((key, p[key]) for key in PLACEMENT)
+            row = {
+                f"request_{key}": v for key, v in zip(dimensions, combination)
+            }
             row.update(actual)
             changes = [
                 k
@@ -169,6 +306,15 @@ def scan(args):
             row["adjusted"] = bool(changes)
             program = bdl.digest(pipeline.out / "kernel.bdl.mlir")
             row["program_sha256"] = program
+            if config is not None:
+                if program not in estimates:
+                    estimates[program] = timing_v2(p, config)
+                row.update(estimates[program])
+                cycles = row["physical_v2_cycles"]
+                logical = row["ideal_cycles"]
+                row["physical_v2_efficiency"] = (
+                    logical / cycles if logical and cycles else None
+                )
             row.update(p["stats"])
             row["simulated"] = False
             if args.simulate:
@@ -184,6 +330,10 @@ def scan(args):
                     verified.add(program)
                 row["simulated"] = True
             rows.append(row)
+        if not rows:
+            raise ValueError(
+                f"no feasible BDL candidate: {rejected[0]['reason']}"
+            )
         metadata = {
             "seed": args.seed,
             "panel_k": args.panel_k,
@@ -197,12 +347,39 @@ def scan(args):
                 args.build, args.llvm, None, False, False
             ),
         }
+        if config is not None:
+            metadata["physical_v2"] = {
+                "offline_estimate": True,
+                "source": "plan",
+                "machine": config,
+                "distinct_estimates": len(estimates),
+            }
     return rows, len(verified), metadata
 
 
 def main():
     args = parse_args()
-    rows, simulations, metadata = scan(args)
+    rejected = []
+    try:
+        rows, simulations, metadata = scan(args, rejected=rejected)
+    except (ValueError, RuntimeError, OSError) as error:
+        raise SystemExit(str(error)) from error
+    extra = {}
+    if rejected:
+        extra["rejected"] = rejected
+        print(f"Rejected infeasible placements: {len(rejected)}")
+    if args.top_v2:
+        distinct = {}
+        for row in rows:
+            distinct.setdefault(row["program_sha256"], row)
+        best = sorted(distinct.values(), key=lambda r: r["physical_v2_cycles"])[
+            : args.top_v2
+        ]
+        extra["top_v2"] = best
+        for row in best:
+            print(
+                f"OFFLINE ESTIMATE V2 plan cycles={row['physical_v2_cycles']} program={row['program_sha256']}"
+            )
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.out / "sweep.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
@@ -217,6 +394,7 @@ def main():
             "distinct_programs": len({row["program_sha256"] for row in rows}),
             "distinct_simulations": simulations,
             "board_measurements": [],
+            **extra,
         },
     )
     print(f"PASS candidates={len(rows)} distinct_simulations={simulations}")

@@ -516,6 +516,21 @@ def parse_args():
         default=None,
         help="defer the E2 handshake to the next tile (single-panel RVV events)",
     )
+    for name, action in (
+        ("drain", "acknowledge the previous matrix drain"),
+        ("prefetch", "submit the next tile's input transfers"),
+        ("writeback", "submit the previous tile's output transfer"),
+        ("writeback-wait", "acknowledge the transfer from two tiles back"),
+    ):
+        parser.add_argument(
+            f"--{name}-at",
+            type=int,
+            help=f"{action} after this many MMAs of the current tile",
+        )
+    parser.add_argument("--input-stages", type=int, choices=(2, 3))
+    parser.add_argument("--acc-groups", type=int, choices=(1, 2))
+    parser.add_argument("--interleave-cd", action="store_true", default=None)
+    parser.add_argument("--input-events", choices=("split", "merged"))
     parser.add_argument("--tile-m", type=int)
     parser.add_argument("--tile-n", type=int)
     parser.add_argument("--tile-k", type=int)
@@ -595,6 +610,14 @@ def compile_kernel(args):
             "event_consumer",
             "wait_placement",
             "defer_drain",
+            "drain_at",
+            "prefetch_at",
+            "writeback_at",
+            "writeback_wait_at",
+            "input_stages",
+            "acc_groups",
+            "interleave_cd",
+            "input_events",
         )
     }
     out = args.out.resolve()

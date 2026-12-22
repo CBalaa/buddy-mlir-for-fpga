@@ -163,6 +163,7 @@ def track(plan, instructions):
     events = {}
     pending = {}
     vector = None
+    independent = bool(plan.get("drain_at"))
 
     for inst in instructions:
         op = inst["op"]
@@ -225,10 +226,29 @@ def track(plan, instructions):
         if op == "dma.load" or (
             op == "m.store" and (key not in current or current[key].reads)
         ):
+            # E2 and E3 can span different loop backedges. A short modeled
+            # latency cannot substitute for observing this slot's release.
+            if independent and key in current:
+                released = current[key].release.event
+                if not released or not released.unbind:
+                    raise ValueError(
+                        "SPM overwrite before E2/E3 acknowledgement"
+                    )
             current[key] = _Generation(slot, counts[key])
             counts[key] += 1
             generations.append(current[key])
+        if key not in current:
+            raise ValueError("SPM consumption without a producer")
         gen = current[key]
+        if independent and op in ("m.load", "dma.store"):
+            ready = gen.ready.event
+            if not ready or not ready.unbind:
+                raise ValueError("SPM read before producer acknowledgement")
+            first = gen.writes[0]
+            if (slot["role"] != "B" and first["m"] != inst["m"]) or (
+                slot["role"] != "A" and first["n"] != inst["n"]
+            ):
+                raise ValueError("SPM read from wrong generation")
         if op == "dma.load":
             gen.writes.append(inst)
             gen.ready = _Proof(event, inst)
