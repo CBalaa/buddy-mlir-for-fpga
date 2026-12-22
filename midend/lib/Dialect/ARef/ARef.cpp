@@ -50,6 +50,12 @@ LogicalResult CopyOp::verify() {
   return success();
 }
 
+LogicalResult DeallocOp::verify() {
+  if (getDone().empty())
+    return emitOpError("requires a completion dependency");
+  return success();
+}
+
 LogicalResult ExecuteOp::verify() {
   Block &body = getBody().front();
   if (!body.getArguments().empty() || !llvm::hasSingleElement(body) ||

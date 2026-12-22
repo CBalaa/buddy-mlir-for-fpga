@@ -1,0 +1,294 @@
+# Licensed under the Apache License, Version 2.0. See LICENSE for details.
+"""Numerically replay an ideal GEMM schedule, independent of the BDL mapping.
+
+The source tensors are the input snapshots. Each producer copies its declared
+slice once, and a matrix task reads those copies by ID, even across output
+tiles. Evaluate arithmetic at issue, but never make a result observable before
+its end time. State callbacks occur at their recorded completion time.
+"""
+
+from collections import Counter
+from dataclasses import dataclass, field
+
+import numpy as np
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(f"ARef replay: {message}")
+
+
+@dataclass
+class Slot:
+    state: str = "Empty"
+    generation: int = -1
+    remaining: int = 0
+    writes: set = field(default_factory=set)
+    leases: dict = field(default_factory=dict)
+    acquired: set = field(default_factory=set)
+
+    def transition(self, task, loads):
+        kind = task["kind"]
+        generation = task["generation"]
+        reader = task["source"]
+        deps = task["deps"]
+        if kind == "reserve":
+            require(self.state == "Empty", "overwrite before all returns")
+            require(generation > self.generation, "stale generation")
+            self.generation = generation
+            self.remaining = task["readers"]
+            self.acquired.clear()
+            require(self.remaining > 0, "missing readers")
+            self.state = "Producing"
+            return
+
+        require(self.generation == generation, "wrong generation")
+        if kind == "publish":
+            require(
+                self.state == "Producing"
+                and self.writes
+                and self.writes.issubset(deps),
+                "publication without completed writes",
+            )
+            self.state = "Full"
+        elif kind == "acquire":
+            require(
+                self.state in ("Full", "Consuming")
+                and self.remaining
+                and reader not in self.acquired,
+                "invalid reader acquisition",
+            )
+            self.state = "Consuming"
+            self.remaining -= 1
+            self.acquired.add(reader)
+            self.leases[reader] = set()
+        elif kind == "release":
+            require(
+                self.state == "Consuming"
+                and self.leases.get(reader)
+                and self.leases[reader].issubset(deps),
+                "return without a completed read",
+            )
+            del self.leases[reader]
+            # An idle interval between two readers is still Consuming.
+            if not self.remaining and not self.leases:
+                for writer in self.writes:
+                    del loads[writer]
+                self.writes.clear()
+                self.state = "Empty"
+
+
+@dataclass
+class Accumulator:
+    value: np.ndarray
+    ready: int
+    k: int = 0
+    panel: int = 0
+    activated: bool = False
+
+
+def validate(report, plan, data, expected):
+    """Return coverage after checking every scheduled task and output bit."""
+    a, b, c = data
+    if plan["nk"]:
+        b = b.T
+    tm, tn = report["tile_m"], report["tile_n"]
+    m, n, k = plan["m"], plan["n"], plan["k"]
+    require(tm > 0 and tn > 0, "invalid logical tile dimensions")
+    result = np.empty_like(c)
+    issued = {}
+    slots = {}
+    loads = {}
+    live = {}
+    written = set()
+    stores = set()
+    awaited = []
+    counts = Counter()
+    now = 0
+    events = iter(report["states"])
+
+    def slot(event):
+        return slots.setdefault((event["chunk"], event["buffer"]), Slot())
+
+    def operand(dot, role, axis, readers):
+        ref = dot["input_" + role]
+        require(ref in loads, "unknown or retired operand")
+        producer = issued[ref]
+        require(
+            producer["kind"] == "load_" + role
+            and producer[axis] == dot[axis]
+            and all(
+                producer[key] == dot[key] for key in ("panel", "k", "width")
+            ),
+            "matrix operand slice mismatch",
+        )
+        require(
+            any(ref in s.writes for s in readers), "operand outside read lease"
+        )
+        return loads[ref]
+
+    for index, task in enumerate(
+        sorted(report["tasks"], key=lambda t: t["sequence"])
+    ):
+        ident, kind = task["id"], task["kind"]
+        require(
+            ident not in issued and task["sequence"] == index,
+            "duplicate or missing issue",
+        )
+        start, end = task["start"], task["end"]
+        require(
+            0 <= task["dispatch"] <= task["issue"] == start <= end
+            and now <= start,
+            "invalid issue time",
+        )
+        now = start
+        dependencies = []
+        for dep in task["deps"]:
+            require(
+                dep in issued and issued[dep]["end"] <= start,
+                "unmet dependency",
+            )
+            dependencies.append(issued[dep])
+        issued[ident] = task
+        counts[kind] += 1
+        if kind in ("reserve", "publish", "acquire", "release"):
+            target = slot(task)
+            target.transition(task, loads)
+            event = next(events, None)
+            require(
+                event is not None
+                and event["id"] == ident
+                and event["time"] == start == end
+                and event["state"] == target.state
+                and event["remaining"] == target.remaining + len(target.leases)
+                and all(
+                    event[key] == task[key]
+                    for key in ("kind", "chunk", "buffer", "generation")
+                ),
+                "inconsistent buffer timeline",
+            )
+            continue
+        if kind == "await":
+            awaited.extend(task["deps"])
+            continue
+
+        tile = task["m"], task["n"]
+        row, col = tile[0] * tm, tile[1] * tn
+        rows, cols = task["rows"], task["cols"]
+        require(
+            0 <= row < m
+            and 0 <= col < n
+            and rows == min(tm, m - row)
+            and cols == min(tn, n - col),
+            "invalid output slice",
+        )
+        mr, nr = slice(row, row + rows), slice(col, col + cols)
+        if kind in ("load_a", "load_b"):
+            reservations = [d for d in dependencies if d["kind"] == "reserve"]
+            require(len(reservations) == 1, "load without unique writer")
+            reserve = reservations[0]
+            target = slot(reserve)
+            require(
+                target.state == "Producing"
+                and target.generation == reserve["generation"],
+                "load outside writer lifetime",
+            )
+            offset, width = task["k"], task["width"]
+            require(0 <= offset < offset + width <= k, "invalid panel range")
+            kr = slice(offset, offset + width)
+            src = a[mr, kr] if kind == "load_a" else b[kr, nr]
+            loads[ident] = src.astype(np.int32)
+            target.writes.add(ident)
+            continue
+
+        require(tile not in written, "duplicate output tile")
+        if kind in ("load_c", "zero"):
+            require(
+                tile not in live and (kind == "load_c") == plan["init"],
+                "invalid seed",
+            )
+            value = (
+                c[mr, nr].copy()
+                if plan["init"]
+                else np.zeros((rows, cols), dtype=np.int32)
+            )
+            live[tile] = Accumulator(value, end)
+            continue
+
+        acc = live.get(tile)
+        require(
+            acc is not None and acc.ready <= start, "accumulator unavailable"
+        )
+        if kind == "matmul":
+            require(
+                acc.k == task["k"]
+                and acc.panel == task["panel"]
+                and not acc.activated,
+                "out-of-order K panel",
+            )
+            readers = []
+            for dep in dependencies:
+                if dep["kind"] == "acquire":
+                    src = slot(dep)
+                    require(
+                        src.state == "Consuming"
+                        and src.generation == dep["generation"]
+                        and dep["source"] in src.leases
+                        and tile == (dep["m"], dep["n"]),
+                        "invalid read lease",
+                    )
+                    src.leases[dep["source"]].add(ident)
+                    readers.append(src)
+            lhs = operand(task, "a", "m", readers)
+            rhs = operand(task, "b", "n", readers)
+            # Both operands and the accumulator use i32 modular arithmetic.
+            acc.value += lhs @ rhs
+            acc.k += task["width"]
+            acc.panel += 1
+        elif kind == "relu":
+            require(
+                acc.k == k and plan["relu"] and not acc.activated,
+                "invalid ReLU",
+            )
+            np.maximum(acc.value, 0, out=acc.value)
+            acc.activated = True
+        elif kind == "store":
+            require(
+                acc.k == k and acc.activated == plan["relu"],
+                "incomplete output",
+            )
+            result[mr, nr] = acc.value
+            written.add(tile)
+            stores.add(ident)
+            del live[tile]
+        else:
+            raise ValueError(f"unexpected ARef GEMM task {kind}")
+        acc.ready = end
+
+    require(next(events, None) is None, "unexpected buffer transition")
+    # A wait may join several stores through an intermediate token.
+    # Follow completion edges even if all observed timings happen to be safe.
+    joined = set()
+    while awaited and stores:
+        dep = awaited.pop()
+        if dep not in joined:
+            joined.add(dep)
+            stores.discard(dep)
+            awaited.extend(issued[dep]["deps"])
+    require(not stores, "unawaited output store")
+    require(
+        not loads and all(s.state == "Empty" for s in slots.values()),
+        "live generation at exit",
+    )
+    require(
+        not live
+        and len(written) == ((m + tm - 1) // tm) * ((n + tn - 1) // tn),
+        "missing output tile",
+    )
+    np.testing.assert_array_equal(result, expected)
+    return {
+        "matched": result.size,
+        "tiles": len(written),
+        "tasks": len(issued),
+        "counts": dict(counts),
+    }

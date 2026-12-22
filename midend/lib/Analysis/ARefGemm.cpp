@@ -414,21 +414,20 @@ struct TilePass : PassWrapper<TilePass, OperationPass<ModuleOp>> {
 };
 } // namespace
 
-LogicalResult checkDeallocation(memref::DeallocOp free) {
+static LogicalResult checkLocalLifetime(Operation *free, Value local) {
   Block &block = *free->getBlock();
-  Value local = free.getMemref();
   if (!local.getDefiningOp<memref::AllocOp>() ||
       local.getDefiningOp()->getBlock() != &block)
-    return free.emitError("GEMM can deallocate only a local allocation");
+    return free->emitError("GEMM can deallocate only a local allocation");
   SmallVector<Value> aliases{local};
   while (!aliases.empty()) {
     Value value = aliases.pop_back_val();
     for (Operation *user : value.getUsers()) {
-      if (user == free.getOperation())
+      if (user == free)
         continue;
       Operation *scope = block.findAncestorOpInBlock(*user);
-      if (!scope || !scope->isBeforeInBlock(free.getOperation()))
-        return free.emitError(
+      if (!scope || !scope->isBeforeInBlock(free))
+        return free->emitError(
             "GEMM local buffer is still live at deallocation");
       if (isa<memref::SubViewOp, memref::ReinterpretCastOp,
               memref::TransposeOp>(user))
@@ -436,6 +435,10 @@ LogicalResult checkDeallocation(memref::DeallocOp free) {
     }
   }
   return success();
+}
+
+LogicalResult checkDeallocation(memref::DeallocOp free) {
+  return checkLocalLifetime(free, free.getMemref());
 }
 
 LogicalResult checkIndexArithmetic(Operation *op) {
@@ -463,6 +466,9 @@ LogicalResult actions(Block &block, SmallVectorImpl<Operation *> &ops) {
       ops.push_back(&op);
     } else if (auto free = dyn_cast<memref::DeallocOp>(op)) {
       if (failed(checkDeallocation(free)))
+        return failure();
+    } else if (auto free = dyn_cast<DeallocOp>(op)) {
+      if (failed(checkLocalLifetime(free, free.getMemref())))
         return failure();
     } else if (isa<arith::DivUIOp, arith::SubIOp>(op)) {
       if (failed(checkIndexArithmetic(&op)))

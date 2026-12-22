@@ -62,7 +62,8 @@ struct Panel {
 /// A producer is independent of the running sum only for a validated GEMM
 /// whose local A/B storage is private. No global pointer disjointness is
 /// assumed. All other work remains on the serial completion chain.
-LogicalResult convertBlock(Block &block, Value &chain) {
+LogicalResult convertBlock(Block &block, Value &chain,
+                           DenseSet<Value> &written) {
   OpBuilder b(block.getParentOp()->getContext());
   auto token = TokenType::get(b.getContext());
   auto lease = LeaseType::get(b.getContext());
@@ -82,7 +83,6 @@ LogicalResult convertBlock(Block &block, Value &chain) {
     }
   }
   DenseMap<Value, Panel> available;
-  DenseSet<Value> written;
   Value generation;
   Value waited;
   for (Operation &op : llvm::make_early_inc_range(block)) {
@@ -93,7 +93,7 @@ LogicalResult convertBlock(Block &block, Value &chain) {
         return loop.emitError("expected a single initialized accumulator");
       auto body = replaceLoop(loop, ValueRange{chain});
       Value backedge = body.getRegionIterArg(0);
-      if (failed(convertBlock(*body.getBody(), backedge)))
+      if (failed(convertBlock(*body.getBody(), backedge, written)))
         return failure();
       b.setInsertionPointToEnd(body.getBody());
       scf::YieldOp::create(b, loc, backedge);
@@ -115,12 +115,10 @@ LogicalResult convertBlock(Block &block, Value &chain) {
         Value root = copy.getTarget();
         while (auto view = root.getDefiningOp<ViewLikeOpInterface>())
           root = view.getViewSource();
+        // Carry the set across loop boundaries, including outer allocations
+        // whose final use occurs in the loop and whose release follows it.
         bool shared =
-            root.getParentBlock() != &block || !written.insert(root).second;
-        if (chain)
-          if (auto loop = chain.getDefiningOp<scf::ForOp>())
-            shared |= root.getParentBlock() == &block &&
-                      root.getDefiningOp()->isBeforeInBlock(loop);
+            !written.insert(root).second || root.getParentBlock() != &block;
         if (chain && shared)
           deps.push_back(chain);
       } else if (chain) {
@@ -161,6 +159,13 @@ LogicalResult convertBlock(Block &block, Value &chain) {
         GetExitOp::create(b, loc, reader, chain);
         DestroyOp::create(b, loc, reader.getDefiningOp<GetEnterOp>().getRef());
       }
+    } else if (auto free = dyn_cast<memref::DeallocOp>(op);
+               free && chain && written.contains(free.getMemref())) {
+      // This private panel is no longer named after the dot. Retire the
+      // allocation on completion so the next independent panel can start.
+      auto retire = DeallocOp::create(b, loc, free.getMemref(), chain);
+      retire->setDiscardableAttrs(free->getDiscardableAttrDictionary());
+      free.erase();
     } else if (isa<memref::DeallocOp, func::ReturnOp>(op) && chain &&
                chain != waited) {
       AwaitOp::create(b, loc, chain);
@@ -194,6 +199,10 @@ void lowerBlock(Block &block) {
     } else if (auto task = dyn_cast<ExecuteOp>(op)) {
       task.getBody().front().front().moveBefore(&op);
       task.erase();
+    } else if (auto retire = dyn_cast<DeallocOp>(op)) {
+      auto free = memref::DeallocOp::create(b, op.getLoc(), retire.getMemref());
+      free->setDiscardableAttrs(retire->getDiscardableAttrDictionary());
+      retire.erase();
     } else if (isa_and_nonnull<ARefDialect>(op.getDialect()) ||
                (isa<arith::ConstantOp, arith::SubIOp, arith::DivUIOp>(op) &&
                 op.hasAttr("aref.generation") && op.use_empty())) {
@@ -225,7 +234,8 @@ struct ConvertPass : PassWrapper<ConvertPass, OperationPass<ModuleOp>> {
       if (fn.isExternal())
         continue;
       Value chain;
-      if (failed(convertBlock(fn.front(), chain)))
+      DenseSet<Value> written;
+      if (failed(convertBlock(fn.front(), chain, written)))
         return signalPassFailure();
     }
     if (failed(verifyARef(module)))

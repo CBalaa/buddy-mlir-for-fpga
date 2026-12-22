@@ -6,6 +6,7 @@
 
 #include "ARef/ARef.h"
 #include "Analysis/ARefGemm.h"
+#include "Analysis/ARefSchedule.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -312,7 +313,8 @@ public:
       }
       for (Value value : op.getOperands()) {
         if (isa<BaseMemRefType>(value.getType()) &&
-            !isa<memref::DeallocOp>(op) && freed.contains(storage(value)))
+            !isa<memref::DeallocOp, DeallocOp>(op) &&
+            freed.contains(storage(value)))
           return op.emitError("access after deallocation");
         if (isa<LeaseType, TokenType, RefType>(value.getType())) {
           if (value.getParentBlock() != &block)
@@ -416,14 +418,20 @@ public:
       } else if (auto wait = dyn_cast<AwaitOp>(op)) {
         for (Value token : closure(wait.getTokens()))
           pending.erase(token);
-      } else if (auto free = dyn_cast<memref::DeallocOp>(op)) {
-        Value tile = free.getMemref();
+      } else if (isa<memref::DeallocOp, DeallocOp>(op)) {
+        Value tile = op.getOperand(0);
         if (tile.getParentBlock() != &block ||
             !tile.getDefiningOp<memref::AllocOp>())
           return op.emitError("expected deallocation of a local heap tile");
+        // A deferred free covers only this tile. It never makes an unrelated
+        // effect complete, even if both tiles are accessed by the same task.
+        DenseSet<Value> after;
+        if (auto retire = dyn_cast<DeallocOp>(op))
+          after = closure(retire.getDone());
         if (owners.count(tile) || !freed.insert(tile).second ||
             llvm::any_of(accesses[tile], [&](const Access &access) {
-              return pending.contains(access.done);
+              return pending.contains(access.done) &&
+                     !after.contains(access.done);
             }))
           return op.emitError(
               "deallocation before completion of asynchronous accesses");
@@ -524,7 +532,9 @@ LogicalResult verifyARef(func::FuncOp fn) {
   }
   if (failed(BlockState().check(fn.front())))
     return failure();
-  return verifyHints(fn);
+  if (failed(verifyHints(fn)))
+    return failure();
+  return fn->hasAttr("aref.schedule") ? verifyScheduled(fn) : success();
 }
 
 LogicalResult verifyARef(ModuleOp module) {

@@ -86,4 +86,16 @@ def ARef_AwaitOp : ARef_Op<"await"> {
   let arguments = (ins Variadic<ARef_Token>:$tokens);
   let assemblyFormat = "`[` $tokens `]` attr-dict";
 }
+def ARef_DeallocOp : ARef_Op<"dealloc"> {
+  let summary = "Retire local storage on completion without blocking submission";
+  let description = [{
+    Register a deferred release for a local memref.alloc. The dependencies
+    must cover all outstanding accesses through the allocation and its views.
+    No later use is allowed. Registering the release does not await the tokens.
+  }];
+  let arguments = (ins Arg<AnyMemRef, "", [MemFreeAt<0, FullEffect>]>:$memref,
+                       Variadic<ARef_Token>:$done);
+  let assemblyFormat = "$memref `after` `[` $done `]` attr-dict `:` type($memref)";
+  let hasVerifier = 1;
+}
 #endif

@@ -6,6 +6,7 @@
 
 #include "ARef/ARef.h"
 #include "Analysis/ARefGemm.h"
+#include "Analysis/ARefSchedule.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -198,11 +199,10 @@ void lifetime(func::FuncOp fn) {
   });
 }
 
-/// The schedule is modulo a logical initiation interval of one. At issue
-/// step t the stage-0 transfers of t precede the stage-1 dot of t-1. This
-/// representation keeps a single K body and its accumulator SSA backedge.
-/// The hardware planner later chooses physical depth and prologue/epilogue.
-void schedule(func::FuncOp fn) {
+} // namespace
+// Preserve the original two-stage hints for clients of the v1 BDL planner.
+// The task scheduler never uses these hints as legality proofs.
+void projectLegacyStages(func::FuncOp fn) {
   OpBuilder b(fn);
   fn.walk([&](scf::ForOp loop) {
     // An explicitly tiled input may use one shared staging allocation.
@@ -229,7 +229,8 @@ void schedule(func::FuncOp fn) {
   });
 }
 
-enum class Transform { Canonicalize, Combine, Reuse, Lifetime, Schedule, All };
+namespace {
+enum class Transform { Canonicalize, Combine, Reuse, Lifetime, All };
 
 template <Transform kind>
 struct OptimizePass : PassWrapper<OptimizePass<kind>, OperationPass<ModuleOp>> {
@@ -244,8 +245,6 @@ struct OptimizePass : PassWrapper<OptimizePass<kind>, OperationPass<ModuleOp>> {
       return "aref-reuse";
     case Transform::Lifetime:
       return "aref-lifetime";
-    case Transform::Schedule:
-      return "aref-schedule";
     case Transform::All:
       return "aref-optimize";
     }
@@ -261,8 +260,6 @@ struct OptimizePass : PassWrapper<OptimizePass<kind>, OperationPass<ModuleOp>> {
       return "Identify B panels invariant across M tiles";
     case Transform::Lifetime:
       return "Compute first and last ARef read tasks";
-    case Transform::Schedule:
-      return "Schedule next-panel transfers across a GEMM backedge";
     case Transform::All:
       return "Optimize and schedule ARef channels";
     }
@@ -279,18 +276,17 @@ struct OptimizePass : PassWrapper<OptimizePass<kind>, OperationPass<ModuleOp>> {
         canonicalize(fn);
       if constexpr (kind == Transform::All || kind == Transform::Combine)
         combine(fn);
-      if constexpr (kind == Transform::All || kind == Transform::Reuse ||
-                    kind == Transform::Schedule) {
+      if constexpr (kind == Transform::All || kind == Transform::Reuse) {
         auto spec = analyzeGemm(fn);
         if (failed(spec))
           return this->signalPassFailure();
-        if constexpr (kind == Transform::All || kind == Transform::Reuse)
-          reuse(fn, *spec);
+        reuse(fn, *spec);
       }
       if constexpr (kind == Transform::All || kind == Transform::Lifetime)
         lifetime(fn);
-      if constexpr (kind == Transform::All || kind == Transform::Schedule)
-        schedule(fn);
+      if ((kind == Transform::All || fn->hasAttr("aref.schedule")) &&
+          failed(refreshSchedule(fn)))
+        return this->signalPassFailure();
       if (failed(verifyARef(fn)))
         return this->signalPassFailure();
     }
@@ -303,7 +299,7 @@ void registerARefOptimizationPasses() {
   PassRegistration<OptimizePass<Transform::Combine>>();
   PassRegistration<OptimizePass<Transform::Reuse>>();
   PassRegistration<OptimizePass<Transform::Lifetime>>();
-  PassRegistration<OptimizePass<Transform::Schedule>>();
+  registerARefSchedulePasses();
   PassRegistration<OptimizePass<Transform::All>>();
 }
 } // namespace buddy::aref
