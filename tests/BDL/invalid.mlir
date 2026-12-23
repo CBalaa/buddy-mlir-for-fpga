@@ -1,4 +1,4 @@
-// RUN: buddy-opt %S/../../examples/BDLv1Mini/gemm/panels.mlir --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-optimize --bdl-plan -o %t.plan
+// RUN: buddy-opt %S/../../examples/BDLv1Mini/gemm/panels.mlir --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-verify --bdl-plan -o %t.plan
 // RUN: buddy-opt %t.plan --bdl-emit -o %t.bdl
 // RUN: sed 's/nk = true/nk = false/' %t.plan | not buddy-opt --bdl-plan-verify 2>&1 | FileCheck %s --check-prefix=STALE
 // RUN: sed 's/count = 2, first/count = 3, first/' %t.bdl | not buddy-opt --bdl-verify 2>&1 | FileCheck %s --check-prefix=COUNT

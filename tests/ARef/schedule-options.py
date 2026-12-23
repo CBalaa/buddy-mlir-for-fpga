@@ -1,30 +1,44 @@
 # RUN: %PYTHON %s
 #
 # Licensed under the Apache License, Version 2.0. See LICENSE for details.
-"""Exercise the scheduler and its serialized machine through buddy-opt."""
+"""Exercise strict in-order simulation, machine overrides, and option checks."""
 
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
-SOURCE = """
+sys.path.insert(
+    0, str(Path(os.environ["BUDDY_SRC_ROOT"]) / "examples/BDLv1Mini/tools")
+)
+import gemm
+
+QUEUE_IR = """
 func.func @queue(%src: memref<8xi8>) {
-  %a = memref.alloca() : memref<8xi8>
-  %b = memref.alloca() : memref<8xi8>
-  %c = memref.alloca() : memref<8xi8>
-  %d = memref.alloca() : memref<8xi8>
-  %first = aref.copy %src to %a : memref<8xi8> to memref<8xi8>
-  %blocked = aref.copy %a to %b after(%first : !aref.token) : memref<8xi8> to memref<8xi8>
-  %free0 = aref.copy %src to %c : memref<8xi8> to memref<8xi8>
-  %free1 = aref.copy %src to %d : memref<8xi8> to memref<8xi8>
-  aref.await[%blocked, %free0, %free1]
+  aref.program machine({
+    name = "queue-test",
+    engines = {dma = "copy"},
+    resources = {
+      copy = {num_units = 1 : i64, num_issuers = 1 : i64, queue_depth = 8 : i64, max_inflight = 12 : i64, issue_width = 1 : i64, initiation_interval = 1 : i64, latency = 8 : i64, rate = 0 : i64}
+    }
+  }) {
+    aref.with @dma {
+      %a = memref.alloca() : memref<8xi8>
+      %b = memref.alloca() : memref<8xi8>
+      %c = memref.alloca() : memref<8xi8>
+      %d = memref.alloca() : memref<8xi8>
+      %first = aref.copy %src to %a : memref<8xi8> to memref<8xi8>
+      %blocked = aref.copy %a to %b after(%first : !aref.token) : memref<8xi8> to memref<8xi8>
+      %free0 = aref.copy %src to %c : memref<8xi8> to memref<8xi8>
+      %free1 = aref.copy %src to %d : memref<8xi8> to memref<8xi8>
+      aref.wait[%blocked, %free0, %free1]
+    }
+  }
   return
 }
 """
-VERIFY = "--aref-schedule-verify"
-PRINT = "--aref-print-schedule"
 
 
 def run(source, *passes, error=None):
@@ -41,99 +55,179 @@ def run(source, *passes, error=None):
     return result
 
 
-def configure(text, error=None):
+def simulate_with(ir_text, machine_obj=None, error=None):
+    if machine_obj is None:
+        res = run(
+            ir_text, "--aref-verify", "--aref-print-schedule", error=error
+        )
+        return None if error else json.loads(res.stderr)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "machine.json"
-        path.write_text(text)
-        return run(
-            SOURCE,
-            f"--aref-schedule=machine={path}",
-            VERIFY,
-            PRINT,
+        path.write_text(
+            machine_obj
+            if isinstance(machine_obj, str)
+            else json.dumps(machine_obj)
+        )
+        res = run(
+            ir_text,
+            "--aref-verify",
+            f"--aref-print-schedule=machine={path}",
             error=error,
         )
+        return None if error else json.loads(res.stderr)
 
 
-def schedule(**overrides):
-    copy = {
-        "latency": 8,
-        "rate": 0,
-        "issue_policy": "out_of_order",
-        "window_size": 2,
-        **overrides,
-    }
-    result = configure(json.dumps({"resources": {"copy": copy}}))
-    data = json.loads(result.stderr)
-    assert copy.items() <= data["machine"]["resources"]["copy"].items()
-    return result.stdout, data
+# 1. Strict in-order head-of-line blocking: %blocked sits at the FIFO head until
+# tick 8, preventing %free0 and %free1 from bypassing it.
+ordered = simulate_with(QUEUE_IR)
+assert [t["issue"] for t in ordered["tasks"] if t["kind"] == "copy"] == [
+    0,
+    8,
+    9,
+    10,
+]
+assert ordered["metrics"]["makespan"] == 18
+assert ordered["metrics"]["critical_path"] == 16
 
+# 2. Changing stream instruction order changes execution timing without any
+# dynamic reordering in --aref-simulate / --aref-print-schedule.
+reordered_ir = QUEUE_IR.replace(
+    "%blocked = aref.copy %a to %b after(%first : !aref.token) : memref<8xi8> to memref<8xi8>\n"
+    "      %free0 = aref.copy %src to %c : memref<8xi8> to memref<8xi8>\n"
+    "      %free1 = aref.copy %src to %d : memref<8xi8> to memref<8xi8>",
+    "%free0 = aref.copy %src to %c : memref<8xi8> to memref<8xi8>\n"
+    "      %free1 = aref.copy %src to %d : memref<8xi8> to memref<8xi8>\n"
+    "      %blocked = aref.copy %a to %b after(%first : !aref.token) : memref<8xi8> to memref<8xi8>",
+)
+faster = simulate_with(reordered_ir)
+assert [t["issue"] for t in faster["tasks"] if t["kind"] == "copy"] == [
+    0,
+    1,
+    2,
+    8,
+]
+assert faster["metrics"]["makespan"] == 16
 
-# The file is gone. Replaying the printed IR must reproduce all placements.
-ir, report = schedule()
-assert json.loads(run(ir, VERIFY, PRINT).stderr) == report
-assert [t["issue"] for t in report["tasks"]] == [0, 8, 2, 3, 16]
-assert report["metrics"]["makespan"] == report["metrics"]["critical_path"] == 16
-
-# The blocked copy occupies the head until tick 8. A one-entry window
-# prevents bypass, whereas a one-entry FIFO also prevents admission.
-_, ordered = schedule(issue_policy="in_order")
-_, narrow = schedule(window_size=1)
-assert ordered["tasks"] == narrow["tasks"]
-assert [t["issue"] for t in ordered["tasks"]] == [0, 8, 9, 10, 18]
-_, fifo = schedule(queue_depth=1)
+# 3. Queue depth = 1 and max_inflight = 1 overrides on the same IR.
+fifo = simulate_with(
+    QUEUE_IR,
+    {"resources": {"copy": {"latency": 8, "rate": 0, "queue_depth": 1}}},
+)
 assert ordered["tasks"][2]["dispatch"] == 2
 assert fifo["tasks"][2]["dispatch"] == 9
 assert fifo["metrics"]["stalls"]["copy.fifo"] == 7
-_, limited = schedule(max_inflight=1)
+
+limited = simulate_with(
+    QUEUE_IR,
+    {"resources": {"copy": {"latency": 8, "rate": 0, "max_inflight": 1}}},
+)
 assert limited["metrics"]["stalls"]["copy.inflight"] > 0
 assert limited["metrics"]["makespan"] == 32
 
-# Two single-width issuers and one double-width issuer can each run
-# the two independent copies concurrently when both units are available.
-for issuers, width in ((2, 1), (1, 2)):
-    _, parallel = schedule(num_units=2, num_issuers=issuers, issue_width=width)
-    free = parallel["tasks"][2:4]
-    assert {t["issue"] for t in free} == {1}
-    assert {t["unit"] for t in free} == {0, 1}
-    assert {t["issuer"] for t in free} == set(range(issuers))
+# 4. Double-width issuer issues %free0 and %free1 together once %blocked issues.
+wide = simulate_with(
+    reordered_ir,
+    {
+        "resources": {
+            "copy": {"latency": 8, "rate": 0, "num_units": 2, "issue_width": 2}
+        }
+    },
+)
+assert [t["issue"] for t in wide["tasks"] if t["kind"] == "copy"] == [
+    0,
+    0,
+    1,
+    8,
+]
 
-configure("{", error="invalid ARef machine JSON")
-configure('{"resources": {}}', error="expected ARef resources object")
-for field, value in (
-    ("num_units", 0),
-    ("num_issuers", -1),
-    ("issue_width", 0),
-    ("queue_depth", 0),
-    ("max_inflight", 0),
-    ("window_size", 0),
-    ("initiation_interval", 0),
-    ("latency", "8"),
-    ("rate", -1),
-    ("unknown", 1),
-    ("issue_policy", "random"),
-):
-    configure(
-        json.dumps({"resources": {"copy": {field: value}}}),
-        error="expected in_order or out_of_order"
-        if field == "issue_policy"
-        else f"invalid ARef machine field copy.{field}",
+# 5. Embedded machine survives deletion of machine.json and Contract attributes.
+contract = run(
+    gemm.source(64, 64, 64, "nk", "separate"),
+    "--aref-tile-gemm=panel-k=64",
+    "--kernel-contract-annotate",
+).stdout
+with tempfile.TemporaryDirectory() as tmp:
+    mpath = Path(tmp) / "dual.json"
+    mpath.write_text(
+        json.dumps(
+            {
+                "resources": {
+                    "copy": {
+                        "num_units": 2,
+                        "num_issuers": 2,
+                        "latency": 4,
+                        "rate": 32,
+                    },
+                    "matrix": {"latency": 1, "rate": 512},
+                    "vector": {"latency": 1, "rate": 8},
+                }
+            }
+        )
     )
+    lowered = run(
+        contract,
+        f'--convert-contract-to-aref=panel-k=64 pipeline=both machine="{mpath}"',
+        "--aref-verify",
+        "--aref-print-schedule",
+    )
+    first_report = json.loads(lowered.stderr)
+
+replayed = simulate_with(lowered.stdout)
+assert replayed == first_report
+assert {t["issuer"] for t in replayed["tasks"] if t["resource"] == "copy"} == {
+    0,
+    1,
+}
+
+# Incompatible topology override (shrinking num_issuers from 2 to 1) is rejected.
+simulate_with(
+    lowered.stdout,
+    {"resources": {"copy": {"num_issuers": 1}, "matrix": {}, "vector": {}}},
+    error="out of bounds",
+)
+
+# 6. Machine JSON and scheduler option validation (including OoO field rejection).
+simulate_with(QUEUE_IR, "{", error="invalid ARef machine JSON")
+simulate_with(
+    QUEUE_IR, '{"resources": {}}', error="expected ARef resources object"
+)
+for field, value, expected_err in (
+    ("num_units", 0, "invalid ARef machine field copy.num_units"),
+    ("num_issuers", -1, "invalid ARef machine field copy.num_issuers"),
+    ("issue_width", 0, "invalid ARef machine field copy.issue_width"),
+    ("queue_depth", 0, "invalid ARef machine field copy.queue_depth"),
+    ("max_inflight", 0, "invalid ARef machine field copy.max_inflight"),
+    (
+        "initiation_interval",
+        0,
+        "invalid ARef machine field copy.initiation_interval",
+    ),
+    ("latency", "8", "invalid ARef machine field copy.latency"),
+    ("rate", -1, "invalid ARef machine field copy.rate"),
+    ("unknown", 1, "invalid ARef machine field copy.unknown"),
+    ("issue_policy", "in_order", "out-of-order fields are unsupported"),
+    ("issue_policy", "out_of_order", "out-of-order fields are unsupported"),
+    ("window_size", 2, "out-of-order fields are unsupported"),
+):
+    simulate_with(
+        QUEUE_IR,
+        {"resources": {"copy": {field: value}}},
+        error=expected_err,
+    )
+
 for option in ("window=0", "depth=-1", "tile-m=0", "tile-n=0"):
-    run(SOURCE, f"--aref-schedule={option}", error="invalid ARef tile size")
-run(SOURCE, "--aref-schedule=order=k", error="expected nm or mn traversal")
-run(SOURCE, "--aref-schedule=pipeline=bad", error="expected serial, intra")
-run(SOURCE, VERIFY, error="expected a scheduled ARef function")
-
-# Keep the MLIR syntactically valid and corrupt one serialized field at a time.
-for before, after in (
-    ("makespan = 16", "makespan = 15"),
-    ("array<i64: 0, 2, 3, 1>", "array<i64: 0, 1, 2, 3>"),
-    (r"latency\22:8", r"latency\22:9"),
-    ('trace_digest = "', 'trace_digest = "0'),
-):
-    assert ir.count(before) == 1
     run(
-        ir.replace(before, after),
-        VERIFY,
-        error="stale or malformed ARef schedule",
+        contract,
+        f"--convert-contract-to-aref={option}",
+        error="invalid ARef tile size",
     )
+run(
+    contract,
+    "--convert-contract-to-aref=order=k",
+    error="expected nm, mn or auto traversal",
+)
+run(
+    contract,
+    "--convert-contract-to-aref=pipeline=bad",
+    error="expected serial, intra, inter or both",
+)

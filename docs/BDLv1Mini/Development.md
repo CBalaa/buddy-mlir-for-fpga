@@ -8,10 +8,9 @@
 | --- | --- | --- |
 | 如何识别静态矩阵、布局和尾块 | `midend/lib/Analysis/ARefGemm.cpp`、`ARefGrid.cpp`、`ARefGridHost.cpp` | `tests/BDL/entry.mlir`、`grid.mlir` |
 | 如何描述通道和发放读写权限 | `midend/include/Dialect/ARef/ARef.td`、`midend/lib/Dialect/ARef/ARef.cpp` | `tests/ARef/readers.mlir` |
-| 哪些操作成为任务、怎样还原同步代码 | `midend/lib/Conversion/ConvertContractToARef/ConvertContractToARef.cpp` | `tests/ARef/gemm.mlir`、`shared.mlir`、`dealloc.mlir` |
-| 如何处理并发和循环依赖 | 同目录的 `ARefVerify.cpp`、`ARefOptimize.cpp` | `tests/ARef/invalid.mlir`、`pipeline.mlir`、`unrolled.mlir` |
-| 如何实例化多代、多读者和跨输出块共享 | 同目录的 `ARefGraph.cpp` | `tests/ARef/graph.py`、`tests/BDL/aref-replay.py` |
-| 如何修改理想机器、调度和时序报告 | 同目录的 `ARefMachine.cpp`、`ARefSchedule.cpp`、`ARefReport.h` | `tests/ARef/machine.cpp`、`schedule-options.py` |
+| 哪些操作成为任务、怎样生成多发射口顺序流 | `midend/lib/Conversion/ConvertContractToARef/ConvertContractToARef.cpp` | `tests/ARef/gemm.mlir`、`shared.mlir`、`dealloc.mlir` |
+| 如何校验单流租约与跨流协议/别名安全 | 同目录的 `ARefVerify.cpp`、`ARefSimulator.cpp` | `tests/ARef/invalid.mlir`、`pipeline.mlir`、`unrolled.mlir` |
+| 如何修改严格顺序机器、列表调度和时序报告 | 同目录的 `ARefMachine.cpp`、`ARefSimulator.cpp`、`ARefReport.h` | `tests/ARef/machine.cpp`、`graph.py`、`schedule-options.py`、`tests/BDL/aref-replay.py` |
 | 如何映射到目标资源与发射流 | `midend/include/Dialect/BDL/BDL.h`、`BDLPlan.h`、`midend/lib/Conversion/LowerARefToBDL/LowerARefToBDL.cpp` | `tests/BDL/default-schedule.mlir`、`resources.mlir` |
 | 如何生成及证明发射顺序 | 同一转换目录的 `BDLPlan.cpp` 和独立的 `midend/lib/Dialect/BDL/BDLVerify.cpp` | `tests/BDL/plan.mlir`、`invalid.mlir`、`resident.mlir`、`readers.mlir` |
 | 如何核对两种模型的有效工作量和时序 | `examples/BDLv1Mini/tools/` 下的 `aref_replay.py`、`mapping.py`、`physical_timing.py` | `tests/BDL/physical-timing.py`、`cross-tile-plan.mlir` |
@@ -27,9 +26,8 @@
 ex=examples/BDLv1Mini
 out=build/bdl-debug
 python3 "$ex/tools/bdl.py" "$ex/gemm/panels.mlir" \
-  --pipeline both --check-passes --check-c -o "$out"
-diff "$out/kernel.contract.mlir" "$out/kernel.scheduled.sync.mlir"
-build/bin/buddy-opt "$out/kernel.scheduled.mlir" --aref-schedule-verify -o /dev/null
+  --pipeline both --check-c -o "$out"
+build/bin/buddy-opt "$out/kernel.aref.mlir" --aref-verify --aref-simulate="check-functional=true" -o /dev/null
 build/bin/buddy-opt "$out/kernel.planned.mlir" --bdl-plan-verify -o /dev/null
 build/bin/buddy-opt "$out/kernel.bdl.mlir" --bdl-verify --bdl-print-plan \
   -o /dev/null 2>"$out/emitted.json"
@@ -38,10 +36,10 @@ cmp "$out/kernel.c" "$out/rebuilt.c"
 python3 "$ex/tools/inspect_plan.py" "$out/plan.json" --expand --panel 1
 ```
 
-- [ARef 分步命令](ARef.md) 可定位 Contract、协议或同步展开问题。对 `panels.mlir`，上面的 `diff` 应无差异。其他输入允许有名称或元数据差异，最终以语义和逐位对照为准。
-- `task_graph.json` 给出分块后的依赖和状态节点。`ideal_schedule.json` 增加发射流、发射时刻与完成时刻。`validation.json` 中的 `aref_replay` 检查按该顺序执行的数值与生命周期。修改发射策略时要同时检查这份结果和同步展开。
+- [ARef 分步命令](ARef.md) 可定位 Contract、单流租约或跨流协议问题。
+- `task_graph.json` 给出分块后的依赖和状态节点。`ideal_schedule.json` 增加发射流、发射时刻与完成时刻。`validation.json` 中的 `aref_replay` 检查按该顺序执行的数值与生命周期。
 - `mapping.json` 关联逻辑和物理任务。对比 `ideal_timeline.html` 与 `physical_timeline.html` 时先看实际采用的策略。`panels.mlir` 只有一个输出块，物理端可将 `both` 收缩为 `intra`。改用 `relu.mlir` 可观察跨块交错。两份时间线都是离线估算。
-- 若源入口不受支持，保留原始同步编译路径。若 ARef 验证成功但没有合法设备计划，用 `--lower-aref-to-sync --kernel-contract-verify` 得到可继续降低的普通 MLIR。验证失败时应先修复相应程序，禁止去掉验证直接发射。
+- 若源入口不受支持，保留原始同步编译路径（`kernel.contract.mlir`）。验证失败时应先修复相应程序，禁止去掉验证直接发射。
 - `--bdl-print-plan` 输出到标准错误。统一驱动在计划和低层程序各打印一次，比较反序列化后的内容。仿真使用第二份报告。若手动修改过 BDL，须重新校验、打印并翻译，旧的 JSON 无法代表新程序。
 - `--queue-limits 0 1 2 3 8` 比较不同的 FIFO 退休条件。0 将完成尽量推迟到等待，正数限制在途命令，并在队列满时施加反压。这些值仅用于测试。计划验证器没有假设硬件 FIFO 的精确深度。
 - `--no-host` 跳过主机 LLVM 执行，仍验证计划和功能仿真。主机执行失败时可先排查 `libmlir_c_runner_utils`、堆栈限制与局部分配对齐。原生代码在子进程中运行，子进程失败会使整个验证返回非零。只对可信的输入程序使用原生执行。
@@ -50,19 +48,17 @@ python3 "$ex/tools/inspect_plan.py" "$out/plan.json" --expand --panel 1
 
 ## 比较逻辑和物理调度
 
-先固定普通分块程序，检查每项优化是如何改变任务图的。下面的命令不显式指定设备模式。
+先固定普通分块程序，比较四种逻辑流水策略如何改变多发射口顺序流与物理映射：
 
 ```bash
 ex=examples/BDLv1Mini
-for passes in none canonicalize combine reuse lifetime schedule combine,schedule all; do
-  python3 "$ex/tools/bdl.py" "$ex/gemm/panels.mlir" \
-    --passes "$passes" --check-c -o "build/bdl-pass-$passes"
+for p in serial intra inter both; do
+  python3 "$ex/tools/bdl.py" "$ex/gemm/relu.mlir" \
+    --pipeline "$p" --check-c -o "build/bdl-pipe-$p"
 done
 ```
 
-上述命令使用兼容入口 `--bdl-plan`。对这个带 K 循环的示例，省略 `schedule` 的组合保持串行。`schedule` 生成 v2 理想排程，并在可预取的循环上保留 v1 两级提示，供兼容入口选择保守双缓冲。单独的 `reuse` 仍只标记 B 沿 M 不变。
-
-要让物理规划器读取理想发射顺序，请指定 `--pipeline`。驱动先运行选定的优化，再按请求生成 `kernel.scheduled.mlir` 并调用 `--bdl-map`。下例将逻辑深度提高到 3，保留物理双槽，方便查看映射损失。
+要让物理规划器读取严格顺序多发射口时间线的相对发射偏好，请指定 `--pipeline`。驱动生成 `kernel.aref.mlir` 并调用 `--bdl-map`。下例将逻辑深度提高到 3，保留物理双槽，方便查看映射损失。
 
 ```bash
 python3 examples/BDLv1Mini/tools/bdl.py --shape 65 35 769 --relu \

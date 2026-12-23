@@ -17,7 +17,7 @@ python3 "$tools/physical_timeline.py" "$out/gemm/physical_v2.json" \
   -o "$out/gemm/timeline.trace.json.gz"
 ```
 
-- `--timing` 和 `--physical-machine` 保持原义。`--timing-v2` 单独使用时不启动 `--aref-schedule`，因此 `ideal_cycles` 和 `mapping_efficiency` 为空。显式要求理想排程时，两项分别为 ARef makespan 和它与 V2 周期之比。该比值受两层各自的成本、分块、补齐、数据复用和资源数影响，不是硬件利用率。
+- `--timing` 和 `--physical-machine` 保持原义。`--timing-v2` 单独使用时不启用理想时序对比，因此 `ideal_cycles` 和 `mapping_efficiency` 为空。显式指定 `--pipeline` 或 `--timing` 时，两项分别为 ARef makespan 和它与 V2 周期之比。该比值受两层各自的成本、分块、补齐、数据复用和资源数影响，不是硬件利用率。
 - `--physical-machine-v2 FILE` 启用 V2，覆盖[默认值](../../examples/BDLv1Mini/machines/bdl-v2.json)。可只写一个字段，例如 `{"drain_on_arrive":true}`。参数名、类型、容量和回执阶段会被检查。
 - 加 `--reference "$REFERENCE" --check-c --check-bin` 可在[离线设备构建](../../examples/BDLv1Mini/tools/device.py)成功后自动使用本次生成的 `kernel.dump` 和实际 SPM 引擎基址。无参考包时不会读取旧反汇编。
 - `physical_v2.json` 含配置、动态指令、物理槽的各代生命周期及指标。`physical_v2_metrics.json` 与 `validation.json` 的 `physical_v2` 一致。原 `physical_schedule.json` 与 `mapping.json` 仍由旧模型生成。V2 轨迹大小与实际执行的指令数成正比，生成和读取时需容纳完整轨迹。

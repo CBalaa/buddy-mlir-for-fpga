@@ -27,17 +27,35 @@ class Slot:
     leases: dict = field(default_factory=dict)
     acquired: set = field(default_factory=set)
 
-    def transition(self, task, loads):
+    def transition(self, task, loads, completed_deps):
         kind = task["kind"]
         generation = task["generation"]
         reader = task["source"]
-        deps = task["deps"]
         if kind == "reserve":
             require(self.state == "Empty", "overwrite before all returns")
             require(generation > self.generation, "stale generation")
             self.generation = generation
             self.remaining = task["readers"]
             self.acquired.clear()
+            self.writes.clear()
+            require(self.remaining > 0, "missing readers")
+            self.state = "Producing"
+            return
+
+        if kind == "modify_enter":
+            from_gen = task["from_generation"]
+            require(
+                self.state == "Full"
+                and self.generation == from_gen
+                and self.remaining == 1
+                and not self.leases,
+                "modify_enter requires exclusive Full slot",
+            )
+            require(generation > from_gen, "stale generation")
+            self.generation = generation
+            self.remaining = task["readers"]
+            self.acquired.clear()
+            self.writes.clear()
             require(self.remaining > 0, "missing readers")
             self.state = "Producing"
             return
@@ -47,7 +65,7 @@ class Slot:
             require(
                 self.state == "Producing"
                 and self.writes
-                and self.writes.issubset(deps),
+                and self.writes.issubset(completed_deps),
                 "publication without completed writes",
             )
             self.state = "Full"
@@ -66,14 +84,14 @@ class Slot:
             require(
                 self.state == "Consuming"
                 and self.leases.get(reader)
-                and self.leases[reader].issubset(deps),
+                and self.leases[reader].issubset(completed_deps),
                 "return without a completed read",
             )
             del self.leases[reader]
             # An idle interval between two readers is still Consuming.
             if not self.remaining and not self.leases:
                 for writer in self.writes:
-                    del loads[writer]
+                    loads.pop(writer, None)
                 self.writes.clear()
                 self.state = "Empty"
 
@@ -97,6 +115,7 @@ def validate(report, plan, data, expected):
     require(tm > 0 and tn > 0, "invalid logical tile dimensions")
     result = np.empty_like(c)
     issued = {}
+    closures = {}
     slots = {}
     loads = {}
     live = {}
@@ -143,17 +162,21 @@ def validate(report, plan, data, expected):
         )
         now = start
         dependencies = []
+        completed_deps = set()
         for dep in task["deps"]:
             require(
                 dep in issued and issued[dep]["end"] <= start,
                 "unmet dependency",
             )
             dependencies.append(issued[dep])
+            completed_deps.add(dep)
+            completed_deps.update(closures[dep])
         issued[ident] = task
+        closures[ident] = completed_deps
         counts[kind] += 1
-        if kind in ("reserve", "publish", "acquire", "release"):
+        if kind in ("reserve", "modify_enter", "publish", "acquire", "release"):
             target = slot(task)
-            target.transition(task, loads)
+            target.transition(task, loads, completed_deps)
             event = next(events, None)
             require(
                 event is not None
@@ -207,6 +230,15 @@ def validate(report, plan, data, expected):
                 tile not in live and (kind == "load_c") == plan["init"],
                 "invalid seed",
             )
+            for dep in dependencies:
+                if dep["kind"] == "reserve":
+                    acc_slot = slot(dep)
+                    require(
+                        acc_slot.state == "Producing"
+                        and acc_slot.generation == dep["generation"],
+                        "seed outside accumulator write lease",
+                    )
+                    acc_slot.writes.add(ident)
             value = (
                 c[mr, nr].copy()
                 if plan["init"]
@@ -239,6 +271,14 @@ def validate(report, plan, data, expected):
                     )
                     src.leases[dep["source"]].add(ident)
                     readers.append(src)
+                elif dep["kind"] in ("reserve", "modify_enter"):
+                    acc_slot = slot(dep)
+                    require(
+                        acc_slot.state == "Producing"
+                        and acc_slot.generation == dep["generation"],
+                        "matmul outside accumulator write/modify lease",
+                    )
+                    acc_slot.writes.add(ident)
             lhs = operand(task, "a", "m", readers)
             rhs = operand(task, "b", "n", readers)
             # Both operands and the accumulator use i32 modular arithmetic.
@@ -250,6 +290,15 @@ def validate(report, plan, data, expected):
                 acc.k == k and plan["relu"] and not acc.activated,
                 "invalid ReLU",
             )
+            for dep in dependencies:
+                if dep["kind"] in ("reserve", "modify_enter"):
+                    acc_slot = slot(dep)
+                    require(
+                        acc_slot.state == "Producing"
+                        and acc_slot.generation == dep["generation"],
+                        "relu outside accumulator modify lease",
+                    )
+                    acc_slot.writes.add(ident)
             np.maximum(acc.value, 0, out=acc.value)
             acc.activated = True
         elif kind == "store":
@@ -257,6 +306,16 @@ def validate(report, plan, data, expected):
                 acc.k == k and acc.activated == plan["relu"],
                 "incomplete output",
             )
+            for dep in dependencies:
+                if dep["kind"] == "acquire":
+                    acc_slot = slot(dep)
+                    require(
+                        acc_slot.state == "Consuming"
+                        and acc_slot.generation == dep["generation"]
+                        and dep["source"] in acc_slot.leases,
+                        "store outside accumulator read lease",
+                    )
+                    acc_slot.leases[dep["source"]].add(ident)
             result[mr, nr] = acc.value
             written.add(tile)
             stores.add(ident)

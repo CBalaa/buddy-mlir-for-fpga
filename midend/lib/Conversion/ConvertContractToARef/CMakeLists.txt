@@ -1,15 +1,14 @@
 add_mlir_library(ConvertContractToARefPass
   ConvertContractToARef.cpp
   ARefVerify.cpp
-  ARefOptimize.cpp
-  ARefGraph.cpp
   ARefMachine.cpp
-  ARefSchedule.cpp
+  ARefSimulator.cpp
   DEPENDS MLIRARefIncGen
   LINK_LIBS PUBLIC
   BuddyARef
   BuddyARefGemm
   BuddyKernelContract
+  MLIRAffineDialect
   MLIRArithDialect
   MLIRFuncDialect
   MLIRLinalgDialect

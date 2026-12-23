@@ -1,7 +1,7 @@
 # RUN: %PYTHON %s
 #
 # Licensed under the Apache License, Version 2.0. See LICENSE for details.
-"""Check the connection between verified ARef schedules and emitted BDL."""
+"""Check the connection between verified ARef V3 schedules and emitted BDL."""
 
 import json
 import os
@@ -35,13 +35,15 @@ def convert(source):
         source,
         "--aref-tile-gemm",
         "--kernel-contract-annotate",
-        "--convert-contract-to-aref",
+        "--kernel-contract-verify",
     ).stdout
 
 
-def schedule(ir, options):
+def schedule(contract_ir, options):
     return run(
-        ir, f"--aref-schedule={options}", "--aref-schedule-verify"
+        contract_ir,
+        f"--convert-contract-to-aref={options}",
+        "--aref-verify",
     ).stdout
 
 
@@ -75,7 +77,9 @@ for options, expected in (
 
 both = schedule(ir, "pipeline=both")
 assert emit(both, "--bdl-map=depth=1")["pipeline"] == "serial"
-run(ir, "--bdl-map", error="expected a scheduled ARef function")
+unscheduled = re.sub(r'aref\.pipeline = "both",?\s*', "", both)
+assert unscheduled != both
+run(unscheduled, "--bdl-map", error="expected a scheduled ARef function")
 for option in ("pipeline=serial", "order=mn"):
     run(both, f"--bdl-map={option}", error="set pipeline and order")
 
@@ -116,7 +120,7 @@ for name in ("shared", "unrolled"):
         # Span two physical panels even with a 256-wide target microkernel.
         source = source.replace("16", "512")
     staged = run(
-        source, "--kernel-contract-annotate", "--convert-contract-to-aref"
+        source, "--kernel-contract-annotate", "--kernel-contract-verify"
     ).stdout
     plan = emit(schedule(staged, "pipeline=both"))
     if name == "shared":
@@ -125,29 +129,47 @@ for name in ("shared", "unrolled"):
 # The same kernel also admits stricter, explicit completion constraints.
 # Verify that these are legal on the ideal machine before asking the mapper
 # to reject constraints that its hardware template cannot preserve.
-loop = re.search(r"(%\w+) = scf\.for", ir)[1]
-a, b, tail_a, _ = [
+copies = [
     line
-    for line in ir.splitlines()
-    if "aref.copy" in line and "!aref.lease" in line
+    for line in both.splitlines()
+    if "aref.copy" in line and "!aref.lease<write>" in line
 ]
+first_cp, second_cp, third_cp = copies[0], copies[1], copies[2]
+first_tok = first_cp.strip().split()[0]
+relu_lines = [
+    line
+    for line in both.splitlines()
+    if "aref.execute" in line and " : !aref.lease<modify>)" in line
+]
+relu_exec, next_relu_exec = relu_lines[0], relu_lines[1]
+relu_tok = relu_exec.strip().split()[0]
 
 
-def depend(copy, token):
-    changed = copy.replace(
-        " : !aref.lease)", f", {token} : !aref.lease, !aref.token)"
+def depend_copy(ir_text, copy_line, token):
+    changed = copy_line.replace(
+        " : !aref.lease<write>)",
+        f", {token} : !aref.lease<write>, !aref.token)",
     )
-    assert changed != copy
-    return ir.replace(copy, changed)
+    assert changed != copy_line
+    return ir_text.replace(copy_line, changed, 1)
+
+
+def depend_exec(ir_text, exec_line, token):
+    changed = exec_line.replace(
+        " : !aref.lease<modify>)",
+        f", {token} : !aref.lease<modify>, !aref.token)",
+    )
+    assert changed != exec_line
+    return ir_text.replace(exec_line, changed, 1)
 
 
 for modified in (
-    ir.replace(tail_a, f"    aref.await[{loop}]\n{tail_a}"),
-    depend(tail_a, loop),
-    depend(b, a.split()[0]),
+    both.replace(second_cp, f"      aref.wait[{first_tok}]\n{second_cp}", 1),
+    depend_copy(both, third_cp, first_tok),
+    depend_exec(both, next_relu_exec, relu_tok),
 ):
-    scheduled = schedule(modified, "pipeline=both")
-    run(scheduled, "--bdl-map", error="cannot preserve")
+    run(modified, "--aref-verify", "--aref-simulate")
+    run(modified, "--bdl-map", error="cannot preserve")
 
 # Both plans are independently valid. Transplant only the plan, retaining
 # the serial source schedule and its receipt, then check both consumers.
@@ -166,9 +188,9 @@ assert forged != serial
 for consumer in ("--bdl-plan-verify", "--bdl-emit"):
     run(forged, consumer, error="different ARef schedule or BDL plan")
 
-# The receipt covers the physical projection even without an embedded
-# upstream schedule, and removing a receipt does not downgrade the checks.
-for plan in (parallel, run(ir, "--bdl-plan=pipeline=both").stdout):
+# The receipt covers the physical projection even without an upstream
+# --bdl-map call, and removing a receipt does not downgrade the checks.
+for plan in (parallel, run(both, "--bdl-plan=pipeline=both").stdout):
     unsigned = re.sub(r'bdl\.mapped_from = "[a-f0-9]+", ', "", plan)
     assert unsigned != plan
     run(

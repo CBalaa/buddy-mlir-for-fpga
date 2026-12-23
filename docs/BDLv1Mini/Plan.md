@@ -6,9 +6,9 @@ BDL 有两种计划格式。v1 在当前输出块写回确认后开始下一块�
 
 | 编译入口 | 计划格式 | 调度来源 |
 | --- | --- | --- |
-| `--aref-schedule='pipeline=both order=nm' --bdl-map` | v2 | 从[理想机器](ARefMachine.md)的任务排程提取发射偏好，再按目标资源分配。推荐用此路径比较四种策略 |
+| `--convert-contract-to-aref='pipeline=both order=nm' --bdl-map` | v2 | 从[严格顺序抽象机器](ARefMachine.md)模拟的多流时间线提取发射偏好，再按目标资源分配。推荐用此路径比较四种策略 |
 | `--bdl-plan='pipeline=inter order=mn'` | v2 | 手工指定物理策略和遍历顺序，用于单独测试后端 |
-| `--bdl-plan`，省略 `pipeline` | v1 | 使用兼容的 K 循环预取标记或显式同步选项，保留原有发射顺序和序列化格式 |
+| `--bdl-plan`，省略 `pipeline` | v1 | 遵循通道槽深或显式同步选项，保留单块发射顺序和序列化格式 |
 
 参见[跨 Tile 流水](Wavefront.md)中的三块 GEMM + ReLU 示例，可以观察下一块预取、当前块计算、上一块后处理与写回。下面的 v1 命令在仓库根目录运行，输入只有一个输出块，已经按 K 每 256 个元素分块。
 
@@ -17,8 +17,8 @@ out=build/bdl-plan
 mkdir -p "$out"
 build/bin/buddy-opt examples/BDLv1Mini/gemm/panels.mlir \
   --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify \
-  --convert-contract-to-aref --aref-optimize -o "$out/kernel.optimized.mlir"
-build/bin/buddy-opt "$out/kernel.optimized.mlir" \
+  --convert-contract-to-aref --aref-verify -o "$out/kernel.aref.mlir"
+build/bin/buddy-opt "$out/kernel.aref.mlir" \
   --bdl-plan='mode=double-buffer tile-m=32 tile-n=32 tile-k=256 depth=2 groups=2 banks=split' \
   --bdl-plan-verify --bdl-print-plan -o "$out/kernel.planned.mlir" 2>"$out/plan.json"
 build/bin/buddy-opt "$out/kernel.planned.mlir" \
@@ -29,9 +29,9 @@ diff "$out/plan.json" "$out/emitted.json"
 build/bin/buddy-translate "$out/kernel.bdl.mlir" --bdl-to-c -o "$out/kernel.c"
 ```
 
-两种入口都校验 ARef 协议，从函数体识别单个 GEMM，重建形状、B 布局、初值、原地语义和 ReLU。它们检查完整的任务依赖，若遇到计算中途的显式等待，或模板无法保留的跨任务依赖，就会报告诊断。通用图仍可在 ARef 层验证和仿真。`--bdl-map` 还要求输入已有验证通过的 `aref.schedule`。
+两种入口都校验 ARef 多流协议，通过时间无关模拟从 `aref.program` 重建单个 GEMM 的形状、B 布局、初值、原地语义和 ReLU。它们检查完整的任务依赖，若遇到计算中途的显式 `aref.wait`，或模板无法保留的跨搬运令牌依赖，就会报告诊断。通用图仍可在 ARef 层验证和仿真。`--bdl-map` 还要求输入带有调度策略元数据的 `aref.program`。
 
-计划以模块属性 `bdl.plan` 保存，保留源函数。v2 另用 `bdl.mapped_from` 记录 `bdl.plan` 和已有 `aref.schedule` 的联合摘要。手工指定策略且未生成上层调度时，摘要只绑定计划。`--bdl-plan-verify` 和 `--bdl-emit` 都检查指令流，核对源函数的计算语义，并拒绝摘要缺失或不匹配的 v2 计划。修改源程序、调度或计划后应重新规划。
+计划以模块属性 `bdl.plan` 保存，保留源函数。v2 另用 `bdl.mapped_from` 记录完整 `aref.program`（含内嵌机器与各流指令）和 `bdl.plan` 的 SHA-256 联合摘要。`--bdl-plan-verify` 和 `--bdl-emit` 都检查指令流，核对源函数的计算语义，并拒绝摘要缺失或不匹配的 v2 计划。修改源程序、机器配置或计划后应重新规划。
 
 `--bdl-emit` 把函数和计划替换为单个 `bdl.program`，移除 `contract.*` 和 `bdl.mapped_from`。循环和 Tile 边界决定各段在哪些坐标执行，其余操作对应设备发射。C 翻译前会再次验证设备程序。最终程序中的地址、寄存器、Event 和循环边界直接决定 HAL 调用。
 
@@ -50,9 +50,9 @@ v1 按列块 N 外层、行块 M 内层遍历。v2 的四种策略均可选择 `
 | `banks` | 默认 `split`，两槽分属 Bank 1 和 2。`compact` 将两槽连续放在 Bank 1。三槽可选 [`colored`](WideGemm.md) 分别轮换 A、B、C |
 | `resident` | `nm` 常驻 B，`mn` 常驻 A。显式 `true` 或 `false` 可覆盖自动选择。仅当常驻输入的所有面板能放入输入槽时启用 |
 
-**v1 的默认选择。** 未显式指定 `mode` 和 `depth` 且存在结构化 K 循环时，函数必须带有 `aref.prefetch = 1` 且每个循环带有 `aref.stages = 2` 才默认使用双缓冲。没有调度或部分循环无法调度时，默认选择串行。直线型面板没有循环回边，沿用目标默认双缓冲。B 常驻由 `aref.reuse_b` 和实际的 M 块数决定。
+**v1 的默认选择。** 未显式指定 `mode` 和 `depth` 时，若输入通道深度为 1 或 `aref.pipeline = "serial"`，默认选择串行；双槽输入通道默认使用双缓冲。B 常驻由 `aref.reuse` 和实际的 M 块数决定。
 
-**v2 的默认选择。** 使用 `--bdl-map` 时，将 `pipeline` 和 `order` 传给 `--aref-schedule`。逻辑 `depth > 1` 才允许块内面板预取，`window > 1` 才允许跨块交错。自动常驻要求允许跨块交错且逻辑 `reuse=true`。手工使用 `--bdl-plan` 指定 `pipeline` 时，跨块策略或已有 `aref.reuse_b` 标记会请求常驻。两种入口的自动常驻均要求物理内层循环有多个输出块。物理 `depth=1` 或 `mode=serial` 会强制串行。
+**v2 的默认选择。** 使用 `--bdl-map` 时，将 `pipeline` 和 `order` 传给 `--convert-contract-to-aref`。逻辑 `depth > 1` 才允许块内面板预取，`window > 1` 才允许跨块交错。自动常驻要求允许跨块交错且逻辑 `reuse=true`。手工使用 `--bdl-plan` 指定 `pipeline` 时，跨块策略或已有 `aref.reuse = true` 标记会请求常驻。两种入口的自动常驻均要求物理内层循环有多个输出块。物理 `depth=1` 或 `mode=serial` 会强制串行。
 
 微核形状为 16×16×32。设 `r = tm / 16`，`c = tn / 16`，需要 `r * c` 个累加器，每组需要 `r + c` 个 M。M 编号 0 到 7，Acc 编号 8 到 15。候选超出容量时先减少寄存器组数，再缩小 M/N 和 K，最后尝试单槽串行。最终采用的参数写入计划。默认参数每个 K 面板执行 8 个微步，每步占用 4 个 Acc、执行 4 次 MMA。
 

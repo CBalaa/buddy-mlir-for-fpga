@@ -254,7 +254,11 @@ def scan(args, *, rejected=None):
     data = expected = None
     with tempfile.TemporaryDirectory(prefix="buddy-bdl-sweep-") as tmp:
         pipeline = bdl.Pipeline(tmp, args.build, args.llvm)
-        pipeline.optimize(bdl.make_input(args), args.panel_k, args.passes)
+        pipeline.optimize(
+            bdl.make_input(args),
+            args.panel_k,
+            emit_default_aref=not args.pipeline,
+        )
         ideal = None
         current = None
         for policy, order, *combination in options:
@@ -353,7 +357,6 @@ def scan(args, *, rejected=None):
         metadata = {
             "seed": args.seed,
             "panel_k": args.panel_k,
-            "passes": args.passes,
             "input_sha256": bdl.digest(pipeline.out / "kernel.input.mlir"),
             "kernel": {
                 key: p[key]

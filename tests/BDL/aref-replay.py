@@ -1,7 +1,7 @@
 # RUN: %PYTHON %s
 #
 # Licensed under the Apache License, Version 2.0. See LICENSE for details.
-"""Replay the ideal schedule directly, including shared and combined channels."""
+"""Replay the strict in-order multi-issuer ARef schedule directly."""
 
 import copy
 import json
@@ -17,7 +17,7 @@ import aref_replay
 import gemm
 
 
-def schedule(m, n, k, pipeline, order, layout, initial, relu, combine=True):
+def schedule(m, n, k, pipeline, order, layout, initial, relu, reuse=True):
     plan = {
         "m": m,
         "n": n,
@@ -31,12 +31,11 @@ def schedule(m, n, k, pipeline, order, layout, initial, relu, combine=True):
         os.environ["BUDDY_OPT"],
         "--aref-tile-gemm=panel-k=64",
         "--kernel-contract-annotate",
-        "--convert-contract-to-aref",
-        "--aref-canonicalize",
-        *(["--aref-combine"] if combine else []),
-        "--aref-reuse",
-        f"--aref-schedule=pipeline={pipeline} order={order}",
-        "--aref-schedule-verify",
+        (
+            f"--convert-contract-to-aref=panel-k=64 pipeline={pipeline} "
+            f"order={order} reuse={str(reuse).lower()}"
+        ),
+        "--aref-verify",
         "--aref-print-schedule",
         "-o",
         os.devnull,
@@ -60,12 +59,12 @@ def schedule(m, n, k, pipeline, order, layout, initial, relu, combine=True):
 for pipeline in ("serial", "intra", "inter", "both"):
     for order in ("mn", "nm"):
         shared = "load_a" if order == "mn" else "load_b"
-        for combined in (False, True):
+        for reuse in (False, True):
             args = schedule(
-                65, 35, 193, pipeline, order, "nk", "separate", True, combined
+                65, 35, 193, pipeline, order, "nk", "separate", True, reuse
             )
             counts = args[-1]["counts"]
-            if pipeline in ("inter", "both"):
+            if pipeline in ("inter", "both") and reuse:
                 assert counts[shared] < counts["matmul"]
             else:
                 assert counts[shared] == counts["matmul"]
@@ -93,12 +92,16 @@ def reject(kind, reason, **fields):
 reject("matmul", "unknown or retired operand", input_a=-1)
 reject("matmul", "out-of-order K panel", k=-1)
 reject("publish", "publication without completed writes", deps=[])
+reject(
+    "modify_enter",
+    "modify_enter requires exclusive Full slot",
+    from_generation=-1,
+)
 reject("acquire", "wrong generation", generation=-1)
 reject("release", "return without a completed read", deps=[])
 reject("reserve", "missing readers", readers=0)
 reject("store", "invalid output slice", cols=999)
 reject("store", "unmet dependency", deps=[-1])
-reject("await", "unawaited output store", deps=[])
 
 # The first shared return cannot release the slot, even if no other
 # reader has acquired it yet.

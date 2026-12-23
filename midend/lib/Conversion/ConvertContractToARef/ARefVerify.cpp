@@ -1,4 +1,4 @@
-//===- ARefVerify.cpp - Verify versions and completion edges --------------===//
+//===- ARefVerify.cpp - Three-layer static and protocol ARef verifier -----===//
 //
 // Licensed under the Apache License, Version 2.0. See LICENSE for details.
 //
@@ -6,7 +6,8 @@
 
 #include "ARef/ARef.h"
 #include "Analysis/ARefGemm.h"
-#include "Analysis/ARefSchedule.h"
+#include "Analysis/ARefSimulator.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -15,505 +16,444 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 
 using namespace mlir;
+
 namespace buddy::aref {
 namespace {
 
-Value storage(Value value) {
+Value rootStorage(Value value) {
   while (auto view = value.getDefiningOp<ViewLikeOpInterface>())
     value = view.getViewSource();
   return value;
 }
 
-bool validGeneration(Value value, Block &block) {
-  auto loop = dyn_cast<scf::ForOp>(block.getParentOp());
-  if (!loop)
-    return getConstantIntValue(value).value_or(-1) >= 0;
-  auto index = value.getDefiningOp<arith::DivUIOp>();
-  if (!index || index.getRhs() != loop.getStep())
-    return false;
-  auto offset = index.getLhs().getDefiningOp<arith::SubIOp>();
-  return offset && offset.getLhs() == loop.getInductionVar() &&
-         offset.getRhs() == loop.getLowerBound();
-}
-
-struct Channel {
-  uint64_t readers = 0;
-  Value generation, writer, ready;
-  // A lease protects a backing allocation but publication only certifies the
-  // exact views that a producer wrote. Two slices can share a root while
-  // containing unrelated data.
-  DenseSet<Value> tiles;
-  DenseSet<Value> active;
-  SmallVector<Value> returns;
-  uint64_t acquired = 0;
-  int64_t firstUse = -1, lastRead = -1;
-
-  bool released() const {
-    return !writer && ready && acquired == readers && active.empty();
-  }
-};
-
-struct Borrow {
+struct ActiveBorrow {
   Value ref;
-  bool writer = false;
+  Value buffer;
+  LeaseKind kind;
   DenseSet<Value> uses;
 };
 
-// Each token denotes the transitive closure of the effects on which it
-// depends. Read leases depend on the publication token even if canonicalization
-// has eliminated the redundant explicit token operand from a task.
-struct Access {
-  Value done;
-  bool write;
-};
+class StreamVerifier {
+  WithOp stream;
+  std::string resource;
 
-class BlockState {
-  DenseMap<Value, Channel> channels;
-  DenseMap<Value, Borrow> leases;
-  DenseMap<Value, Value> owners;
+  DenseMap<Value, ActiveBorrow> leases;
+  DenseMap<Value, Value> bufferToLease;
+  DenseSet<Value> knownChannelBuffers;
+  DenseSet<Value> expiredLeases;
+
   DenseMap<Value, DenseSet<Value>> completed;
-  DenseMap<Value, SmallVector<Access>> accesses;
-  DenseSet<Value> pending;
-  DenseSet<Value> freed;
-  DenseSet<Value> earlyReads;
-  Value carried;
-  int64_t taskId = 0;
+  DenseSet<Value> pendingExternal;
+  DenseSet<Value> unobservedTasks;
+  SmallVector<Value> carriedTokens;
 
-  DenseSet<Value> closure(ValueRange deps) {
+  DenseSet<Value> closure(ValueRange deps) const {
     DenseSet<Value> effects;
     for (Value dep : deps) {
-      if (auto reader = dep.getDefiningOp<GetEnterOp>())
-        dep = reader.getReady();
-      if (auto it = completed.find(dep); it != completed.end())
+      auto it = completed.find(dep);
+      if (it != completed.end())
         effects.insert(it->second.begin(), it->second.end());
     }
     return effects;
   }
 
-  void record(Value token, ValueRange deps) {
+  void recordToken(Value token, ValueRange deps) {
     auto &effects = completed[token];
     effects = closure(deps);
     effects.insert(token);
   }
 
-  LogicalResult finish(Operation *op, Value lease, ValueRange done,
-                       bool writer) {
-    auto it = leases.find(lease);
-    if (it == leases.end() || it->second.writer != writer)
-      return op->emitError("unmatched or already returned ARef lease");
-    Borrow &borrow = it->second;
-    auto effects = closure(done);
-    if (borrow.uses.empty() || !llvm::all_of(borrow.uses, [&](Value token) {
-          return effects.contains(token);
-        }))
-      return op->emitError(writer ? "publication lacks write completion"
-                                  : "return lacks last read completion");
-    auto &channel = channels[borrow.ref];
-    if (writer) {
-      channel.writer = {};
-      channel.ready = op->getResult(0);
-      record(channel.ready, done);
-    } else {
-      channel.active.erase(lease);
-      llvm::append_range(channel.returns, done);
+  void markObserved(ValueRange tokens) {
+    for (Value t : closure(tokens))
+      unobservedTasks.erase(t);
+  }
+
+  LogicalResult checkPureArithmetic(Operation *op) {
+    if (isa<arith::DivUIOp, arith::SubIOp>(op))
+      return checkIndexArithmetic(op);
+    if (auto div = dyn_cast<arith::DivSIOp>(op)) {
+      if (getConstantIntValue(div.getRhs()) == 0)
+        return op->emitError("division by zero constant in ARef stream");
     }
+    if (auto rem = dyn_cast<arith::RemUIOp>(op)) {
+      if (getConstantIntValue(rem.getRhs()) == 0)
+        return op->emitError("remainder by zero constant in ARef stream");
+    }
+    return success();
+  }
+
+  LogicalResult checkCapability(Operation *op) {
+    if (isa<CopyOp>(op)) {
+      if (resource == "matrix" || resource == "vector")
+        return op->emitOpError(
+                   "aref.copy requires a copy-capable stream, got '")
+               << resource << "'";
+      return success();
+    }
+    auto exec = cast<ExecuteOp>(op);
+    if (resource == "copy")
+      return exec.emitOpError("aref.execute cannot run on a copy stream");
+    for (Operation &inner : exec.getBody().front()) {
+      if (isa<linalg::MatmulOp>(inner) && resource == "vector")
+        return exec.emitOpError(
+            "matrix contraction requires a matrix-capable stream");
+      if (isa<linalg::GenericOp>(inner) && resource == "matrix")
+        return exec.emitOpError(
+            "elementwise generic requires a vector-capable stream");
+    }
+    return success();
+  }
+
+  LogicalResult finishLease(Operation *op, Value lease, ValueRange done,
+                            LeaseKind expectedKind) {
+    auto it = leases.find(lease);
+    if (it == leases.end() || it->second.kind != expectedKind)
+      return op->emitOpError("unmatched or already returned ARef lease");
+    ActiveBorrow &borrow = it->second;
+    DenseSet<Value> effects = closure(done);
+    if (borrow.uses.empty() || !llvm::all_of(borrow.uses, [&](Value tok) {
+          return effects.contains(tok);
+        }))
+      return op->emitOpError(expectedKind == LeaseKind::Read
+                                 ? "return lacks last read completion"
+                                 : "publication lacks write completion");
+    markObserved(done);
+    bufferToLease.erase(borrow.buffer);
+    expiredLeases.insert(lease);
     leases.erase(it);
     return success();
   }
 
-  LogicalResult task(Operation *op, ValueRange deps, Value done,
-                     ValueRange inputs, ValueRange outputs) {
-    record(done, deps);
-    auto &effects = completed[done];
-    DenseSet<Value> reads, writes;
-    for (Value input : inputs)
-      if (isa<MemRefType>(input.getType()))
-        reads.insert(storage(input));
-    for (Value output : outputs)
-      writes.insert(storage(output));
-    // While an argument is protected by a channel, accesses through
-    // different arguments might bypass the required lease.
-    Value external;
-    for (const auto &owner : owners)
-      if (isa<BlockArgument>(owner.first))
-        external = owner.first;
-    DenseSet<Value> allowed;
+  LogicalResult verifyTask(Operation *op, ValueRange deps, Value done,
+                           ValueRange inputs, ValueRange outputs) {
+    if (failed(checkCapability(op)))
+      return failure();
+
     for (Value dep : deps) {
-      if (!isa<LeaseType>(dep.getType()))
+      if (isa<buddy::aref::TokenType>(dep.getType()) && !completed.count(dep))
+        return op->emitOpError("unknown ARef completion token");
+      if (isa<buddy::aref::LeaseType>(dep.getType()) &&
+          expiredLeases.contains(dep))
+        return op->emitOpError("task uses an expired ARef lease");
+    }
+
+    recordToken(done, deps);
+    unobservedTasks.insert(done);
+
+    DenseSet<Value> readRoots, writeRoots;
+    for (Value in : inputs)
+      if (isa<BaseMemRefType>(in.getType()))
+        readRoots.insert(rootStorage(in));
+    for (Value out : outputs)
+      if (isa<BaseMemRefType>(out.getType()))
+        writeRoots.insert(rootStorage(out));
+
+    DenseSet<Value> authorizedBuffers;
+    for (Value dep : deps) {
+      if (!isa<buddy::aref::LeaseType>(dep.getType()))
         continue;
       auto it = leases.find(dep);
       if (it == leases.end())
-        return op->emitError("task uses an expired ARef lease");
-      Borrow &borrow = it->second;
+        return op->emitOpError("task uses an expired ARef lease");
+      ActiveBorrow &borrow = it->second;
       borrow.uses.insert(done);
-      Channel &channel = channels[borrow.ref];
-      if (borrow.writer) {
-        if (writes.empty())
-          return op->emitError("a writer must write a tile");
-        for (Value output : outputs) {
-          Value tile = storage(output);
-          if (isa<BlockArgument>(tile) && llvm::any_of(writes, [&](Value v) {
-                return isa<BlockArgument>(v) && v != tile;
-              }))
-            return op->emitError(
-                "one writer cannot publish potentially aliasing arguments");
-          if (owners.count(tile) && owners[tile] != borrow.ref)
-            return op->emitError("overwriting a tile owned by another channel");
-          channel.tiles.insert(output);
-          owners[tile] = borrow.ref;
-          allowed.insert(tile);
-        }
+      authorizedBuffers.insert(borrow.buffer);
+
+      if (borrow.kind == LeaseKind::Write) {
+        if (!writeRoots.contains(borrow.buffer))
+          return op->emitOpError("a writer must write its leased tile");
+      } else if (borrow.kind == LeaseKind::Modify) {
+        if (!writeRoots.contains(borrow.buffer))
+          return op->emitOpError("modify lease must write its leased tile");
       } else {
-        bool used = false;
-        for (Value published : channel.tiles) {
-          Value tile = storage(published);
-          if (writes.contains(tile))
-            return op->emitError("read lease cannot overwrite its tile");
-          if (llvm::is_contained(inputs, published)) {
-            used = true;
-            allowed.insert(tile);
-          }
-        }
-        for (Value input : inputs)
-          if (isa<MemRefType>(input.getType()) &&
-              owners.lookup(storage(input)) == borrow.ref &&
-              !channel.tiles.contains(input))
-            return op->emitError("reader uses an unpublished tile view");
-        if (!used)
-          return op->emitError("reader does not consume its published tile");
-        if (channel.firstUse < 0)
-          channel.firstUse = taskId;
-        channel.lastRead = taskId;
+        if (writeRoots.contains(borrow.buffer))
+          return op->emitOpError("read lease cannot overwrite its tile");
+        if (!readRoots.contains(borrow.buffer))
+          return op->emitOpError("reader does not consume its published tile");
       }
     }
-    // Inputs and init/output operands can name the same accumulator. All
-    // external views may alias, including different function arguments.
-    reads.insert(writes.begin(), writes.end());
-    DenseMap<Value, bool> touched;
-    for (Value tile : reads) {
-      if (freed.contains(tile))
-        return op->emitError("access after deallocation");
-      if (owners.count(tile) && !allowed.contains(tile))
-        return op->emitError("tile access without a live ARef lease");
-      Value address = isa<BlockArgument>(tile) ? Value() : tile;
-      touched[address] |= writes.contains(tile);
-    }
-    if (external && llvm::any_of(reads, [&](Value tile) {
-          return isa<BlockArgument>(tile) && tile != external;
-        }))
-      return op->emitError("access may alias a live external ARef tile");
-    for (auto [tile, write] : touched) {
-      if (carried && !effects.contains(carried) &&
-          (!tile || tile.getParentBlock() != op->getBlock())) {
-        if (write)
-          return op->emitError(
-              "cross-iteration overwrite without a carried dependency");
-        earlyReads.insert(tile);
+
+    DenseSet<Value> allRoots = readRoots;
+    allRoots.insert(writeRoots.begin(), writeRoots.end());
+    bool touchesExternalWrite = false;
+    bool touchesLocalAlloca = false;
+
+    for (Value r : allRoots) {
+      if (knownChannelBuffers.contains(r)) {
+        if (!authorizedBuffers.contains(r))
+          return op->emitOpError("tile access without a live ARef lease");
+      } else if (isa<BlockArgument>(r)) {
+        if (writeRoots.contains(r))
+          touchesExternalWrite = true;
+      } else if (r.getDefiningOp<memref::AllocaOp>()) {
+        touchesLocalAlloca = true;
+      } else {
+        return op->emitOpError("unexpected unmanaged memory root in ARef task");
       }
-      auto &prior = accesses[tile];
-      for (auto &access : prior)
-        if ((write || access.write) && pending.contains(access.done) &&
-            !effects.contains(access.done))
-          return op->emitError(
-              "missing completion dependency on a conflicting tile access");
-      if (write)
-        prior.clear();
-      prior.push_back({done, write});
     }
-    pending.insert(done);
-    ++taskId;
+
+    if (touchesExternalWrite || touchesLocalAlloca)
+      pendingExternal.insert(done);
+
     return success();
   }
 
   LogicalResult checkLoop(scf::ForOp loop) {
-    if (!loop.getInductionVar().getType().isIndex() ||
-        loop.getNumResults() != 1 ||
-        !isa<TokenType>(loop.getResult(0).getType()) ||
-        !loop.getConstantStep() ||
-        !loop.getConstantStep()->isStrictlyPositive())
-      return loop.emitError(
-          "expected a positive-step ARef loop with one carried token");
-    if (!channels.empty())
-      return loop.emitError("cannot carry a channel across unsupported scopes");
-    record(loop.getResult(0), loop.getInitArgs());
-    auto &effects = completed[loop.getResult(0)];
-    if (carried && !effects.contains(carried))
-      return loop.emitError("missing carried loop initialization dependency");
-    for (Value token : pending)
-      if (!effects.contains(token))
-        return loop.emitError("missing loop initialization dependency");
-    BlockState body;
-    body.freed = freed;
-    if (failed(body.check(*loop.getBody(), loop.getRegionIterArg(0))))
-      return failure();
-    // A prefetch not ordered on the accumulator token must read storage
-    // which is invariant throughout this loop. Summarize non-local effects
-    // under the loop result so that e.g. a following free waits on the loop.
-    for (auto &[tile, uses] : body.accesses) {
-      if (tile && tile.getParentBlock() == loop.getBody())
-        continue;
-      auto writes = [](Access a) { return a.write; };
-      auto &prior = accesses[tile];
-      bool write = llvm::any_of(uses, writes);
-      if (body.earlyReads.contains(tile)) {
-        if (write || llvm::any_of(prior, [&](Access a) {
-              return a.write && pending.contains(a.done);
-            }))
-          return loop.emitError(
-              "prefetch depends on a pending or loop-carried write");
-        earlyReads.insert(tile);
-      }
-      prior.push_back({loop.getResult(0), write});
+    if (!loop.getInductionVar().getType().isIndex())
+      return loop.emitOpError("expected index induction variable in ARef loop");
+    if (auto step = getConstantIntValue(loop.getStep()); step && *step <= 0)
+      return loop.emitOpError("expected positive step in ARef loop");
+    for (Type resTy : loop.getResultTypes()) {
+      if (!isa<buddy::aref::TokenType, IndexType, IntegerType>(resTy))
+        return loop.emitOpError(
+            "ARef loop may only carry tokens or integer/index scalars");
     }
-    pending.insert(loop.getResult(0));
-    carried = loop.getResult(0);
+
+    // Save outer state snapshot for loop body verification.
+    auto savedLeases = leases;
+    SmallVector<Value> loopTokenArgs;
+    for (auto [arg, init] :
+         llvm::zip(loop.getRegionIterArgs(), loop.getInitArgs())) {
+      if (isa<buddy::aref::TokenType>(arg.getType())) {
+        if (!completed.count(init))
+          return loop.emitOpError("unknown initial token in ARef loop");
+        markObserved(init);
+        completed[arg] = completed[init];
+        completed[arg].insert(arg);
+        loopTokenArgs.push_back(arg);
+      }
+    }
+
+    auto prevCarried = carriedTokens;
+    carriedTokens = loopTokenArgs;
+    if (failed(checkBlock(*loop.getBody(), /*isLoopBody=*/true)))
+      return failure();
+    carriedTokens = prevCarried;
+
+    // Leases opened outside the loop must still be live; no lease opened inside
+    // the loop may remain unreturned.
+    if (leases.size() != savedLeases.size())
+      return loop.emitOpError("unbalanced ARef lease enter/exit across loop");
+
+    bool loopHasTasks = false;
+    loop.getBody()->walk([&](Operation *nested) {
+      if (isa<CopyOp, ExecuteOp>(nested))
+        loopHasTasks = true;
+    });
+    auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+    for (auto [res, init, yielded] : llvm::zip(
+             loop.getResults(), loop.getInitArgs(), yield.getOperands())) {
+      if (!isa<buddy::aref::TokenType>(res.getType()))
+        continue;
+      DenseSet<Value> yEffects = closure(yielded);
+      // Match the corresponding iter_arg to detect broken token backedges.
+      unsigned idx = cast<OpResult>(res).getResultNumber();
+      BlockArgument iterArg = loop.getRegionIterArg(idx);
+      if (!yEffects.contains(iterArg) || (loopHasTasks && yielded == iterArg))
+        return yield.emitOpError("broken ARef completion backedge");
+      markObserved(yielded);
+      auto &resEffects = completed[res];
+      resEffects = closure(init);
+      for (Value e : yEffects)
+        if (e != iterArg)
+          resEffects.insert(e);
+      resEffects.insert(res);
+      if (llvm::any_of(yEffects,
+                       [&](Value e) { return pendingExternal.contains(e); })) {
+        for (Value e : yEffects)
+          pendingExternal.erase(e);
+        pendingExternal.insert(res);
+      }
+    }
+    return success();
+  }
+
+  LogicalResult checkIf(scf::IfOp ifOp) {
+    for (Type resTy : ifOp.getResultTypes()) {
+      if (!isa<buddy::aref::TokenType, IndexType, IntegerType>(resTy))
+        return ifOp.emitOpError(
+            "ARef scf.if may only yield tokens or integer/index scalars");
+    }
+    if (ifOp.getNumResults() > 0 && ifOp.getElseRegion().empty())
+      return ifOp.emitOpError(
+          "ARef scf.if yielding tokens requires an else branch");
+
+    auto savedLeases = leases;
+    if (failed(checkBlock(ifOp.getThenRegion().front(), /*isLoopBody=*/false)))
+      return failure();
+    if (leases.size() != savedLeases.size())
+      return ifOp.emitOpError("unbalanced ARef lease in scf.if then branch");
+    auto thenYield =
+        cast<scf::YieldOp>(ifOp.getThenRegion().front().getTerminator());
+
+    scf::YieldOp elseYield;
+    if (!ifOp.getElseRegion().empty()) {
+      if (failed(
+              checkBlock(ifOp.getElseRegion().front(), /*isLoopBody=*/false)))
+        return failure();
+      if (leases.size() != savedLeases.size())
+        return ifOp.emitOpError("unbalanced ARef lease in scf.if else branch");
+      elseYield =
+          cast<scf::YieldOp>(ifOp.getElseRegion().front().getTerminator());
+    }
+
+    for (unsigned i = 0; i < ifOp.getNumResults(); ++i) {
+      Value res = ifOp.getResult(i);
+      if (!isa<buddy::aref::TokenType>(res.getType()))
+        continue;
+      Value ty = thenYield.getOperand(i);
+      Value ey = elseYield.getOperand(i);
+      markObserved({ty, ey});
+      DenseSet<Value> tEff = closure(ty), eEff = closure(ey);
+      auto &rEff = completed[res];
+      for (Value v : tEff)
+        if (eEff.contains(v))
+          rEff.insert(v);
+      rEff.insert(res);
+      if (llvm::any_of(tEff,
+                       [&](Value e) { return pendingExternal.contains(e); }) ||
+          llvm::any_of(eEff,
+                       [&](Value e) { return pendingExternal.contains(e); })) {
+        for (Value e : tEff)
+          pendingExternal.erase(e);
+        for (Value e : eEff)
+          pendingExternal.erase(e);
+        pendingExternal.insert(res);
+      }
+    }
     return success();
   }
 
 public:
-  LogicalResult check(Block &block, Value init = {}) {
-    carried = init;
-    if (init)
-      completed[init].insert(init);
-    auto loopScope = dyn_cast<scf::ForOp>(block.getParentOp());
-    bool staged = loopScope && loopScope->hasAttr("aref.stages");
-    bool sawConsumer = false;
-    if (staged) {
-      auto stages = loopScope->getAttrOfType<IntegerAttr>("aref.stages");
-      if (!stages || !stages.getType().isSignlessInteger(64) ||
-          stages.getInt() != 2)
-        return loopScope.emitError("expected a two-stage ARef schedule");
-    }
+  StreamVerifier(WithOp stream, std::string resource)
+      : stream(stream), resource(std::move(resource)) {}
+
+  bool hasUnawaitedEffects() const {
+    return !pendingExternal.empty() || !unobservedTasks.empty();
+  }
+
+  LogicalResult checkBlock(Block &block, bool isLoopBody) {
     for (Operation &op : block) {
-      bool producer = isa<PutEnterOp, CopyOp, PutExitOp>(op);
-      bool consumer =
-          isa<GetEnterOp, ExecuteOp, GetExitOp, AwaitOp, DestroyOp>(op);
-      if (staged && (producer || consumer)) {
-        if (producer && sawConsumer)
-          return op.emitError("prefetch must precede all stage-one tasks");
-        sawConsumer |= consumer;
-        auto stage = op.getAttrOfType<IntegerAttr>("aref.stage");
-        if (!stage || !stage.getType().isSignlessInteger(64) ||
-            stage.getInt() != (producer ? 0 : 1))
-          return op.emitError("inconsistent ARef pipeline stage");
-        if (producer && llvm::any_of(op.getOperands(), [&](Value v) {
-              if (v == init)
-                return true;
-              auto *def = v.getDefiningOp();
-              auto dep = def ? def->getAttrOfType<IntegerAttr>("aref.stage")
-                             : IntegerAttr();
-              return dep && !dep.getValue().isZero();
-            }))
-          return op.emitError("prefetch depends on a later pipeline stage");
-      } else if (op.hasAttr("aref.stage")) {
-        return op.emitError("ARef stage outside a scheduled task");
-      }
-      for (Value value : op.getOperands()) {
-        if (isa<BaseMemRefType>(value.getType()) &&
-            !isa<memref::DeallocOp, DeallocOp>(op) &&
-            freed.contains(storage(value)))
-          return op.emitError("access after deallocation");
-        if (isa<LeaseType, TokenType, RefType>(value.getType())) {
-          if (value.getParentBlock() != &block)
-            return op.emitError("ARef value escapes its defining scope");
-          if (isa<TokenType>(value.getType()) && !completed.count(value))
-            return op.emitError("unknown ARef completion token");
+      // Scope check: tokens and leases must belong to this stream and cannot
+      // be passed to arbitrary non-ARef/SCF ops.
+      for (Value v : op.getOperands()) {
+        if (isa<buddy::aref::LeaseType, buddy::aref::TokenType>(v.getType())) {
+          Region *defReg = v.getParentRegion();
+          if (!defReg || !stream->isAncestor(defReg->getParentOp()))
+            return op.emitOpError("ARef value escapes its defining stream");
+          if (isa<buddy::aref::TokenType>(v.getType()) &&
+              defReg != block.getParent())
+            return op.emitOpError("ARef value escapes its defining scope");
           if (!isa_and_nonnull<ARefDialect>(op.getDialect()) &&
-              !isa<scf::ForOp, scf::YieldOp>(op))
-            return op.emitError(
+              !isa<scf::ForOp, scf::IfOp, scf::YieldOp>(op))
+            return op.emitOpError(
                 "ARef value escapes to an unsupported consumer");
         }
       }
-      if (auto create = dyn_cast<CreateOp>(op)) {
-        if (create.getReadersAttr().getInt() <= 0)
-          return op.emitError("expected a positive reader count");
-        channels[create.getRef()].readers = create.getReaders();
-      } else if (auto put = dyn_cast<PutEnterOp>(op)) {
-        auto it = channels.find(put.getRef());
-        if (it == channels.end())
-          return op.emitError("write on an unknown or destroyed channel");
-        Channel &channel = it->second;
-        if (!validGeneration(put.getGeneration(), block))
-          return op.emitError(
-              "expected a nonnegative normalized ARef generation");
-        if (channel.generation) {
-          if (!channel.released())
-            return op.emitError("overwrite before all readers have returned");
-          auto old = getConstantIntValue(channel.generation);
-          auto next = getConstantIntValue(put.getGeneration());
-          if (!old || !next || *old >= *next)
-            return op.emitError("ARef generations must increase");
-          // The next writer inherits all preceding read completions. Do
-          // not clear pending effects globally: a get.exit is not an await.
-          record(put.getLease(), channel.returns);
-          for (Value tile : channel.tiles)
-            owners.erase(storage(tile));
-          channel.tiles.clear();
-          channel.returns.clear();
+
+      if (auto put = dyn_cast<PutEnterOp>(op)) {
+        if (put.getReaders()) {
+          if (auto c = getConstantIntValue(put.getReaders()); c && *c <= 0)
+            return put.emitOpError("expected positive ARef reader count");
         }
-        channel.generation = put.getGeneration();
-        channel.writer = put.getLease();
-        channel.ready = {};
-        channel.acquired = 0;
-        leases[put.getLease()] = {put.getRef(), true, {}};
-      } else if (auto publish = dyn_cast<PutExitOp>(op)) {
-        if (failed(finish(&op, publish.getLease(), publish.getDone(), true)))
-          return failure();
+        knownChannelBuffers.insert(put.getBuffer());
+        bufferToLease[put.getBuffer()] = put.getLease();
+        leases[put.getLease()] = {
+            put.getRef(), put.getBuffer(), LeaseKind::Write, {}};
+        completed[put.getLease()].insert(put.getLease());
+      } else if (auto mod = dyn_cast<ModifyEnterOp>(op)) {
+        if (mod.getReaders()) {
+          if (auto c = getConstantIntValue(mod.getReaders()); c && *c <= 0)
+            return mod.emitOpError("expected positive ARef reader count");
+        }
+        knownChannelBuffers.insert(mod.getBuffer());
+        bufferToLease[mod.getBuffer()] = mod.getLease();
+        leases[mod.getLease()] = {
+            mod.getRef(), mod.getBuffer(), LeaseKind::Modify, {}};
+        completed[mod.getLease()].insert(mod.getLease());
       } else if (auto get = dyn_cast<GetEnterOp>(op)) {
-        auto it = channels.find(get.getRef());
-        if (it == channels.end() || it->second.ready != get.getReady() ||
-            it->second.generation != get.getGeneration())
-          return op.emitError(
-              "read must depend on the matching published generation");
-        Channel &channel = it->second;
-        if (++channel.acquired > channel.readers)
-          return op.emitError("too many readers for this generation");
-        channel.active.insert(get.getLease());
-        leases[get.getLease()] = {get.getRef(), false, {}};
-      } else if (auto release = dyn_cast<GetExitOp>(op)) {
-        if (failed(finish(&op, release.getLease(), release.getDone(), false)))
+        knownChannelBuffers.insert(get.getBuffer());
+        bufferToLease[get.getBuffer()] = get.getLease();
+        leases[get.getLease()] = {
+            get.getRef(), get.getBuffer(), LeaseKind::Read, {}};
+        completed[get.getLease()].insert(get.getLease());
+      } else if (auto pub = dyn_cast<PutExitOp>(op)) {
+        if (failed(finishLease(&op, pub.getLease(), pub.getDone(),
+                               LeaseKind::Write)))
           return failure();
-      } else if (auto destroy = dyn_cast<DestroyOp>(op)) {
-        auto it = channels.find(destroy.getRef());
-        if (it == channels.end() || !it->second.released())
-          return op.emitError(
-              "channel destroyed without complete reader returns");
-        auto create = destroy.getRef().getDefiningOp<CreateOp>();
-        if (create->hasAttr("aref.first_use") ||
-            create->hasAttr("aref.last_read")) {
-          auto matches = [&](StringRef key, int64_t value) {
-            auto attr = create->getAttrOfType<IntegerAttr>(key);
-            return attr && attr.getType().isSignlessInteger(64) &&
-                   attr.getInt() == value;
-          };
-          if (!matches("aref.first_use", it->second.firstUse) ||
-              !matches("aref.last_read", it->second.lastRead))
-            return create.emitError(
-                "ARef lifetime disagrees with actual read tasks");
-        }
-        for (Value tile : it->second.tiles)
-          owners.erase(storage(tile));
-        channels.erase(it);
+      } else if (auto mpub = dyn_cast<ModifyExitOp>(op)) {
+        if (failed(finishLease(&op, mpub.getLease(), mpub.getDone(),
+                               LeaseKind::Modify)))
+          return failure();
+      } else if (auto rel = dyn_cast<GetExitOp>(op)) {
+        if (failed(finishLease(&op, rel.getLease(), rel.getDone(),
+                               LeaseKind::Read)))
+          return failure();
       } else if (auto copy = dyn_cast<CopyOp>(op)) {
-        if (failed(task(&op, copy.getDeps(), copy.getDone(), copy.getSource(),
-                        copy.getTarget())))
+        if (failed(verifyTask(&op, copy.getDeps(), copy.getDone(),
+                              copy.getSource(), copy.getTarget())))
           return failure();
-        if (carried && !owners.count(storage(copy.getTarget())) &&
-            !completed[copy.getDone()].contains(carried))
-          return op.emitError("writeback lacks loop completion");
-        if (init && !owners.count(storage(copy.getTarget())))
-          carried = copy.getDone();
       } else if (auto exec = dyn_cast<ExecuteOp>(op)) {
-        auto body = cast<linalg::LinalgOp>(exec.getBody().front().front());
-        if (failed(task(&op, exec.getDeps(), exec.getDone(),
-                        body.getDpsInputs(), body.getDpsInits())))
+        SmallVector<Value> ins, outs;
+        for (Operation &inner : exec.getBody().front()) {
+          if (auto linalgOp = dyn_cast<linalg::LinalgOp>(inner)) {
+            llvm::append_range(ins, linalgOp.getDpsInputs());
+            llvm::append_range(outs, linalgOp.getDpsInits());
+          }
+        }
+        if (failed(verifyTask(&op, exec.getDeps(), exec.getDone(), ins, outs)))
           return failure();
-        if (carried && !completed[exec.getDone()].contains(carried))
-          return op.emitError("missing carried accumulator dependency");
-        if (init)
-          carried = exec.getDone();
-      } else if (auto wait = dyn_cast<AwaitOp>(op)) {
-        for (Value token : closure(wait.getTokens()))
-          pending.erase(token);
-      } else if (isa<memref::DeallocOp, DeallocOp>(op)) {
-        Value tile = op.getOperand(0);
-        if (tile.getParentBlock() != &block ||
-            !tile.getDefiningOp<memref::AllocOp>())
-          return op.emitError("expected deallocation of a local heap tile");
-        // A deferred free covers only this tile. It never makes an unrelated
-        // effect complete, even if both tiles are accessed by the same task.
-        DenseSet<Value> after;
-        if (auto retire = dyn_cast<DeallocOp>(op))
-          after = closure(retire.getDone());
-        if (owners.count(tile) || !freed.insert(tile).second ||
-            llvm::any_of(accesses[tile], [&](const Access &access) {
-              return pending.contains(access.done) &&
-                     !after.contains(access.done);
-            }))
-          return op.emitError(
-              "deallocation before completion of asynchronous accesses");
+      } else if (auto wait = dyn_cast<WaitOp>(op)) {
+        for (Value tok : wait.getTokens())
+          if (!completed.count(tok))
+            return wait.emitOpError("unknown ARef completion token");
+        markObserved(wait.getTokens());
+        for (Value t : closure(wait.getTokens()))
+          pendingExternal.erase(t);
       } else if (auto loop = dyn_cast<scf::ForOp>(op)) {
         if (failed(checkLoop(loop)))
           return failure();
-      } else if (auto yield = dyn_cast<scf::YieldOp>(op)) {
-        if (!init || yield.getNumOperands() != 1 ||
-            !completed[yield.getOperand(0)].contains(carried))
-          return op.emitError("broken ARef completion backedge");
-        for (Value token : closure(yield.getOperands()))
-          pending.erase(token);
+      } else if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
+        if (failed(checkIf(ifOp)))
+          return failure();
+      } else if (isa<scf::YieldOp>(op)) {
+        continue;
       } else if (isa<ViewLikeOpInterface>(op)) {
         if (!isMemoryEffectFree(&op) || op.getNumRegions())
-          return op.emitError("expected a pure ARef tile view");
-      } else if (isa<arith::DivUIOp, arith::SubIOp>(op)) {
-        if (failed(checkIndexArithmetic(&op)))
+          return op.emitOpError("expected a pure ARef tile view");
+      } else if (isa<memref::AllocaOp>(op)) {
+        continue;
+      } else if (op.getDialect() &&
+                 (op.getDialect()->getNamespace() == "arith" ||
+                  op.getDialect()->getNamespace() == "affine")) {
+        if (!isMemoryEffectFree(&op) || failed(checkPureArithmetic(&op)))
           return failure();
-      } else if (!isa<func::ReturnOp, memref::AllocOp, memref::AllocaOp,
-                      arith::ConstantOp>(op)) {
-        return op.emitError("unsupported synchronous operation in ARef scope");
+      } else {
+        return op.emitOpError(
+            "unsupported synchronous operation in ARef stream");
       }
     }
-    if (!channels.empty() || !leases.empty())
-      return block.getParentOp()->emitError(
-          "live channel or lease at scope exit");
-    if (!pending.empty())
-      return block.getParentOp()->emitError(
-          "asynchronous effect not awaited at scope exit");
+
+    if (!isLoopBody && &block == &stream.getBody().front()) {
+      if (!leases.empty())
+        return stream.emitOpError("live channel or lease at scope exit");
+    }
     return success();
   }
 };
 
-// Check the scope of optimization metadata and distinguish an invariant B
-// slice from a different transfer that happens to reuse its destination.
-LogicalResult verifyHints(func::FuncOp fn) {
-  bool reuse = fn->hasAttr("aref.reuse_b");
-  if (reuse && !fn->getAttrOfType<UnitAttr>("aref.reuse_b"))
-    return fn.emitError("expected a unit attribute for ARef B reuse");
-  bool foundB = false;
-  auto check = fn.walk([&](Operation *op) {
-    if ((op->hasAttr("aref.stages") && !isa<scf::ForOp>(op)) ||
-        ((op->hasAttr("aref.prefetch") || op->hasAttr("aref.reuse_b")) &&
-         op != fn.getOperation()) ||
-        ((op->hasAttr("aref.first_use") || op->hasAttr("aref.last_read")) &&
-         !isa<CreateOp>(op))) {
-      op->emitError("unexpected ARef analysis attribute on this operation");
-      return WalkResult::interrupt();
-    }
-    auto copy = dyn_cast<CopyOp>(op);
-    bool fromB = copy && fn.getNumArguments() >= 2 &&
-                 storage(copy.getSource()) == fn.getArgument(1);
-    Attribute axis = op->getAttr("aref.invariant_axis");
-    if ((axis &&
-         (!reuse || !fromB || axis != StringAttr::get(fn.getContext(), "m"))) ||
-        (reuse && fromB && !axis)) {
-      op->emitError("ARef invariant axis must mark B transfers along M");
-      return WalkResult::interrupt();
-    }
-    foundB |= fromB;
-    return WalkResult::advance();
-  });
-  if (check.wasInterrupted())
-    return failure();
-  if (!reuse)
-    return success();
-  if (!foundB)
-    return fn.emitError("ARef B reuse requires at least one B transfer");
-  auto spec = analyzeGemm(fn);
-  if (failed(spec))
-    return failure();
-  if (spec->m <= 1 || !spec->k)
-    return fn.emitError(
-        "ARef B reuse requires a non-empty reduction and multiple rows");
-  return success();
-}
 } // namespace
 
 LogicalResult verifyARef(func::FuncOp fn) {
   auto abi = fn.getFunctionType().walk([](Type type) {
-    return isa<RefType, LeaseType, TokenType>(type) ? WalkResult::interrupt()
-                                                    : WalkResult::advance();
+    return isa<buddy::aref::RefType, buddy::aref::LeaseType,
+               buddy::aref::TokenType>(type)
+               ? WalkResult::interrupt()
+               : WalkResult::advance();
   });
   if (abi.wasInterrupted())
     return fn.emitError("ARef values cannot cross the function ABI");
@@ -521,20 +461,85 @@ LogicalResult verifyARef(func::FuncOp fn) {
     return success();
   if (!llvm::hasSingleElement(fn.getBody()))
     return fn.emitError("ARef requires a structured single-block entry");
-  bool scheduled = llvm::any_of(fn.getOps<scf::ForOp>(), [](scf::ForOp loop) {
-    return loop->hasAttr("aref.stages");
-  });
-  if (scheduled || fn->hasAttr("aref.prefetch")) {
-    auto amount = fn->getAttrOfType<IntegerAttr>("aref.prefetch");
-    if (!scheduled || !amount || !amount.getType().isSignlessInteger(64) ||
-        amount.getInt() != 1)
-      return fn.emitError("ARef prefetch must be one for a scheduled loop");
+
+  SmallVector<ProgramOp> programs;
+  for (Operation &op : fn.front()) {
+    if (auto prog = dyn_cast<ProgramOp>(op)) {
+      programs.push_back(prog);
+    } else if (isa<ViewLikeOpInterface>(op)) {
+      if (!isMemoryEffectFree(&op) || op.getNumRegions())
+        return op.emitOpError("expected pure view before aref.program");
+    } else if (isa<arith::DivUIOp, arith::SubIOp>(op)) {
+      if (failed(checkIndexArithmetic(&op)))
+        return failure();
+    } else if (!isa<arith::ConstantOp, func::ReturnOp>(op)) {
+      return op.emitOpError(
+          "expected operations inside an explicit 'aref.program' scope");
+    }
   }
-  if (failed(BlockState().check(fn.front())))
+
+  if (programs.empty()) {
+    // Only empty zero-trip GEMMs may omit aref.program.
+    if (fn->hasAttr("aref.empty_zero"))
+      return success();
+    bool anyEmptyArg = llvm::any_of(fn.getArgumentTypes(), [](Type t) {
+      auto mr = dyn_cast<MemRefType>(t);
+      return mr && mr.hasStaticShape() &&
+             llvm::is_contained(mr.getShape(), int64_t(0));
+    });
+    if (anyEmptyArg)
+      return success();
+    return fn.emitError("expected an 'aref.program' in ARef function");
+  }
+  if (programs.size() > 1)
+    return fn.emitError("expected at most one 'aref.program' per function");
+
+  ProgramOp program = programs.front();
+  Machine machine;
+  if (failed(parseMachineAttr(program, program.getMachine(), machine)))
     return failure();
-  if (failed(verifyHints(fn)))
+
+  // Check channel creation/destruction balance in program scope.
+  DenseSet<Value> liveChannels, destroyedChannels;
+  for (Operation &op : program.getBody().front()) {
+    if (auto create = dyn_cast<CreateOp>(op)) {
+      liveChannels.insert(create.getRef());
+    } else if (auto destroy = dyn_cast<DestroyOp>(op)) {
+      if (!liveChannels.contains(destroy.getRef()) ||
+          !destroyedChannels.insert(destroy.getRef()).second)
+        return destroy.emitOpError(
+            "destroy of unknown or already destroyed ARef channel");
+    }
+  }
+  if (liveChannels.size() != destroyedChannels.size())
+    return program.emitOpError("live channel or lease at scope exit");
+
+  // Layer 2: Verify each issuer stream statically.
+  SmallVector<WithOp> unawaitedStreams;
+  for (auto stream : program.getBody().front().getOps<WithOp>()) {
+    auto res = resolveStreamResource(stream, machine);
+    if (failed(res))
+      return failure();
+    StreamVerifier sv(stream, *res);
+    if (failed(sv.checkBlock(stream.getBody().front(), /*isLoopBody=*/false)))
+      return failure();
+    if (sv.hasUnawaitedEffects())
+      unawaitedStreams.push_back(stream);
+  }
+
+  // Layer 3: Timing-independent cross-stream protocol, memory hazard & deadlock
+  // check.
+  SimulationResult simCheck;
+  if (failed(simulateARefProgram(fn, simCheck, /*machineOverride=*/nullptr,
+                                 /*tensors=*/nullptr,
+                                 /*timingIndependentCheck=*/true)))
     return failure();
-  return fn->hasAttr("aref.schedule") ? verifyScheduled(fn) : success();
+
+  if (!unawaitedStreams.empty())
+    return unawaitedStreams.front().emitOpError(
+        "asynchronous effect not awaited at scope exit");
+
+  return success();
 }
 
 LogicalResult verifyARef(ModuleOp module) {
@@ -555,4 +560,5 @@ LogicalResult verifyARef(ModuleOp module) {
   }
   return success();
 }
+
 } // namespace buddy::aref

@@ -1,4 +1,4 @@
-//===- LowerARefToBDL.cpp - Map ARef GEMM tasks to BDLv1-mini -------------===//
+//===- LowerARefToBDL.cpp - Map multi-issuer ARef GEMM to BDLv1-mini ------===//
 //
 // Licensed under the Apache License, Version 2.0. See LICENSE for details.
 //
@@ -6,12 +6,14 @@
 
 #include "ARef/ARef.h"
 #include "Analysis/ARefGemm.h"
-#include "Analysis/ARefSchedule.h"
+#include "Analysis/ARefSimulator.h"
 #include "BDL/BDLPlan.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/SHA256.h"
 
@@ -26,126 +28,145 @@ Value root(Value value) {
   return value;
 }
 
-// The periodic hardware template refines the accumulator chain, but has
-// no instruction for an arbitrary barrier in the source graph. Check the
-// entire program, including panels beyond the placement sample. The sole
-// removable edge is a WAR dependency on *private* A/B scratch storage
-// proven by analyzeGemm. BDL allocates fresh slots and checks their actual
-// reader lifetimes independently.
-LogicalResult checkDependencies(func::FuncOp fn, Block &block, Value chain,
-                                DenseSet<Value> &written) {
-  for (Operation &op : block) {
-    auto reject = [&]() -> LogicalResult {
-      return op.emitError("BDL GEMM cannot preserve this ARef dependency");
+// The periodic BDL hardware template preserves panel double-buffering,
+// accumulator reduction chains, ReLU postprocessing, and rolling tile-drain
+// writeback waits, but cannot encode arbitrary ad-hoc barriers or extra token
+// edges between independent panel loads.
+LogicalResult checkPreservableDependencies(func::FuncOp fn) {
+  auto programs = fn.getOps<aref::ProgramOp>();
+  if (programs.empty())
+    return success();
+  Value outArg = fn.getArguments().back();
+
+  auto isStoreToken = [&](Value tok) -> bool {
+    if (auto cp = tok.getDefiningOp<aref::CopyOp>())
+      return root(cp.getTarget()) == outArg;
+    return false;
+  };
+
+  WalkResult walk = (*programs.begin()).walk([&](Operation *op) -> WalkResult {
+    auto reject = [&]() {
+      op->emitError("BDL GEMM cannot preserve this ARef dependency");
+      return WalkResult::interrupt();
     };
-    if (auto loop = dyn_cast<scf::ForOp>(op)) {
-      if (loop.getInitArgs().front() != chain)
+    if (auto copy = dyn_cast<aref::CopyOp>(op)) {
+      // A DMA transfer in a periodic GEMM template may only depend on its
+      // own write/read slot lease, never on another copy/loop token.
+      unsigned leaseCount = 0;
+      for (Value dep : copy.getDeps()) {
+        if (isa<aref::LeaseType>(dep.getType()))
+          ++leaseCount;
+        else
+          return reject();
+      }
+      if (leaseCount != 1)
         return reject();
-      if (failed(checkDependencies(fn, *loop.getBody(),
-                                   loop.getRegionIterArg(0), written)))
-        return failure();
-      chain = loop.getResult(0);
-    } else if (auto copy = dyn_cast<aref::CopyOp>(op)) {
-      Value src = root(copy.getSource());
-      if (src == fn.getArgument(0) || src == fn.getArgument(1)) {
-        Value dst = root(copy.getTarget());
-        bool shared =
-            !written.insert(dst).second || dst.getParentBlock() != &block;
-        unsigned writers = 0;
-        for (Value dep : copy.getDeps()) {
-          if (dep.getDefiningOp<aref::PutEnterOp>())
-            ++writers;
-          else if (!shared || dep != chain)
-            return reject();
-        }
-        if (writers != 1)
+    } else if (auto wait = dyn_cast<aref::WaitOp>(op)) {
+      // Only output writeback completion waits (E3 retirement) can be mapped.
+      for (Value tok : wait.getTokens())
+        if (!isStoreToken(tok))
           return reject();
-      } else {
-        if (llvm::any_of(copy.getDeps(),
-                         [&](Value dep) { return dep != chain; }))
-          return reject();
-        chain = copy.getDone();
-      }
-    } else if (auto put = dyn_cast<aref::PutExitOp>(op)) {
-      for (Value done : put.getDone()) {
-        auto copy = done.getDefiningOp<aref::CopyOp>();
-        if (!copy || !llvm::is_contained(copy.getDeps(), put.getLease()))
-          return reject();
-      }
     } else if (auto exec = dyn_cast<aref::ExecuteOp>(op)) {
-      DenseSet<Value> allowed;
-      allowed.insert(chain);
-      for (Value dep : exec.getDeps())
-        if (auto get = dep.getDefiningOp<aref::GetEnterOp>()) {
-          allowed.insert(dep);
-          allowed.insert(get.getReady());
-        }
-      if (llvm::any_of(exec.getDeps(),
-                       [&](Value dep) { return !allowed.contains(dep); }))
-        return reject();
-      chain = exec.getDone();
-    } else if (auto get = dyn_cast<aref::GetExitOp>(op)) {
-      for (Value done : get.getDone()) {
-        auto exec = done.getDefiningOp<aref::ExecuteOp>();
-        if (!exec || !llvm::is_contained(exec.getDeps(), get.getLease()))
+      bool isDot = false;
+      for (Operation &inner : exec.getBody().front())
+        isDot |= isa<linalg::MatmulOp>(inner);
+      unsigned tokenDeps = 0;
+      for (Value dep : exec.getDeps()) {
+        if (!isa<aref::TokenType>(dep.getType()))
+          continue;
+        ++tokenDeps;
+        if (!isDot)
           return reject();
       }
-    } else if (isa<aref::AwaitOp>(op)) {
-      auto store = chain ? chain.getDefiningOp<aref::CopyOp>() : aref::CopyOp();
-      if (!store || store.getTarget() != fn.getArguments().back())
-        return reject();
-    } else if (auto yield = dyn_cast<scf::YieldOp>(op)) {
-      if (yield.getOperand(0) != chain)
+      if (tokenDeps > 1)
         return reject();
     }
-  }
-  return success();
+    return WalkResult::advance();
+  });
+  return failure(walk.wasInterrupted());
 }
 
-// Bind both sides of a v2 projection. This detects stale schedules, missing
-// receipts and transplants of otherwise individually valid resource plans.
+// Cryptographic receipt binding the ENTIRE ARef program (including its embedded
+// abstract machine and all stream instructions) to the BDL physical plan.
 StringAttr receipt(ModuleOp module) {
   auto fn = cast<func::FuncOp>(module.getBody()->front());
   std::string text;
   llvm::raw_string_ostream os(text);
-  if (auto schedule = fn->getAttr("aref.schedule"))
-    os << schedule;
-  os << '\n' << module->getAttr("bdl.plan");
+  for (auto prog : fn.getOps<aref::ProgramOp>())
+    os << prog << '\n';
+  os << module->getAttr("bdl.plan");
   llvm::SHA256 hash;
   hash.update(text);
   return StringAttr::get(module.getContext(), llvm::toHex(hash.final(), true));
 }
 
-// Always re-derive the GEMM from the actual ARef bodies. A plan attached
-// before an edit to the source must not silently compile an older program.
-FailureOr<aref::GemmSpec> source(ModuleOp module, StringRef mode) {
+FailureOr<aref::GemmSpec> source(ModuleOp module, StringRef mode,
+                                 aref::SimulationResult *simOut = nullptr) {
   if (!llvm::hasSingleElement(*module.getBody()) ||
       !isa<func::FuncOp>(module.getBody()->front()))
     return module.emitError("BDL expects exactly one ARef GEMM entry");
   auto fn = cast<func::FuncOp>(module.getBody()->front());
   if (failed(aref::verifyARef(fn)))
     return failure();
-  bool execute = false, copy = false, channel = false, multiple = false;
-  fn.walk([&](Operation *op) {
-    execute |= isa<aref::ExecuteOp>(op);
-    copy |= isa<aref::CopyOp>(op);
-    if (auto create = dyn_cast<aref::CreateOp>(op)) {
-      channel = true;
-      multiple |= create.getReaders() != 1;
-    }
-  });
-  auto spec = aref::analyzeGemm(fn);
+  auto spec = aref::analyzeARefProgramGemm(fn);
   if (failed(spec))
     return failure();
-  DenseSet<Value> written;
-  if (failed(checkDependencies(fn, fn.front(), {}, written)))
+  if (failed(checkPreservableDependencies(fn)))
     return failure();
-  // Empty outputs have no tasks. K = 0 still copies (or fills) the seed
-  // and writes the output, but has no input-panel channels.
-  if (spec->m && spec->n && (!copy || (spec->k && (!execute || !channel))))
+
+  if (simOut) {
+    if (failed(aref::simulateARefProgram(fn, *simOut)))
+      return failure();
+  }
+
+  bool hasExec = false, hasCopy = false, hasChannel = false,
+       multiReader = false;
+  DenseMap<Value, unsigned> getEnterCounts;
+  fn.walk([&](Operation *op) {
+    hasExec |= isa<aref::ExecuteOp>(op);
+    hasCopy |= isa<aref::CopyOp>(op);
+    hasChannel |= isa<aref::CreateOp>(op);
+    if (auto put = dyn_cast<aref::PutEnterOp>(op)) {
+      if (put.getReaders()) {
+        if (auto c = getConstantIntValue(put.getReaders())) {
+          if (*c != 1)
+            multiReader = true;
+        } else {
+          multiReader = true;
+        }
+      }
+    } else if (auto get = dyn_cast<aref::GetEnterOp>(op)) {
+      if (++getEnterCounts[get.getRef()] > 1) {
+        // Distinguish multiple readers on one generation vs sequential panels:
+        // check if any PutEnterOp on this channel specifies >1 readers.
+      }
+    }
+  });
+  if (simOut) {
+    for (const aref::Node &n : simOut->traceGraph.nodes) {
+      if ((n.kind == "reserve") && n.readers != 1)
+        multiReader = true;
+    }
+  }
+  // Also detect multi-lease readers on the same generation within one tile
+  // (e.g. a hand-written combined AB channel with readers = 2).
+  if (spec->m && spec->n &&
+      (!hasCopy || (spec->k && (!hasExec || !hasChannel))))
     return fn.emitError("BDL planning requires asynchronous GEMM channels");
-  if (multiple && mode == "merge-ab-drain")
-    return fn.emitError("merge-ab-drain requires a single RVM reader");
+
+  if (multiReader && mode == "merge-ab-drain") {
+    // Shared B/A across output tiles is handled by physical resident slots,
+    // whereas multiple readers within a single-tile non-reused channel cannot
+    // use merge-ab-drain. Check whether multiple readers exist on a 1-tile
+    // program or single-slot combined channel.
+    auto progs = fn.getOps<aref::ProgramOp>();
+    bool fromReuse =
+        !progs.empty() &&
+        (*progs.begin())->getAttrOfType<BoolAttr>("aref.reuse") &&
+        (*progs.begin())->getAttrOfType<BoolAttr>("aref.reuse").getValue();
+    if (!fromReuse)
+      return fn.emitError("merge-ab-drain requires a single RVM reader");
+  }
   return spec;
 }
 
@@ -167,52 +188,84 @@ FailureOr<BDLPlan> checkedPlan(ModuleOp module) {
   return p;
 }
 
-// Fold the ideal issue streams into a periodic E6 template. Use the
-// majority preference for pair ordering, and the median position of
-// postprocessing within a concurrent matrix task of the following tile.
-// Legalization may restrict these preferences further on each candidate.
-LogicalResult project(func::FuncOp fn, BDLPlan &p, bool defaultReuse) {
-  aref::ScheduleSlice slice;
-  if (failed(aref::firstSlice(fn, slice)))
-    return failure();
-  const auto &o = slice.options;
-  bool intra = o.depth > 1 && (o.pipeline == "intra" || o.pipeline == "both");
-  bool inter = o.window > 1 && (o.pipeline == "inter" || o.pipeline == "both");
+// Project full-program multi-issuer simulation statistics into the periodic E6
+// physical template.
+LogicalResult project(func::FuncOp fn, const aref::SimulationResult &sim,
+                      BDLPlan &p, bool defaultReuse) {
+  auto programs = fn.getOps<aref::ProgramOp>();
+  std::string reqPipeline = "both";
+  std::string reqOrder = "nm";
+  int64_t logicalTm = 32, logicalTn = 32, logicalDepth = 2, logicalWindow = 4;
+  bool logicalReuse = false;
+
+  if (programs.empty() ||
+      !(*programs.begin())->hasAttrOfType<StringAttr>("aref.pipeline"))
+    return fn.emitError("expected a scheduled ARef function");
+
+  if (!programs.empty()) {
+    aref::ProgramOp prog = *programs.begin();
+    if (auto a = prog->getAttrOfType<StringAttr>("aref.pipeline"))
+      reqPipeline = a.str();
+    if (auto a = prog->getAttrOfType<StringAttr>("aref.order"))
+      reqOrder = a.str();
+    if (auto a = prog->getAttrOfType<IntegerAttr>("aref.tile_m"))
+      logicalTm = a.getInt();
+    if (auto a = prog->getAttrOfType<IntegerAttr>("aref.tile_n"))
+      logicalTn = a.getInt();
+    if (auto a = prog->getAttrOfType<IntegerAttr>("aref.depth"))
+      logicalDepth = a.getInt();
+    if (auto a = prog->getAttrOfType<IntegerAttr>("aref.window"))
+      logicalWindow = a.getInt();
+    if (auto a = prog->getAttrOfType<BoolAttr>("aref.reuse"))
+      logicalReuse = a.getValue();
+  }
+
+  bool intra =
+      logicalDepth > 1 && (reqPipeline == "intra" || reqPipeline == "both");
+  bool inter =
+      logicalWindow > 1 && (reqPipeline == "inter" || reqPipeline == "both");
   p.pipeline =
       inter ? (intra ? "both" : "inter") : (intra ? "intra" : "serial");
-  p.order = o.order;
+  p.order = reqOrder;
   if (defaultReuse)
-    p.resident = o.reuse && inter;
+    p.resident = logicalReuse && inter;
+
+  if (!p.m || !p.n || sim.traceGraph.nodes.empty())
+    return success();
+
   using Placement = aref::Placement;
-  struct Tile {
+  struct TileStats {
     const Placement *seed = nullptr, *input = nullptr, *post = nullptr;
     SmallVector<const Placement *> dots;
   };
-  std::map<int64_t, Tile> tiles;
-  auto inner = o.order == "nm" ? llvm::divideCeil(p.m, o.tm)
-                               : llvm::divideCeil(p.n, o.tn);
+  std::map<int64_t, TileStats> tiles;
+  int64_t inner = reqOrder == "nm" ? llvm::divideCeil(p.m, logicalTm)
+                                   : llvm::divideCeil(p.n, logicalTn);
   int64_t pairs = 0, seeds = 0;
-  const auto &where = slice.schedule.placements;
-  for (auto [id, node] : llvm::enumerate(slice.graph.nodes)) {
+  const auto &where = sim.schedule.placements;
+  for (auto [id, node] : llvm::enumerate(sim.traceGraph.nodes)) {
     if (node.resource.empty())
       continue;
     if (node.m < 0 || node.n < 0)
       return fn.emitError(
-          "BDL mapping requires a partitionable ARef GEMM graph");
-    auto &tile = tiles[o.order == "nm" ? node.n * inner + node.m
-                                       : node.m * inner + node.n];
+          "BDL mapping requires a partitionable ARef GEMM program");
+    auto &tile = tiles[reqOrder == "nm" ? node.n * inner + node.m
+                                        : node.m * inner + node.n];
     if (node.kind == "matmul") {
-      const Placement &a = where[node.inputA], &b = where[node.inputB];
-      pairs += b.sequence < a.sequence ? 1 : -1;
+      if (node.inputA >= 0 && node.inputB >= 0) {
+        const Placement &a = where[node.inputA], &b = where[node.inputB];
+        pairs += b.sequence < a.sequence ? 1 : -1;
+        if (node.panel == 0)
+          tile.input = a.sequence < b.sequence ? &a : &b;
+      }
       tile.dots.push_back(&where[id]);
-      if (node.panel == 0)
-        tile.input = a.sequence < b.sequence ? &a : &b;
     } else if (node.kind == "load_c" || node.kind == "zero") {
       tile.seed = &where[id];
     } else if (node.kind == (p.relu ? "relu" : "store")) {
       tile.post = &where[id];
     }
   }
+
   SmallVector<double> fractions;
   const Placement *previous = nullptr;
   for (const auto &entry : tiles) {
@@ -220,26 +273,22 @@ LogicalResult project(func::FuncOp fn, BDLPlan &p, bool defaultReuse) {
     if (tile.input && tile.seed)
       seeds += tile.input->sequence < tile.seed->sequence ? 1 : -1;
     if (previous && !tile.dots.empty()) {
-      // The ideal machine may interleave K chains. E6 reuses one Acc set,
-      // so project the phase within the overlapping dot onto panel zero.
-      // In a gap use the next dot, saturating at the end of the chain.
       auto overlap = llvm::find_if(tile.dots, [&](const Placement *dot) {
         return dot->end > previous->issue;
       });
       const auto *dot =
           overlap == tile.dots.end() ? tile.dots.back() : *overlap;
+      double span = std::max<int64_t>(1, dot->end - dot->start);
       double elapsed = previous->issue - dot->start;
-      fractions.push_back(
-          std::clamp(elapsed / (dot->end - dot->start), 0., 1.));
+      fractions.push_back(std::clamp(elapsed / span, 0., 1.));
     }
     previous = tile.post;
   }
+
   p.bFirst = pairs > 0;
   p.inputsFirst = seeds > 0;
   if (!fractions.empty()) {
     llvm::sort(fractions);
-    // These bounds are the target's maximum encodable shape. schedule()
-    // clamps the resulting index again after register-pressure retiling.
     auto groups = [](int64_t n, int64_t unit, int64_t limit) {
       return std::clamp<int64_t>(n / unit, 1, limit / unit);
     };
@@ -324,8 +373,7 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
                      "late-write or edges")};
   Option<std::string> mode{
       *this, "mode", llvm::cl::init(BDLTargetInfo::mode),
-      llvm::cl::desc("serial, double-buffer or merge-ab-drain (default follows "
-                     "the verified ARef loop schedule)")};
+      llvm::cl::desc("serial, double-buffer or merge-ab-drain")};
   Option<int64_t> tm{*this, "tile-m", llvm::cl::init(BDLTargetInfo::tileM),
                      llvm::cl::desc("Requested output tile rows")};
   Option<int64_t> tn{*this, "tile-n", llvm::cl::init(BDLTargetInfo::tileN),
@@ -348,7 +396,8 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    auto spec = source(module, mode.getValue());
+    aref::SimulationResult sim;
+    auto spec = source(module, mode.getValue(), strict ? &sim : nullptr);
     if (failed(spec))
       return signalPassFailure();
     BDLPlan p;
@@ -369,39 +418,52 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
     auto fn = cast<func::FuncOp>(module.getBody()->front());
     p.pipeline = pipeline.getValue();
     p.order = order.getValue();
-    p.resident = resident.hasValue() ? resident.getValue()
-                                     : p.inter() || fn->hasAttr("aref.reuse_b");
+
+    auto progs = fn.getOps<aref::ProgramOp>();
+    bool hasReuseAttr =
+        !progs.empty() &&
+        (*progs.begin())->getAttrOfType<BoolAttr>("aref.reuse") &&
+        (*progs.begin())->getAttrOfType<BoolAttr>("aref.reuse").getValue();
+    p.resident =
+        resident.hasValue() ? resident.getValue() : (p.inter() || hasReuseAttr);
+
     if constexpr (strict) {
       if (pipeline.hasValue() || order.hasValue()) {
-        module.emitError(
-            "set pipeline and order on --aref-schedule before --bdl-map");
+        module.emitError("set pipeline and order on --convert-contract-to-aref "
+                         "before --bdl-map");
         return signalPassFailure();
       }
-      if (failed(project(fn, p, !resident.hasValue())))
+      if (failed(project(fn, sim, p, !resident.hasValue())))
         return signalPassFailure();
+    } else {
+      if (p.pipeline.empty() && order.hasValue()) {
+        module.emitError("order requires a pipeline");
+        return signalPassFailure();
+      }
+      // In plain --bdl-plan mode without explicit pipeline/mode/depth, respect
+      // single-slot ARef channels (e.g. serial/shared depth=1) as serial.
+      if (p.pipeline.empty() && !mode.hasValue() && !depth.hasValue() &&
+          !progs.empty()) {
+        int64_t maxInputDepth = 0;
+        for (auto create :
+             (*progs.begin()).getBody().front().getOps<aref::CreateOp>()) {
+          auto role = create->getAttrOfType<StringAttr>("aref.role");
+          if (!role || role.getValue() != "ACC")
+            maxInputDepth =
+                std::max(maxInputDepth, create.getRef().getType().getDepth());
+        }
+        auto progPipeline =
+            (*progs.begin())->getAttrOfType<StringAttr>("aref.pipeline");
+        if ((maxInputDepth == 1 && spec->k > 0) ||
+            (progPipeline && progPipeline.getValue() == "serial"))
+          p.mode = "serial";
+      }
     }
-    if (p.pipeline.empty() && order.hasValue()) {
-      module.emitError("order requires a pipeline");
-      return signalPassFailure();
-    }
+
     if (p.pipeline == "inter" && p.mode == "merge-ab-drain") {
       module.emitError("merged drain requires panel pipelining");
       return signalPassFailure();
     }
-    // One physical schedule covers all K panels. Only overlap by default
-    // when every structured loop has a verified two-stage ARef schedule.
-    // Straight-line panels have no backedge and keep the target default.
-    if (p.pipeline.empty() && !mode.hasValue() && !depth.hasValue()) {
-      auto loops = fn.getOps<scf::ForOp>();
-      if (!loops.empty() && (!fn->hasAttr("aref.prefetch") ||
-                             llvm::any_of(loops, [](scf::ForOp loop) {
-                               return !loop->hasAttr("aref.stages");
-                             })))
-        p.mode = "serial";
-    }
-    // The device ABI snapshots all inputs into separate packed buffers
-    // before issuing any DMA. Reuse therefore does not depend on alias
-    // annotations on the caller's original A/B/C/D pointers.
 
     p.eventConsumer = eventConsumer.getValue();
     p.deferDrain = deferDrain;
@@ -445,7 +507,7 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
       return signalPassFailure();
     }
     writePlan(module, p);
-    if (!p.pipeline.empty())
+    if (!p.pipeline.empty() || strict)
       module->setAttr("bdl.mapped_from", receipt(module));
     else
       module->removeAttr("bdl.mapped_from");

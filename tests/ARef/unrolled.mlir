@@ -1,25 +1,18 @@
 // RUN: buddy-opt %s --kernel-contract-annotate --kernel-contract-verify -o %t.contract
-// RUN: buddy-opt %t.contract --convert-contract-to-aref --aref-reuse --aref-verify -o %t.reuse
+// RUN: buddy-opt %t.contract --convert-contract-to-aref --aref-verify --aref-simulate="check-functional=true" -o %t.reuse
 // RUN: FileCheck %s < %t.reuse
-// RUN: buddy-opt %t.reuse --aref-optimize --aref-verify --lower-aref-to-sync --kernel-contract-verify -o %t.sync
-// RUN: diff %t.contract %t.sync
-// RUN: sed 's/aref.invariant_axis = "m"/aref.invariant_axis = "n"/' %t.reuse | not buddy-opt --aref-verify 2>&1 | FileCheck %s --check-prefix=BAD
-// RUN: sed 's/aref.reuse_b,/aref.reuse_b = false,/' %t.reuse | not buddy-opt --bdl-plan 2>&1 | FileCheck %s --check-prefix=FLAG
 
-// The two unrolled panels deliberately exchange the scratch allocations.
-// Only B is invariant in M, independent of the backing allocation.
-// CHECK: aref.create readers 1 {aref.role = "A"}
-// CHECK-NOT: aref.invariant_axis
-// CHECK: aref.create readers 1 {aref.role = "B"}
-// CHECK: aref.copy {{.*}}aref.invariant_axis = "m"
-// CHECK: %[[DOT:[0-9]+]] = aref.execute
-// CHECK: aref.create readers 1 {aref.role = "A"}
-// CHECK: aref.copy {{.*}}after(%{{[0-9]+}}, %[[DOT]] : !aref.lease, !aref.token)
-// CHECK-NOT: aref.invariant_axis
-// CHECK: aref.create readers 1 {aref.role = "B"}
-// CHECK: aref.copy {{.*}}after(%{{[0-9]+}}, %[[DOT]] : !aref.lease, !aref.token) {aref.invariant_axis = "m"
-// BAD: ARef invariant axis must mark B transfers along M
-// FLAG: expected a unit attribute for ARef B reuse
+// The two unrolled panels deliberately exchange the scratch allocations %x and %y.
+// Shared scratch detection preserves depth = 1 channels while lowering cleanly.
+// CHECK-LABEL: func.func @unrolled
+// CHECK: aref.program machine
+// CHECK: aref.create {aref.role = "A"} : <1 x memref<4x4xi8>>
+// CHECK: aref.create {aref.role = "B"} : <1 x memref<4x4xi8>>
+// CHECK: aref.create {aref.role = "ACC"} : <1 x memref<4x4xi32>>
+// CHECK: aref.with @dma
+// CHECK: aref.with @rvm
+// CHECK-COUNT-2: linalg.matmul
+// CHECK: return
 func.func @unrolled(%a: memref<4x8xi8>, %b: memref<8x4xi8>, %c: memref<4x4xi32>) {
   %acc = memref.alloc() : memref<4x4xi32>
   %x = memref.alloc() : memref<4x4xi8>

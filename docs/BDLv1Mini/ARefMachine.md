@@ -1,10 +1,10 @@
-# ARef 理想机器与任务调度
+# ARef 严格顺序抽象机器与多发射口模拟
 
-ARef 用一个任务图表达迭代内和迭代间的并行。每种资源都有独立的发射口。一个端口等待输入时，其他端口仍可推进。调度单位是 `aref.copy`、`aref.execute` 及其完成依赖、通道状态和显式等待。普通标量指令、地址计算、指令编码、物理队列握手和硬件栅栏都留给下游处理。本文所有时间和利用率均为**离线模型估算**。
+ARef V3 的抽象机器完全采用**严格按序发射（strictly in-order）**模型，取消动态乱序窗口（`out_of_order`、`issue_policy`、`window_size`）。每个发射口对应一条显式指令流（`aref.with @dma`、`aref.with @rvm`、`aref.with @rvv` 及多端口下的 `@dma[i]`）和一条按序 FIFO。一条流的队首等待输入或显式 `aref.wait` 时，仅阻塞该发射口自身，其他发射口仍可并发推进；而编译期的静态列表调度器负责在生成每条流的指令序时重排无依赖任务，消除不必要的队首阻塞（Head-of-Line Blocking）。本文所有时间和利用率均为**离线模型估算**。
 
 ## 比较四种策略
 
-从仓库根目录运行以下命令。示例将 65×19×257 的 GEMM + ReLU 沿 K 切为 128、128、1。调度时再分成三个输出块，每个输出块有自己的累加链。
+从仓库根目录运行以下命令。示例将 65×19×257 的 GEMM + ReLU 沿 K 切为 128、128、1。调度时分成三个输出块，每个输出块有独立的累加链。
 
 ```bash
 opt=build/bin/buddy-opt
@@ -12,18 +12,17 @@ out=build/aref-machine
 machine=examples/BDLv1Mini/machines/ideal.json
 mkdir -p "$out"
 "$opt" examples/BDLv1Mini/gemm/relu.mlir --aref-tile-gemm=panel-k=128 \
-  --kernel-contract-annotate --convert-contract-to-aref --aref-combine \
-  --aref-verify -o "$out/input.mlir"
+  --kernel-contract-annotate --kernel-contract-verify -o "$out/contract.mlir"
 for pipeline in serial intra inter both; do
-  "$opt" "$out/input.mlir" \
-    "--aref-schedule=pipeline=$pipeline depth=2 window=4 machine=$machine" \
-    --aref-schedule-verify -o "$out/$pipeline.mlir"
-  "$opt" "$out/$pipeline.mlir" --aref-simulate -o /dev/null \
-    2>"$out/$pipeline.json"
+  "$opt" "$out/contract.mlir" \
+    "--convert-contract-to-aref=panel-k=128 pipeline=$pipeline depth=2 window=4 machine=$machine" \
+    --aref-verify -o "$out/$pipeline.mlir"
+  "$opt" "$out/$pipeline.mlir" --aref-simulate="check-functional=true" \
+    --aref-print-schedule -o /dev/null 2>"$out/$pipeline.json"
 done
 ```
 
-`--aref-print-schedule` 和 `--aref-simulate` 都重建并回放已调度图，把完整 JSON 写到标准错误。单函数模块得到一个对象，多函数模块得到一个数组。以下命令能检查发生在同一个发射时刻的状态变化。
+`--aref-print-schedule`（或 `--aref-simulate="print=true"`）使用独立的多发射口顺序解释器逐条执行 `aref.program` 中的指令流，绝不在模拟期重排指令，并把完整 JSON 写到标准错误。附加 `check-functional=true` 时还会实际执行张量载荷并逐元素跟踪在途读写竞态。以下命令能检查状态变化与各策略指标。
 
 ```bash
 python3 - <<'PY'
@@ -55,14 +54,14 @@ PY
 
 | 策略 | 模型周期 | 搬运单元忙碌率 | 矩阵单元忙碌率 | 向量单元忙碌率 |
 | --- | ---: | ---: | ---: | ---: |
-| `serial` | 2178 | 63.7% | 29.0% | 7.3% |
+| `serial` | 2130 | 65.1% | 29.7% | 7.4% |
 | `intra` | 1790 | 73.7% | 35.3% | 8.8% |
-| `inter` | 1555 | 65.2% | 40.3% | 10.0% |
+| `inter` | 1479 | 68.5% | 42.4% | 10.5% |
 | `both` | 1374 | 72.6% | 45.6% | 11.4% |
 
-## 从 SSA 到统一任务图
+## 从 Contract 到分流顺序程序
 
-[建图器](../../midend/lib/Conversion/ConvertContractToARef/ARefGraph.cpp) 按 ARef 的 SSA 依赖和静态循环实例化节点。对已证明可分块的 GEMM，把一次逻辑任务细化到有效的 M、N、K 切片。每个乘加都依赖自己的两份输入和同一输出块的上一轮累加，ReLU 和写回依赖最终结果。共享 scratch 的显式循环回边仍然生效。实际并行度可能小于所选深度。
+[转换与列表调度器](../../midend/lib/Conversion/ConvertContractToARef/ConvertContractToARef.cpp) 对已证明可分块的 GEMM 细化有效的 M、N、K 切片，构建任务与四态通道依赖图，并在编译期按各资源的单元可用时刻执行静态列表调度，生成每个 `(engine, issuer)` 的严格顺序指令流。每个乘加都依赖自己的两份输入和同一输出块的上一轮累加，ReLU 和写回通过 `modify.enter` / `get.enter` 衔接最终结果。共享 scratch 的深度 1 约束仍然保留。
 
 默认 `order=nm` 先固定 N 再沿 M 遍历，`reuse=true` 允许同一窗口组内的输出块共享一份 B 面板。换成 `order=mn` 可沿 N 共享 A。共享组在条带边界结束，其他活跃输出无需统一排空。滚动窗口中第 `i + window` 块等待第 `i` 块的结果写回。配对的 A/B 通道若只有一个分量可共享，建图时拆成私有和共享两部分，读任务同时获得两份权限。非 GEMM 图保留原有任务粒度及依赖。
 
@@ -76,53 +75,55 @@ PY
 | --- | --- | --- | --- |
 | `put.enter` | `reserve` | 槽为 Empty，上一代全部归还 | Producing |
 | `put.exit` | `publish` | 本代写任务全部完成 | Full |
-| `get.enter` | `acquire` | Full 或 Consuming，读者身份尚未使用 | Consuming |
+| `modify.enter` | `modify_enter` | 独占单读者槽为匹配代际的 Full | Producing（代际原地升级） |
+| `modify.exit` | `publish` | 本代原地更新任务全部完成 | Full |
+| `get.enter` | `acquire` | Full 或 Consuming，仍有剩余读者名额 | Consuming |
 | `get.exit` | `release` | 对应读者的读取全部完成 | 最后一名归还后为 Empty，否则仍为 Consuming |
 
-预留与发布之间可以发射独立任务。即使暂时没有活跃读者，只要还有读者未归还，槽就保持 Consuming。上述示例的 `both` 模式下，第一个 B 面板只搬运一次。三个输出块分别归还，观察到的 `remaining` 依次为 2、1、0。最后一次归还后才能复用该槽。状态变化和 `await` 是零耗时的图节点。它们可在一次完成通知后连续生效，使用 `sequence` 确定同一时刻的先后关系。
+预留与发布之间可以向同流或他流继续派发任务。即使暂时没有活跃读者，只要还有读者未归还，槽就保持 Consuming。上述示例的 `both` 模式下，第一个 B 面板只搬运一次。三个输出块分别归还，观察到的 `remaining` 依次为 2、1、0。最后一次归还后才能复用该槽。状态变化和 `wait` 是零耗时的控制节点。它们可在一次完成通知后连续生效，使用 `sequence` 确定同一时刻的先后关系。
 
-## 机器 JSON 与发射算法
+## 机器 JSON 与严格顺序发射模型
 
-[默认配置](../../examples/BDLv1Mini/machines/ideal.json) 的 `resources` 是按资源名索引的对象。可以只覆盖一部分字段。例如用以下文件把搬运端改为双单元、两个独立发射口，每个发射口顺序执行。对比乱序策略时改变 `issue_policy` 和 `window_size` 即可。
+[默认配置](../../examples/BDLv1Mini/machines/ideal.json) 的 `engines` 将符号引擎名（`@dma`、`@rvm`、`@rvv`）绑定到 `resources` 中的资源条目。旧版乱序字段 `issue_policy` 与 `window_size` 已彻底移除，传入时会报错拒绝。例如用以下文件把搬运端改为双单元、两个独立顺序发射口：
 
 ```json
 {
+  "engines": {
+    "dma": "copy",
+    "rvm": "matrix",
+    "rvv": "vector"
+  },
   "resources": {
     "copy": {
       "num_units": 2,
-      "num_issuers": 2,
-      "issue_policy": "in_order",
-      "window_size": 1
+      "num_issuers": 2
     }
   }
 }
 ```
 
-| 字段 | 调度含义 |
+| 字段 | 调度与模拟含义 |
 | --- | --- |
 | `num_units` | 该资源的执行单元数量，由该资源所有发射口共享 |
-| `num_issuers` | 独立发射口数量，每个端口有自己的队列 |
-| `issue_width` | 每个端口每个时刻分别可接纳、发射的任务数上限 |
-| `queue_depth` | 每个端口尚未发射的排队任务上限 |
-| `max_inflight` | 每个端口排队和执行中的任务总数上限 |
-| `issue_policy` | `in_order` 只检查队首，`out_of_order` 在窗口内选择最早就绪的任务 |
-| `window_size` | 每次选择时最多检查的队首任务数，独立于输出块 `window` |
+| `num_issuers` | 独立顺序发射口数量，每个端口有自己的指令流 PC 和按序 FIFO |
+| `issue_width` | 每个端口每个时刻最多可接纳进 FIFO、以及从队首顺序发射的任务数 |
+| `queue_depth` | 每个端口尚未发射到执行单元的 FIFO 排队上限 |
+| `max_inflight` | 每个端口排队中和执行中的任务总数上限 |
 | `latency` | 基础完成延迟 |
 | `initiation_interval` | 同一执行单元两次启动的最小间隔 |
 | `rate` | 每个单元每个时刻能处理的工作量，0 表示固定延迟和间隔 |
 
 GEMM 的 `work` 分别按搬运字节数、整数乘加次数、向量元素数计算，包含初始化和写回的有效区域。令 `d = ceil(work / rate)`，当 `rate=0` 时取 `d=0`。任务执行时长为 `latency + d`，单元再次可启动的间隔为 `max(initiation_interval, d)`。例如固定延迟 8、启动间隔 2 的单元可在 0、2、4、6 启动四个任务，并在 8、10、12、14 完成。
 
-[调度器](../../midend/lib/Conversion/ConvertContractToARef/ARefMachine.cpp) 只读取任务图和资源参数。
+[静态列表调度器](../../midend/lib/Conversion/ConvertContractToARef/ARefMachine.cpp) 与 [独立顺序模拟器](../../midend/lib/Conversion/ConvertContractToARef/ARefSimulator.cpp) 职责严格分离：
 
-1. 用拓扑排序检测依赖环，反向计算每个节点到出口的最长延迟。每次从所有拓扑就绪节点中选择剩余路径最长者，同分时按节点编号升序。将得到的顺序投影到每种资源的独立任务流。
-2. 先处理当前时刻的所有完成通知，回收在途额度，执行就绪的状态回调。然后按各端口的剩余容量接纳任务。接纳时间 `dispatch` 可早于输入就绪。
-3. 每个端口按顺序或乱序规则选择依赖已完成的任务。发射时选取最早空闲的单元，`issue = start`，在 `end` 产生完成通知。若任务被阻塞，时间推进到下一次可接纳、发射或完成的时刻。
-4. 独立回放检查依赖、发射顺序、队列、窗口、启动间隔、代际、归还和退出状态。调度器采用确定性启发式策略，无法保证全局最短时间。
+1. **编译期静态列表调度（`--convert-contract-to-aref`）**：反向计算关键路径长度；在仿真时钟上仅当目标资源有空闲单元时，从拓扑就绪且通道门控满足的候选中挑选优先级最高的任务，提交到对应 `(engine, issuer)` 流，避免过早把低优先级任务锁入顺序流。
+2. **独立多流顺序模拟（`--aref-simulate` / `--aref-print-schedule`）**：每个 `(engine, issuer)` 维护独立 PC 与 FIFO。先回收当前时刻完成的任务并触发 `put.exit`/`modify.exit`/`get.exit` 回调，再按剩余 `queue_depth` 与 `max_inflight` 推进各流 PC。遇到未满足的 `put.enter`/`modify.enter`/`get.enter`/`wait` 时仅阻塞当前流 PC；FIFO 发射严格只看队首（Head-of-Line），绝不跳过未就绪的队首任务。
+3. **独立代价覆盖**：机器参数完整内嵌于 `aref.program machine(...)` 属性中，删除外部 JSON 或 Contract 属性后仍可独立重放。也可通过 `--aref-simulate="machine=..."` 或 `--aref-print-schedule="machine=..."` 在兼容流拓扑的前提下覆盖延迟、速率、队列深度或在途上限，直接观察同一份顺序流在不同硬件参数下的反压与阻塞。
 
 ## 报告与指标
 
-`aref.schedule` 属性保存版本、资源配置快照、选项、各资源发射序列前缀和全图摘要。修改源图或调度属性后，`--aref-schedule-verify` 重新计算并检查一致性。完整时间线按需输出，修改原始 JSON 文件不会改变已经序列化的排程。
+完整时间线按需由 `--aref-print-schedule` 输出，无需依赖额外的调度回执属性；手动调整 `aref.with` 流内的指令顺序会真实改变模拟器的发射时刻与总周期。
 
 - `tasks` 按全局 `id` 索引，包含状态节点和等待。按 `sequence` 排序得到发射顺序。每个 `deps` 条目都指向必须先完成的任务，乘加的 `input_a`、`input_b` 指向真实搬运任务，允许多个乘加指向同一个搬运。缺省引用为 -1。`m`、`n`、`panel` 为块编号，`k` 为元素偏移，`rows`、`cols`、`width` 为有效尺寸。
 - `states` 按发射顺序记录每次状态转换后的值及 `time`。每个事件的 `id` 可直接索引 `tasks`。资源任务中的 `source` 对应原始任务序号，读权限事件中的 `source` 是配对的读者身份。
@@ -133,6 +134,6 @@ GEMM 的 `work` 分别按搬运字节数、整数乘加次数、向量元素数�
 
 ## 边界与回归
 
-静态 GEMM 按有限范围建图。每批的输出块数乘以 K 面板数最多为 16,384。超长 K 也可分批，每批末尾等待全部任务完成。跨批次只传递已完成的逻辑结果，不重叠执行，不共享在途槽。报告为每批标注 `chunk`，把编号和时间平移到全局范围，利用率按批次时长加权。批次内建图有节点数和静态循环展开上限。完整 JSON 的空间与任务量成正比，批量编译时可只运行校验。
+静态列表调度在常规规模下直接展开各发射口指令流；当输出块与 K 面板乘积超过 2,048 时，自动切换为结构化的外层 Tile / 内层 K `scf.for` 顺序循环表示，保持静态 MLIR 体积紧凑，同时支持任意长 K 归约（例如 122,880 个面板）和超大网格的协议校验与 BDL 规划。
 
-[独立机器测试](../../tests/ARef/machine.cpp) 手工核对顺序及乱序发射、资源冲突、反压和多读者代际。[建图测试](../../tests/ARef/graph.py) 检查跨块复用、累加依赖和滚动窗口。[数值回放器](../../examples/BDLv1Mini/tools/aref_replay.py) 按发射序列重放面板搬运、乘加、ReLU 和写回，对照独立参考结果。改变任务交错不会改变同一输出元素的 K 顺序或 INT32 回绕语义。
+[独立机器测试](../../tests/ARef/machine.cpp) 手工核对严格顺序队首阻塞、静态列表重排、多发射口并行、FIFO/在途反压以及包含 `modify_enter` 的四态代际流转。[建图测试](../../tests/ARef/graph.py) 检查跨块复用、累加依赖和滚动窗口。[数值回放器](../../examples/BDLv1Mini/tools/aref_replay.py) 按发射序列重放面板搬运、乘加、ReLU 和写回，对照独立参考结果。改变任务交错不会改变同一输出元素的 K 顺序或 INT32 回绕语义。

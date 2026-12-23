@@ -93,7 +93,7 @@ def run_case(item):
     }
     with tempfile.TemporaryDirectory(prefix="bdl-case-") as tmp:
         pipeline = bdl.Pipeline(tmp, args.build, args.llvm)
-        pipeline.optimize(text, 256)
+        pipeline.optimize(text, 256, emit_default_aref=not args.pipelines)
         result["source_sha256"] = bdl.digest(pipeline.out / "kernel.input.mlir")
         if pipeline.grid_origin != layout.startswith("grid"):
             raise ValueError(f"{label} unexpected grid recognition")
@@ -147,7 +147,6 @@ def run_case(item):
                 seed,
                 [0, 1],
                 run_host,
-                run_host and (args.check_passes or layout == "panels"),
                 ideal=ideal,
             )
             if first:
@@ -188,7 +187,7 @@ def run_case(item):
             data["artifacts"] = {
                 name: bdl.digest(pipeline.out / name)
                 for name in (
-                    *(("kernel.scheduled.mlir",) if args.pipelines else ()),
+                    "kernel.aref.mlir",
                     "plan.json",
                     "kernel.bdl.mlir",
                     "kernel.c",
@@ -232,11 +231,6 @@ def main():
         help="exercise the full acceptance matrix",
     )
     parser.add_argument(
-        "--check-passes",
-        action="store_true",
-        help="host-check each optimization separately",
-    )
-    parser.add_argument(
         "--check-c",
         action="store_true",
         help="execute emitted C with an emulated HAL",
@@ -265,8 +259,6 @@ def main():
     args = parser.parse_args()
     if args.check_bin and not args.reference:
         parser.error("--check-bin requires --reference")
-    if args.check_passes and args.no_host:
-        parser.error("--check-passes requires host execution")
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     out = args.out.resolve()
@@ -305,7 +297,6 @@ def summarize(args, results):
             if "device" in p
         ),
         "full": args.full,
-        "check_passes": args.check_passes,
         "cases": len(results),
         "programs": len(programs),
         "simulations": sum(len(p["simulation"]) for p in programs),

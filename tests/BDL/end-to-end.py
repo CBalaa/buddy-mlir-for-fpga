@@ -50,11 +50,8 @@ def report(out):
         "tile",
         "contract",
         "aref",
-        "optimized",
         "planned",
         "bdl",
-        "aref.sync",
-        "optimized.sync",
     ):
         assert f"kernel.{name}.mlir" in data["artifacts"]
     assert {"kernel.c", "plan.json"} <= data["artifacts"].keys()
@@ -77,7 +74,7 @@ def report(out):
 with tempfile.TemporaryDirectory(prefix="buddy-e2e-") as tmp:
     root = Path(tmp)
     out = root / "out"
-    run("bdl.py", out, EX / "gemm/relu.mlir", "--check-c", "--check-passes")
+    run("bdl.py", out, EX / "gemm/relu.mlir", "--check-c")
     result = report(out)
     assert result["generated_c"] == {
         "guards": True,
@@ -87,13 +84,7 @@ with tempfile.TemporaryDirectory(prefix="buddy-e2e-") as tmp:
     assert result["host"].keys() == {
         "input",
         "tile",
-        "aref",
-        "optimized",
-        "canonicalize",
-        "combine",
-        "reuse",
-        "lifetime",
-        "schedule",
+        "contract",
     }
     assert result["simulations_by_queue_limit"].keys() == {"0", "1"}
     assert (
@@ -113,7 +104,12 @@ with tempfile.TemporaryDirectory(prefix="buddy-e2e-") as tmp:
         assert result["options"][key] is None
         assert result["plan"][field] == default
     assert result["simulations_by_queue_limit"]["1"]["backpressure"] > 0
-    assert 'aref.role = "AB"' in (out / "kernel.optimized.mlir").read_text()
+    aref_text = (out / "kernel.aref.mlir").read_text()
+    assert (
+        "aref.with @dma" in aref_text
+        and "aref.with @rvm" in aref_text
+        and "aref.with @rvv" in aref_text
+    )
     assert "bdl.rvv.relu" in (out / "kernel.bdl.mlir").read_text()
 
     run(
@@ -148,19 +144,26 @@ with tempfile.TemporaryDirectory(prefix="buddy-e2e-") as tmp:
         error="raw and packed buffers exceed 254 MiB",
     )
     assert result == report(out)
-    keep = out / "kernel.lifetime.sync.mlir"
+    keep = out / "local.notes.mlir"
     keep.write_text("local edit")
-    run("bdl.py", out, EX / "gemm/panels.mlir", "--passes", "none", "--no-host")
-    serial = report(out)
-    assert serial["host"] == {} and serial["plan"]["mode"] == "serial"
-    assert keep.read_text() == "local edit"
-    assert not (out / "kernel.schedule.sync.mlir").exists()
     run(
         "bdl.py",
         out,
         EX / "gemm/panels.mlir",
-        "--passes",
-        "combine,schedule",
+        "--pipeline",
+        "serial",
+        "--no-host",
+    )
+    serial = report(out)
+    assert serial["host"] == {} and serial["plan"]["mode"] == "serial"
+    assert keep.read_text() == "local edit"
+    assert (out / "ideal_schedule.json").exists()
+    run(
+        "bdl.py",
+        out,
+        EX / "gemm/panels.mlir",
+        "--pipeline",
+        "both",
         "--no-host",
         "--queue-limits",
         "3",
@@ -171,7 +174,7 @@ with tempfile.TemporaryDirectory(prefix="buddy-e2e-") as tmp:
     assert scheduled["simulations_by_queue_limit"].keys() == {"3"}
 
     # An existing direct Contract keeps its producer and non-power-of-two
-    # ABI alignment through panelization and ARef round trips.
+    # ABI alignment through panelization and ARef lowering.
     direct = root / "direct.mlir"
     raw = (
         (EX / "gemm/gemm.mlir")
@@ -189,8 +192,9 @@ with tempfile.TemporaryDirectory(prefix="buddy-e2e-") as tmp:
     direct.write_text(contract.replace("buddy-neutral", "direct-test"))
     run("bdl.py", out, direct, "--panel-k", "67")
     verified = report(out)
-    assert len(verified["host"]) == 4
+    assert len(verified["host"]) == 3
     assert all(item["alignment"] == 96 for item in verified["host"].values())
+    assert not (out / "ideal_schedule.json").exists()
     assert (
         'contract.producer = "direct-test"'
         in (out / "kernel.contract.mlir").read_text()
@@ -264,7 +268,7 @@ with tempfile.TemporaryDirectory(prefix="buddy-e2e-") as tmp:
     )
     empty = report(out)
     assert empty["plan"]["resources"]["packed_bytes"] == 0
-    assert empty["generated_c"]["matched"] == 0 and len(empty["host"]) == 4
+    assert empty["generated_c"]["matched"] == 0 and len(empty["host"]) == 3
 
     run(
         "sweep.py",

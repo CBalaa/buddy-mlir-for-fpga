@@ -1,4 +1,4 @@
-// RUN: buddy-opt %S/../../examples/BDLv1Mini/gemm/panels.mlir --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-optimize -o %t.aref
+// RUN: buddy-opt %S/../../examples/BDLv1Mini/gemm/panels.mlir --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-verify -o %t.aref
 // RUN: buddy-opt %t.aref --bdl-plan='tile-m=16 tile-n=16 tile-k=32' --bdl-emit --bdl-verify -o %t.bdl
 // RUN: FileCheck %s --check-prefix=ABI < %t.bdl
 // RUN: sed 's/k = 768 : i64/k = 3932160 : i64/;s/repeat.begin <count = 11>/repeat.begin <count = 61439>/;s/panel = 23/panel = 122879/g' %t.bdl | buddy-opt --bdl-verify --bdl-print-plan -o /dev/null 2> %t.json
@@ -8,7 +8,7 @@
 // RUN: sed 's/m = 32 : i64/m = 4096 : i64/;s/n = 32 : i64/n = 8192 : i64/' %t.bdl | not buddy-translate --bdl-to-c 2>&1 | FileCheck %s --check-prefix=DDR
 // RUN: sed 's/k = 768 : i64/k = 9223372036854775807 : i64/' %t.bdl | not buddy-opt --bdl-verify 2>&1 | FileCheck %s --check-prefix=OVERFLOW
 // RUN: sed '/bdl.program/s/} {/} attributes {unknown_field} {/' %t.bdl | not buddy-translate --bdl-to-c 2>&1 | FileCheck %s --check-prefix=SCHEMA
-// RUN: sed 's/32x512/49x512/g;s/32x32/49x32/g' %S/../../examples/BDLv1Mini/gemm/gemm.mlir | buddy-opt --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-optimize -o %t.reuse
+// RUN: sed 's/32x512/49x512/g;s/32x32/49x32/g' %S/../../examples/BDLv1Mini/gemm/gemm.mlir | buddy-opt --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-verify -o %t.reuse
 // RUN: buddy-opt %t.reuse --bdl-plan='tile-m=64 tile-n=64' --bdl-emit --bdl-verify | FileCheck %s --check-prefix=AUTO
 // RUN: buddy-opt %t.reuse --bdl-plan='tile-m=64 tile-n=64 resident=false' --bdl-emit --bdl-verify | FileCheck %s --check-prefix=OFF
 

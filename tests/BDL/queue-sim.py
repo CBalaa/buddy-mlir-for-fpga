@@ -1,6 +1,6 @@
-# RUN: buddy-opt %S/../../examples/BDLv1Mini/gemm/relu.mlir --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-optimize --bdl-plan="mode=double-buffer resident=true" --bdl-emit --bdl-verify --bdl-print-plan -o /dev/null 2> %t.json
+# RUN: buddy-opt %S/../../examples/BDLv1Mini/gemm/relu.mlir --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-verify --bdl-plan="mode=double-buffer resident=true" --bdl-emit --bdl-verify --bdl-print-plan -o /dev/null 2> %t.json
 # RUN: sed 's/768/2304/g' %S/../../examples/BDLv1Mini/gemm/panels.mlir \
-# RUN:   | buddy-opt --aref-tile-gemm --kernel-contract-annotate --convert-contract-to-aref --aref-optimize --bdl-plan="mode=merge-ab-drain" --bdl-emit --bdl-verify --bdl-print-plan -o /dev/null 2> %t.long.json
+# RUN:   | buddy-opt --aref-tile-gemm --kernel-contract-annotate --convert-contract-to-aref --aref-verify --bdl-plan="mode=merge-ab-drain" --bdl-emit --bdl-verify --bdl-print-plan -o /dev/null 2> %t.long.json
 # RUN: %PYTHON %s %t.json %t.long.json
 #
 # Licensed under the Apache License, Version 2.0. See LICENSE for details.

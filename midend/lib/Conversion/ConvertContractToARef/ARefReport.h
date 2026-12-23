@@ -15,8 +15,6 @@
 
 namespace buddy::aref {
 
-// Materialize the trace only for an explicitly requested diagnostic. Chunks
-// execute in series and each has an independent logical slot namespace.
 class ScheduleReport {
   using Object = llvm::json::Object;
   using Array = llvm::json::Array;
@@ -34,8 +32,6 @@ class ScheduleReport {
   }
 
 public:
-  // Accept schedules after replay verification. All local IDs (other than
-  // source, which identifies an IR operation or lease) become global IDs.
   bool add(const Graph &graph, const Schedule &schedule) {
     constexpr int64_t limit = std::numeric_limits<int64_t>::max();
     if (schedule.makespan > limit - makespan)
@@ -50,37 +46,44 @@ public:
       Array deps;
       for (int64_t dep : n.deps)
         deps.push_back(global(dep));
-      tasks.push_back(Object{{"id", global(i)},
-                             {"chunk", chunk},
-                             {"kind", n.kind},
-                             {"resource", n.resource},
-                             {"buffer", n.buffer},
-                             {"source", n.source},
-                             {"m", n.m},
-                             {"n", n.n},
-                             {"panel", n.panel},
-                             {"k", n.k},
-                             {"rows", n.rows},
-                             {"cols", n.cols},
-                             {"width", n.width},
-                             {"work", n.work},
-                             {"generation", n.generation},
-                             {"readers", n.readers},
-                             {"deps", std::move(deps)},
-                             {"input_a", global(n.inputA)},
-                             {"input_b", global(n.inputB)},
-                             {"issuer", p.issuer},
-                             {"unit", p.unit},
-                             {"dispatch", makespan + p.dispatch},
-                             {"issue", makespan + p.issue},
-                             {"start", makespan + p.start},
-                             {"end", makespan + p.end},
-                             {"sequence", global(p.sequence)}});
+      Object item{{"id", global(i)},
+                  {"chunk", chunk},
+                  {"kind", n.kind},
+                  {"resource", n.resource},
+                  {"engine", n.engine},
+                  {"buffer", n.buffer},
+                  {"slot", n.slot},
+                  {"pc", n.pc},
+                  {"source", n.source},
+                  {"m", n.m},
+                  {"n", n.n},
+                  {"panel", n.panel},
+                  {"k", n.k},
+                  {"rows", n.rows},
+                  {"cols", n.cols},
+                  {"width", n.width},
+                  {"work", n.work},
+                  {"generation", n.generation},
+                  {"readers", n.readers},
+                  {"deps", std::move(deps)},
+                  {"input_a", global(n.inputA)},
+                  {"input_b", global(n.inputB)},
+                  {"issuer", p.issuer},
+                  {"unit", p.unit},
+                  {"fifo_depth", p.fifoDepth},
+                  {"inflight", p.inflight},
+                  {"dispatch", makespan + p.dispatch},
+                  {"issue", makespan + p.issue},
+                  {"start", makespan + p.start},
+                  {"end", makespan + p.end},
+                  {"sequence", global(p.sequence)}};
+      if (n.fromGeneration >= 0)
+        item["from_generation"] = n.fromGeneration;
+      if (!n.waitReason.empty())
+        item["wait_reason"] = n.waitReason;
+      tasks.push_back(std::move(item));
     }
 
-    // Several changes at the same timestamp must be observed in replay
-    // order. A slot remains Consuming until every expected reader returns,
-    // including readers who have yet to acquire a lease.
     std::map<std::string, int64_t> outstanding;
     for (int64_t i : order) {
       const auto &n = graph.nodes[i];
@@ -88,7 +91,7 @@ public:
         continue;
       auto &remaining = outstanding[n.buffer];
       const char *state = "Consuming";
-      if (n.kind == "reserve") {
+      if (n.kind == "reserve" || n.kind == "modify_enter") {
         remaining = n.readers;
         state = "Producing";
       } else if (n.kind == "publish") {
@@ -98,10 +101,11 @@ public:
       }
       const auto &task = *tasks[global(i)].getAsObject();
       Object event;
-      for (const char *key :
-           {"id", "chunk", "sequence", "kind", "buffer", "generation",
-            "readers", "m", "n", "panel", "deps"})
-        event[key] = *task.get(key);
+      for (const char *key : {"id", "chunk", "sequence", "kind", "engine",
+                              "issuer", "pc", "buffer", "slot", "generation",
+                              "readers", "m", "n", "panel", "deps"})
+        if (const auto *v = task.get(key))
+          event[key] = *v;
       event["state"] = state;
       event["remaining"] = remaining;
       event["time"] = *task.get("end");

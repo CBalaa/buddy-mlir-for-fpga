@@ -1,6 +1,6 @@
 // RUN: split-file %s %t
 // RUN: buddy-opt %t/direct.mlir --kernel-contract-annotate --kernel-contract-verify | sed 's/buddy-neutral/test-frontend/g' > %t.direct
-// RUN: buddy-opt %t.direct --convert-contract-to-aref --aref-verify --lower-aref-to-sync --kernel-contract-verify | FileCheck %s --check-prefix=DIRECT
+// RUN: buddy-opt %t.direct --convert-contract-to-aref --aref-verify --aref-simulate="check-functional=true" | FileCheck %s --check-prefix=DIRECT
 // RUN: buddy-opt %t.direct --aref-tile-gemm='panel-k=3' --kernel-contract-verify -o %t.tile
 // RUN: buddy-opt %t.tile --aref-tile-gemm --kernel-contract-verify -o %t.tile2
 // RUN: diff %t.tile %t.tile2
@@ -9,7 +9,7 @@
 // RUN: buddy-opt %t/ordered.mlir --kernel-contract-annotate --kernel-contract-verify -o %t.ordered
 // RUN: not buddy-opt %t.ordered --aref-tile-gemm 2>&1 | FileCheck %s --check-prefix=ORDER
 // RUN: not buddy-opt %t.ordered --convert-contract-to-aref 2>&1 | FileCheck %s --check-prefix=ORDER
-// RUN: sed 's/linalg.matmul ins/linalg.matmul {contract.compute = {kind = "matmul", order = "mnk"}} ins/' %S/readers.mlir | not buddy-opt --bdl-plan 2>&1 | FileCheck %s --check-prefix=ORDER
+// RUN: sed 's/cast_signed>/cast_signed>, contract.compute = {kind = "matmul", order = "mnk"}/' %S/readers.mlir | not buddy-opt --bdl-plan 2>&1 | FileCheck %s --check-prefix=ORDER
 // RUN: sed 's/cast_signed/cast_unsigned/' %t/direct.mlir | not buddy-opt --aref-tile-gemm 2>&1 | FileCheck %s --check-prefix=UNSIGNED
 // RUN: sed 's/signed = true/signed = false/' %t/direct.mlir | not buddy-opt --aref-tile-gemm 2>&1 | FileCheck %s --check-prefix=COMPUTE
 // RUN: sed 's/4x8/?x8/g;s/4x3/?x3/g' %t/direct.mlir | not buddy-opt --aref-tile-gemm 2>&1 | FileCheck %s --check-prefix=DYNAMIC
@@ -28,10 +28,12 @@
 // UNUSED: unexpected allocation outside the GEMM buffers
 // WIDE: K loop requires an index induction variable
 // DIRECT: contract.producer = "test-frontend"
-// DIRECT: memref.alloc
-// DIRECT: memref.copy
+// DIRECT: aref.program machine
+// DIRECT: aref.create
+// DIRECT: aref.with @dma
+// DIRECT: aref.copy
+// DIRECT: aref.with @rvm
 // DIRECT: linalg.matmul
-// DIRECT: memref.copy
 // TAIL: contract.producer = "test-frontend"
 // TAIL: scf.for
 // TAIL: linalg.matmul

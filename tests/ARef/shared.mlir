@@ -1,19 +1,18 @@
 // RUN: buddy-opt %s --kernel-contract-annotate --kernel-contract-verify -o %t.contract
-// RUN: buddy-opt %t.contract --convert-contract-to-aref --aref-optimize --aref-verify -o %t.opt
+// RUN: buddy-opt %t.contract --convert-contract-to-aref --aref-verify --aref-simulate="check-functional=true" -o %t.opt
 // RUN: FileCheck %s < %t.opt
-// RUN: buddy-opt %t.opt --lower-aref-to-sync --kernel-contract-verify -o %t.sync
-// RUN: diff %t.contract %t.sync
 
-// Both staging allocations live across the backedge. A new logical
-// generation does not permit overwriting the same physical tile early.
+// Both staging allocations live across the backedge in the source Contract,
+// forcing single-slot (depth = 1) channels so panel 1 cannot overwrite panel 0
+// before its matmul read completes.
 // CHECK-LABEL: func.func @shared
-// CHECK-NOT: aref.prefetch
-// CHECK: scf.for {{.*}} iter_args(%[[PREV:[[:alnum:]_]+]] = %{{.*}}) -> (!aref.token)
-// CHECK: %[[WR:.*]] = aref.put.enter
-// CHECK-COUNT-2: aref.copy {{.*}} after(%[[WR]], %[[PREV]] : !aref.lease, !aref.token)
-// CHECK: %[[SUM:.*]] = aref.execute after(%[[PREV]],
-// CHECK: scf.yield %[[SUM]] : !aref.token
-// CHECK-NOT: aref.stages
+// CHECK: aref.program machine
+// CHECK: aref.create {aref.role = "A"} : <1 x memref<4x8xi8>>
+// CHECK: aref.create {aref.role = "B"} : <1 x memref<8x4xi8>>
+// CHECK: aref.create {aref.role = "ACC"} : <1 x memref<4x4xi32>>
+// CHECK: aref.with @dma
+// CHECK: aref.with @rvm
+// CHECK-COUNT-2: linalg.matmul
 // CHECK: return
 func.func @shared(%a: memref<4x16xi8>, %b: memref<16x4xi8>, %c: memref<4x4xi32>) {
   %lb = arith.constant 0 : index

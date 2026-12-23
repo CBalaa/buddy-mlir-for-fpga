@@ -1,4 +1,4 @@
-// RUN: sed 's/19/67/g' %S/../../examples/BDLv1Mini/gemm/relu.mlir | buddy-opt --aref-tile-gemm --kernel-contract-annotate --convert-contract-to-aref --aref-optimize --bdl-plan='pipeline=both order=nm resident=true' --bdl-plan-verify --bdl-emit --bdl-verify -o %t
+// RUN: sed 's/19/67/g' %S/../../examples/BDLv1Mini/gemm/relu.mlir | buddy-opt --aref-tile-gemm --kernel-contract-annotate --convert-contract-to-aref --aref-verify --bdl-plan='pipeline=both order=nm resident=true' --bdl-plan-verify --bdl-emit --bdl-verify -o %t
 // RUN: FileCheck %s --check-prefix=WAVE < %t
 // RUN: sed 's/delta = 1/delta = 3/' %t | not buddy-opt --bdl-verify 2>&1 | FileCheck %s --check-prefix=GUARD
 // RUN: sed '/bdl.tile.begin <delta = 1>/,/bdl.tile.end/d' %t | not buddy-opt --bdl-verify 2>&1 | FileCheck %s --check-prefix=NEXT

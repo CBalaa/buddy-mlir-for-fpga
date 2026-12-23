@@ -12,7 +12,7 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 tools=examples/BDLv1Mini/tools
 ref="$BDL_OFFLINE/site/assets/patch15-int16/unified-p15r102.zip"
 python3 "$tools/compare.py" --shape 64 64 768 --relu \
-  --no-reuse --no-resident --queue-limits 0 1 3 --check-c --check-passes \
+  --no-reuse --no-resident --queue-limits 0 1 3 --check-c \
   --reference "$ref" --check-bin -o build/bdlv2-compare
 ```
 
@@ -47,7 +47,7 @@ python3 "$tools/compare.py" --shape 64 64 768 --relu \
 ## 功能、编译与镜像验收
 
 ```bash
-python3 "$tools/acceptance.py" --pipelines --full --check-c --check-passes \
+python3 "$tools/acceptance.py" --pipelines --full --check-c \
   --check-bin --reference "$ref" --jobs 24 -o build/bdlv2-full
 llvm/build/bin/llvm-lit -sv -j12 build/tests/ARef build/tests/BDL \
   build/tests/KernelContract build/examples/BDLv1Mini
@@ -75,7 +75,7 @@ LIT_OPTS=-j8 ninja -C build -j16 check-buddy
 ```bash
 python3 "$tools/bdl.py" --shape 19 97 257 --relu --layout nk --initial separate \
   --pipeline both --order auto --logical-tile-m 19 --logical-tile-n 24 \
-  --panel-k 96 --logical-depth 3 --tile-window 3 --check-c --check-passes \
+  --panel-k 96 --logical-depth 3 --tile-window 3 --check-c \
   --queue-limits 0 1 3 --reference "$ref" --check-bin -o build/bdlv2-retile
 python3 "$tools/bdl.py" --shape 65 67 769 --relu --layout nk --initial separate \
   --pipeline both --order mn --mode merge-ab-drain --banks compact \
@@ -84,7 +84,7 @@ python3 "$tools/bdl.py" --shape 65 67 769 --relu --layout nk --initial separate 
 
 ## 如何解释离线模型
 
-- [理想机器](ARefMachine.md) 的发射口只处理任务、依赖、状态和等待。每个资源有独立队列。执行单元数、在途上限、顺序或乱序窗口均可配置。每批最多 16,384 个输出块与面板的组合，批次之间排空。调度采用关键路径启发式，无法保证全局最优。
+- [严格顺序抽象机器](ARefMachine.md) 的发射口全部严格按序（strictly in-order），每个发射口拥有独立指令流与按序 FIFO，执行单元数、发射口数、发射宽度与在途上限均可配置。编译期采用静态列表调度避免队首阻塞，模拟期绝不动态乱序。
 - [物理映射](Wavefront.md) 用首个调度片段的相对发射偏好构造可重复模板，检查依赖时覆盖整个源函数。物理层只有一个发射器。RVM 的 Event 等待在本地阻塞，标量确认、RVV 栅栏和 FIFO 反压可能阻塞后续发射。模型对发射、引擎服务、SPM 访问、Event 和 RVV 指令组计费，未逐条模拟标量地址计算、启动、打包或自检耗时。
 - [理想配置](../../examples/BDLv1Mini/machines/ideal.json) 和 [物理配置](../../examples/BDLv1Mini/machines/bdl.json) 的队列深度、延迟和吞吐参数均为估计值。可用 `--ideal-machine` 和 `--physical-machine` 分别替换。功能测试的 `--queue-limits` 与时序模型独立。物理记录默认最多展示 200,000 个任务及 200,000 条状态记录，计数器覆盖完整程序。
 - `efficiency = 理想周期 / 物理周期`。单元数、速率、延迟、启动间隔不可比或时间为零时该项为 `null`。有效计算或输出工作量不符时，映射分析也会标明不可比，统一驱动将其视为验证失败。重分块或更广的常驻共享可能使效率超过 1。检查 `mapping.json` 的 `losses` 可分开看填充、重复搬运和调度变化。各类阻塞可能同时发生，不能直接求和。

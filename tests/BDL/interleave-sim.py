@@ -30,7 +30,7 @@ def compile_plan(k, policy, order):
             "--aref-tile-gemm",
             "--kernel-contract-annotate",
             "--convert-contract-to-aref",
-            "--aref-optimize",
+            "--aref-verify",
             f"--bdl-plan=pipeline={policy} order={order} banks={banks} resident={str(resident).lower()}",
             "--bdl-plan-verify",
             "--bdl-emit",

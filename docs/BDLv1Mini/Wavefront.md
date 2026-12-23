@@ -9,11 +9,11 @@ out=build/bdl-wave
 mkdir -p "$out"
 build/bin/buddy-opt examples/BDLv1Mini/gemm/relu.mlir \
   --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify \
-  --convert-contract-to-aref -o "$out/kernel.aref.mlir"
+  -o "$out/kernel.contract.mlir"
 for pipeline in serial intra inter both
 do
-  build/bin/buddy-opt "$out/kernel.aref.mlir" \
-    --aref-schedule="pipeline=$pipeline order=nm" \
+  build/bin/buddy-opt "$out/kernel.contract.mlir" \
+    --convert-contract-to-aref="pipeline=$pipeline order=nm" --aref-verify \
     --bdl-map --bdl-plan-verify --bdl-emit --bdl-verify --bdl-print-plan \
     -o "$out/$pipeline.mlir" 2>"$out/$pipeline.json" || exit 1
   build/bin/buddy-translate "$out/$pipeline.mlir" --bdl-to-c \
@@ -40,7 +40,7 @@ python3 examples/BDLv1Mini/tools/inspect_plan.py "$out/both.json" --m-tile 1
 | `nm` | `n * Mt + m` | B 的全部 P 个面板 |
 | `mn` | `m * Nt + n` | A 的全部 P 个面板 |
 
-`--bdl-map` 先检查完整的 GEMM 依赖链。ARef 可以表达在面板之间额外插入的 `aref.await`，也能表达 B 搬运必须等 A 搬运完成的约束。这些依赖无法由当前周期模板保留时，映射会报错。若一条读后写依赖只保护复用的私有 A/B 暂存区，BDL 可在重新分配槽位、独立证明读取完成后解除这条存储约束。
+`--bdl-map` 先检查完整的 GEMM 依赖链。ARef 可以表达在面板之间额外插入的 `aref.wait`，也能表达 B 搬运必须等 A 搬运完成的约束。这些依赖无法由当前周期模板保留时，映射会报错。若一条读后写依赖只保护源 Contract 复用的私有 A/B 暂存区，BDL 可在重新分配槽位、独立证明读取完成后解除这条存储约束。
 
 验证后，映射器从首个逻辑调度片段提取相对顺序，生成可重复的物理模板。A/B 先后、首面板和 C 的先后采用片段中多数任务的偏好。理想机器可交错多个输出块的 K 累加链。对每对相邻块，找到上一块后处理发射时当前块正在执行的乘加。若此时处于间隙，取紧随其后的乘加起点。若整条累加链已完成，取末次乘加终点。将任务内相对进度的中位数换算为当前块物理首面板的 MMA 序号。因而单个 Tile 的发射顺序可能与理想时间线有差异。检查 JSON 中的以下字段即可定位指令变化。
 
@@ -89,7 +89,7 @@ python3 examples/BDLv1Mini/tools/inspect_plan.py "$out/both.json" --m-tile 1
 
 K 非零时，默认 32×32×256 的跨 Tile 流水有四个 4 KiB 的 C/D 槽和四个 8 KiB 的 A/B 槽，共 48 KiB。静态指令地址代表初始槽，C 翻译和功能仿真按目标坐标轮换地址。查看实际发射时请使用展开后的顺序，见[查看器](Inspect.md)。
 
-文首示例中，四种策略均发出 192 次 MMA 和 21 次同步。`serial` 与 `intra` 搬运 122,880 字节。`inter` 与 `both` 在第二、第三块复用 B 的两个面板，搬运 90,112 字节。要单独比较交错顺序的影响，可在四组 `--aref-schedule` 选项中加入 `reuse=false`，同时指定 `--bdl-map='resident=false'`，避免两层常驻策略带来的流量差异。
+文首示例中，四种策略均发出 192 次 MMA 和 21 次同步。`serial` 与 `intra` 搬运 122,880 字节。`inter` 与 `both` 在第二、第三块复用 B 的两个面板，搬运 90,112 字节。要单独比较交错顺序的影响，可在四组 `--convert-contract-to-aref` 选项中加入 `reuse=false`，同时指定 `--bdl-map='resident=false'`，避免两层常驻策略带来的流量差异。
 
 ## Event、描述符与降级
 

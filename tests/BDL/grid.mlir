@@ -1,11 +1,12 @@
 // Exercise the original frontend programs in the Kernel Contract suite.
 // RUN: cp %S/../KernelContract/Inputs/matmul128.contract.mlir %t.full
 // RUN: cp %S/../KernelContract/Inputs/kernel.contract.mlir %t.tail
-// RUN: buddy-opt %t.full --kernel-contract-verify --convert-contract-to-aref --aref-verify --aref-optimize --lower-aref-to-sync --kernel-contract-verify | FileCheck %s --check-prefix=FULL
+// RUN: buddy-opt %t.full --kernel-contract-verify --aref-tile-gemm --kernel-contract-verify | FileCheck %s --check-prefix=FULL
+// RUN: buddy-opt %t.full --convert-contract-to-aref --aref-verify --aref-simulate="check-functional=true" -o /dev/null
 // RUN: buddy-opt %t.tail --aref-wrap-grid-host | FileCheck %s --check-prefix=HOST
 // RUN: buddy-opt %t.tail --aref-tile-gemm --kernel-contract-verify | FileCheck %s --check-prefix=TAIL
-// RUN: buddy-opt %t.tail --convert-contract-to-aref --aref-optimize --aref-verify --bdl-plan --bdl-plan-verify --bdl-emit --bdl-verify | FileCheck %s --check-prefix=DEVICE
-// RUN: buddy-opt %t.full --convert-contract-to-aref --aref-optimize --bdl-plan --bdl-emit --bdl-verify | FileCheck %s --check-prefix=RESIDENT
+// RUN: buddy-opt %t.tail --convert-contract-to-aref --aref-verify --bdl-plan --bdl-plan-verify --bdl-emit --bdl-verify | FileCheck %s --check-prefix=DEVICE
+// RUN: buddy-opt %t.full --convert-contract-to-aref --aref-verify --bdl-plan --bdl-emit --bdl-verify | FileCheck %s --check-prefix=RESIDENT
 
 // FULL: contract.producer = "neutral-design-reference"
 // FULL: func.func @matmul128

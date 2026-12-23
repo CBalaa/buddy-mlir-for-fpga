@@ -198,7 +198,8 @@ function timeline(report) {
   const plot=$("plot"), canvas=$("chart"), ctx=canvas.getContext("2d");
   const index=new Map(), buffers=new Map(), changes=new Map();
   const engine=t=>t.resource || "state";
-  const unitName=t=>t.unit<0?engine(t):engine(t)+" · "+t.unit;
+  const streamTag=t=>t.engine && t.issuer>=0?"@"+t.engine+(t.issuer>0?"["+t.issuer+"]":""):"";
+  const unitName=t=>t.unit<0?(streamTag(t)?engine(t)+" · "+streamTag(t):engine(t)):(streamTag(t)?engine(t)+" · "+streamTag(t)+" · u"+t.unit:engine(t)+" · "+t.unit);
   const slotName=t=>t.chunk==null?t.buffer:"["+t.chunk+"] "+t.buffer;
   const coord=t=>"M"+(t.m>=0?t.m:"–")+" N"+(t.n>=0?t.n:"–");
   const summary=t=>"#"+t.id+" "+t.kind+" · "+coord(t)+(t.panel>=0?" K"+t.panel:"");
@@ -280,8 +281,23 @@ function timeline(report) {
       page=Math.max(0,Math.floor(list.findIndex(e=>e.generation===task.generation)/pageSize)*pageSize);
     }
     if(states.length) history();
-    const {deps=[],wait_for=[],id,kind,resource,unit,start,end,issue,dispatch,addr,...extra}=task;
-    const labels={"执行单元":unitName(task),"提交":dispatch,"发射":issue,"开始":start,"完成":end,"等待周期":start-dispatch,"执行周期":end-start,...extra};
+    const {deps=[],wait_for=[],id,kind,resource,engine:eng,issuer,pc,fifo_depth,inflight,from_generation,wait_reason,unit,start,end,issue,dispatch,addr,...extra}=task;
+    const labels={
+      "执行单元":unitName(task),
+      "发射流":streamTag(task),
+      "流内 PC":pc>=0?pc:null,
+      "提交":dispatch,
+      "发射":issue,
+      "开始":start,
+      "完成":end,
+      "等待周期":start-dispatch,
+      "执行周期":end-start,
+      "队列深度":fifo_depth>0?fifo_depth:null,
+      "在途数":inflight>0?inflight:null,
+      "源代际":from_generation>=0?from_generation:null,
+      "阻塞原因":wait_reason,
+      ...extra
+    };
     if(addr) labels["SPM 地址"]="0x"+addr.toString(16);
     if(state) labels["状态"]=transitions.map(e=>e.buffer+" g"+e.generation+" "+e.state+" @"+e.time).join(" · ");
     if(task.trigger!=null) labels["引擎等待周期"]=task.trigger-start;

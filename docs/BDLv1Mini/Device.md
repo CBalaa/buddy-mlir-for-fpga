@@ -10,7 +10,7 @@
 ref="$BDL_OFFLINE/site/assets/patch15-int16/unified-p15r102.zip"
 python3 examples/BDLv1Mini/tools/bdl.py --shape 16 16 32 \
   --tile-m 16 --tile-n 16 --tile-k 32 --mode serial \
-  --check-passes --check-c --reference "$ref" --check-bin -o build/bdl-p15-first
+  --check-c --reference "$ref" --check-bin -o build/bdl-p15-first
 sha256sum build/bdl-p15-first/kernel.bin
 ```
 
@@ -33,7 +33,7 @@ sha256sum build/bdl-p15-first/kernel.bin
 ref="$BDL_OFFLINE/site/assets/kernels/gemm-int8-acc-int32-512x512x512-m64-three-slot-handoff-source.zip"
 out=build/bdl-relu
 python3 examples/BDLv1Mini/tools/bdl.py examples/BDLv1Mini/gemm/relu.mlir \
-  --mode double-buffer --check-passes --check-c --reference "$ref" --check-bin -o "$out"
+  --mode double-buffer --check-c --reference "$ref" --check-bin -o "$out"
 ```
 
 `--reference` 也接受解压后含 `source/` 和 `vendor/` 的目录。只对可信源码包运行编译。工具复用包中的 `start.S`、`paging.S`、`layout.h`、`link.ld`、平台异常处理、UART、内存和 DMA 库。矩阵代码和调度来自 `kernel.bdl.mlir`。包中的矩阵内核和 Makefile 不参与构建。`SCALE_N=512` 供原包的地址布局头文件预处理使用，实际尺寸由生成的 `kernel.c` 决定。

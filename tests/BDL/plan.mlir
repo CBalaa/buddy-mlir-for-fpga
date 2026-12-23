@@ -1,4 +1,4 @@
-// RUN: buddy-opt %S/../../examples/BDLv1Mini/gemm/panels.mlir --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-optimize -o %t.aref
+// RUN: buddy-opt %S/../../examples/BDLv1Mini/gemm/panels.mlir --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-verify -o %t.aref
 // RUN: buddy-opt %t.aref --bdl-plan --bdl-plan-verify -o %t.planned
 // RUN: buddy-opt %t.planned --bdl-print-plan --bdl-emit --bdl-verify -o %t.bdl 2> %t.json
 // RUN: buddy-opt %t.bdl --bdl-verify --bdl-print-plan -o %t.roundtrip 2> %t.lowered.json

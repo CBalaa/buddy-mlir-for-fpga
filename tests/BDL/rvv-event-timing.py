@@ -28,7 +28,7 @@ def build(k, options=""):
             "--aref-tile-gemm",
             "--kernel-contract-annotate",
             "--convert-contract-to-aref",
-            "--aref-optimize",
+            "--aref-verify",
             f"--bdl-plan=pipeline=both mode=double-buffer {options}".rstrip(),
             "--bdl-plan-verify",
             "--bdl-emit",

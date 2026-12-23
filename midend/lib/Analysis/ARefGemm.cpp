@@ -123,12 +123,12 @@ bool signedDot(linalg::MatmulOp dot) {
          add.getType().isSignlessInteger(32);
 }
 
-namespace {
+namespace {} // namespace
 
-bool isRelu(linalg::GenericOp op, Value acc) {
+bool signedRelu(linalg::GenericOp op, Value acc) {
   if (!op || op.getNumResults() || op.getOutputs().size() != 1 ||
-      op.getOutputs()[0] != acc || op.getInputs().size() > 1 ||
-      (!op.getInputs().empty() && op.getInputs()[0] != acc) ||
+      (acc && op.getOutputs()[0] != acc) || op.getInputs().size() > 1 ||
+      (!op.getInputs().empty() && op.getInputs()[0] != op.getOutputs()[0]) ||
       !llvm::hasSingleElement(op.getRegion()) || op.getNumLoops() != 2 ||
       op.getNumParallelLoops() != 2 ||
       !llvm::all_of(op.getIndexingMapsArray(),
@@ -152,6 +152,10 @@ bool isRelu(linalg::GenericOp op, Value acc) {
          (llvm::is_contained(body.getArguments(), max.getRhs()) &&
           zeroI32(max.getLhs()));
 }
+
+namespace {
+
+bool isRelu(linalg::GenericOp op, Value acc) { return signedRelu(op, acc); }
 
 bool isMatrix(Value value, int64_t rows, int64_t cols, unsigned bits) {
   auto type = dyn_cast<MemRefType>(value.getType());
@@ -460,31 +464,25 @@ namespace {
 // have to be accounted for, even if a task has no Contract annotation.
 LogicalResult actions(Block &block, SmallVectorImpl<Operation *> &ops) {
   for (Operation &op : block) {
-    if (auto task = dyn_cast<ExecuteOp>(op)) {
-      ops.push_back(&task.getBody().front().front());
-    } else if (isa<memref::CopyOp, CopyOp, scf::ForOp, linalg::LinalgOp>(op)) {
+    if (isa<memref::CopyOp, scf::ForOp, linalg::LinalgOp>(op)) {
       ops.push_back(&op);
     } else if (auto free = dyn_cast<memref::DeallocOp>(op)) {
       if (failed(checkDeallocation(free)))
-        return failure();
-    } else if (auto free = dyn_cast<DeallocOp>(op)) {
-      if (failed(checkLocalLifetime(free, free.getMemref())))
         return failure();
     } else if (isa<arith::DivUIOp, arith::SubIOp>(op)) {
       if (failed(checkIndexArithmetic(&op)))
         return failure();
     } else if (!isa<arith::ConstantOp, memref::AllocOp, memref::AllocaOp,
                     memref::TransposeOp, memref::SubViewOp,
-                    memref::ReinterpretCastOp, func::ReturnOp, scf::YieldOp,
-                    CreateOp, PutEnterOp, PutExitOp, GetEnterOp, GetExitOp,
-                    AwaitOp, DestroyOp>(op)) {
+                    memref::ReinterpretCastOp, func::ReturnOp, scf::YieldOp>(
+                   op)) {
       return op.emitError("unexpected operation in static GEMM");
     }
   }
   return success();
 }
 
-bool transfer(Operation *op) { return isa<memref::CopyOp, CopyOp>(op); }
+bool transfer(Operation *op) { return isa<memref::CopyOp>(op); }
 
 std::optional<int64_t> elements(MemRefType type) {
   if (!type || !type.hasStaticShape())

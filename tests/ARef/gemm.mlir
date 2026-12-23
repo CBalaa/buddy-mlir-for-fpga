@@ -1,34 +1,43 @@
 // RUN: buddy-opt %S/../../examples/BDLv1Mini/gemm/relu.mlir --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify -o %t.contract
-// RUN: buddy-opt %t.contract --convert-contract-to-aref --aref-optimize --aref-verify -o %t.opt
+// RUN: buddy-opt %t.contract --convert-contract-to-aref --aref-verify --aref-simulate="check-functional=true" -o %t.opt
 // RUN: FileCheck %s --check-prefix=RELU < %t.opt
-// RUN: buddy-opt %t.opt --lower-aref-to-sync --kernel-contract-verify -o %t.sync
-// RUN: diff %t.contract %t.sync
-// RUN: buddy-opt %S/../../examples/BDLv1Mini/gemm/zero.mlir --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-verify -o %t.zero
+// RUN: buddy-opt %S/../../examples/BDLv1Mini/gemm/zero.mlir --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-verify --aref-simulate="check-functional=true" -o %t.zero
 // RUN: FileCheck %s --check-prefix=ZERO < %t.zero
-// RUN: buddy-opt %t.zero --aref-optimize --lower-aref-to-sync --kernel-contract-verify | FileCheck %s --check-prefix=SYNC
+// RUN: sed 's/768/1048576/g' %S/../../examples/BDLv1Mini/gemm/panels.mlir | buddy-opt --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-verify -o %t.longk
+// RUN: FileCheck %s --check-prefix=LONGK < %t.longk
 // RUN: not buddy-opt %S/../../examples/BDLv1Mini/gemm/gemm.mlir --convert-contract-to-aref 2>&1 | FileCheck %s --check-prefix=NO-CONTRACT
 
-// The C input is copied once. Each of the loop and tail owns its own panel.
-// RELU-DAG: %[[C:.*]] = aref.copy %arg2 to %[[ACC:[a-zA-Z_0-9]+]] {
-// RELU-DAG: memref.transpose %arg1
-// RELU: %[[LOOP:.*]] = scf.for
+// Three-engine (@dma, @rvm, @rvv) pipelined GEMM+ReLU with modify.enter handoff.
+// RELU: memref.transpose %arg1
+// RELU: aref.program machine
+// RELU: aref.with @dma {
+// RELU: aref.copy
+// RELU: }
+// RELU: aref.with @rvm {
+// RELU: aref.modify.enter
 // RELU: linalg.matmul
-// RELU-SAME: memref<65x256xi8>
-// RELU: scf.yield
-// RELU: %[[TAIL:.*]] = aref.execute after(%[[LOOP]],
-// RELU: linalg.matmul
-// RELU-SAME: memref<65x1xi8>
-// RELU: %[[RELU:.*]] = aref.execute after(%[[TAIL]] : !aref.token)
+// RELU: aref.modify.exit
+// RELU: }
+// RELU: aref.with @rvv {
+// RELU: aref.modify.enter
 // RELU: linalg.generic
 // RELU: arith.maxsi
-// RELU: aref.copy %[[ACC]] to %arg3 after(%[[RELU]] : !aref.token)
+// RELU: aref.modify.exit
+// RELU: }
 
-// ZERO: %[[INIT:.*]] = aref.execute {
+// Zero-initialized GEMM seeds ACC directly on @rvm under a write lease.
+// ZERO: aref.with @rvm {
+// ZERO: %[[W:.*]], %{{.*}} = aref.put.enter
+// ZERO: %[[INIT:.*]] = aref.execute after(%[[W]] : !aref.lease<write>)
 // ZERO: linalg.fill
-// ZERO: aref.execute after(%[[INIT]],
+// ZERO: aref.execute after({{.*}}%[[W]], %[[INIT]]
 // ZERO: linalg.matmul
-// SYNC-NOT: aref.
-// SYNC: linalg.fill
-// SYNC: linalg.matmul
-// SYNC-NOT: aref.
+// ZERO: aref.put.exit %[[W]]
+
+// Ultra-long K reduction keeps structured scf.for loops in @dma and @rvm.
+// LONGK: aref.with @dma {
+// LONGK: scf.for
+// LONGK: aref.with @rvm {
+// LONGK: scf.for
+
 // NO-CONTRACT: supported contract.version = 1 is required

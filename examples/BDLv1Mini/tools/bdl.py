@@ -24,12 +24,9 @@ import timeline
 from simulator import Machine
 
 ROOT = Path(__file__).resolve().parents[3]
-OPTIMIZATIONS = ("canonicalize", "combine", "reuse", "lifetime", "schedule")
 MODES = ("serial", "double-buffer", "merge-ab-drain")
 PIPELINES = ("serial", "intra", "inter", "both")
 OPTIONAL_OUTPUTS = {
-    "kernel.scheduled.mlir",
-    "kernel.scheduled.sync.mlir",
     "ideal_schedule.json",
     "ideal_metrics.json",
     "physical_schedule.json",
@@ -44,7 +41,6 @@ OPTIONAL_OUTPUTS = {
     "kernel.elf",
     "kernel.dump",
     "kernel.grid.host.mlir",
-    *(f"kernel.{name}.sync.mlir" for name in OPTIMIZATIONS),
 }
 
 
@@ -153,7 +149,8 @@ class Pipeline:
         if result.stderr:
             print(result.stderr, end="")
 
-    def optimize(self, text, panel_k, passes="all"):
+    def optimize(self, text, panel_k, emit_default_aref=True):
+        self.panel_k = panel_k
         (self.out / "kernel.input.mlir").write_text(text)
         self.run(
             "kernel.input.mlir",
@@ -173,23 +170,13 @@ class Pipeline:
             *annotate,
             "--kernel-contract-verify",
         )
-        self.run(
-            "kernel.contract.mlir",
-            "kernel.aref.mlir",
-            "--convert-contract-to-aref",
-            "--aref-verify",
-        )
-        flags = []
-        if passes == "all":
-            flags = ["--aref-optimize"]
-        elif passes != "none":
-            for name in passes.split(","):
-                if name not in OPTIMIZATIONS:
-                    raise ValueError(f"unknown ARef optimization {name}")
-                flags.append(f"--aref-{name}")
-        self.run(
-            "kernel.aref.mlir", "kernel.optimized.mlir", *flags, "--aref-verify"
-        )
+        if emit_default_aref:
+            self.run(
+                "kernel.contract.mlir",
+                "kernel.aref.mlir",
+                f"--convert-contract-to-aref=panel-k={panel_k}",
+                "--aref-verify",
+            )
 
     def schedule(
         self,
@@ -207,26 +194,27 @@ class Pipeline:
             "order": order,
             "tile_m": tile_m,
             "tile_n": tile_n,
+            "panel_k": getattr(self, "panel_k", 256),
             "depth": depth,
             "window": window,
             "reuse": reuse,
         }
-        flag = options_string(options, "aref-schedule")
+        flag = options_string(options, "convert-contract-to-aref")
         if machine is not None:
             # Keep case-sensitive paths out of options_string's enum folding.
             flag += f' machine="{machine}"'
         return self.run(
-            "kernel.optimized.mlir",
-            "kernel.scheduled.mlir",
+            "kernel.contract.mlir",
+            "kernel.aref.mlir",
             flag,
-            "--aref-schedule-verify",
+            "--aref-verify",
             "--aref-print-schedule",
             report=True,
         )
 
     def lower(self, options, scheduled=False):
         before = self.run(
-            "kernel.scheduled.mlir" if scheduled else "kernel.optimized.mlir",
+            "kernel.aref.mlir",
             "kernel.planned.mlir",
             options_string(options, "bdl-map" if scheduled else "bdl-plan"),
             "--bdl-plan-verify",
@@ -321,13 +309,20 @@ class Pipeline:
         write_json(self.out / "physical_v2_metrics.json", metrics)
         return metrics
 
-    def validate(self, plan, seed, limits, run_host, check_passes, ideal=None):
+    def validate(self, plan, seed, limits, run_host, ideal=None):
         data = gemm.inputs(plan, seed)
         expected = gemm.reference(plan, *data)
         replay = {}
         if ideal is not None:
             replay["aref_replay"] = aref_replay.validate(
                 ideal, plan, data, expected
+            )
+        else:
+            self.run(
+                "kernel.aref.mlir",
+                os.devnull,
+                "--aref-verify",
+                "--aref-simulate",
             )
         simulations = {}
         for limit in limits:
@@ -350,41 +345,16 @@ class Pipeline:
                     src = wrapper
                 else:
                     (self.out / wrapper).unlink()
-            for name, path in (("input", src), ("tile", "kernel.tile.mlir")):
+            for name, path in (
+                ("input", src),
+                ("tile", "kernel.tile.mlir"),
+                ("contract", "kernel.contract.mlir"),
+            ):
                 hosts[name] = host.validate(
                     self.llvm, self.out / path, plan, data, expected, **abi
                 )
             if src == "kernel.grid.host.mlir":
                 hosts["input"]["grid_launch"] = True
-        for name in (
-            "aref",
-            "optimized",
-            *(("scheduled",) if ideal is not None else ()),
-            *(OPTIMIZATIONS if check_passes else ()),
-        ):
-            extra = (
-                ()
-                if name in ("aref", "optimized", "scheduled")
-                else (f"--aref-{name}",)
-            )
-            src = (
-                f"kernel.{name}.mlir"
-                if name in ("optimized", "scheduled")
-                else "kernel.aref.mlir"
-            )
-            dest = f"kernel.{name}.sync.mlir"
-            self.run(
-                src,
-                dest,
-                *extra,
-                "--aref-verify",
-                "--lower-aref-to-sync",
-                "--kernel-contract-verify",
-            )
-            if run_host:
-                hosts[name] = host.validate(
-                    self.llvm, self.out / dest, plan, data, expected, **abi
-                )
         return {
             **replay,
             "seed": seed,
@@ -438,11 +408,6 @@ def input_arguments(parser):
     parser.add_argument("--llvm", type=Path, default=ROOT / "llvm/build")
     parser.add_argument(
         "--panel-k", type=int, default=256, help="logical ARef panel width"
-    )
-    parser.add_argument(
-        "--passes",
-        default="all",
-        help="all, none or comma-separated " + ",".join(OPTIMIZATIONS),
     )
     parser.add_argument("--seed", type=int, default=42)
 
@@ -576,11 +541,6 @@ def parse_args():
         "--no-host", action="store_true", help="skip native LLVM execution"
     )
     parser.add_argument(
-        "--check-passes",
-        action="store_true",
-        help="also execute each ARef optimization in isolation",
-    )
-    parser.add_argument(
         "--check-c",
         action="store_true",
         help="run generated C and board self-test with emulated HAL primitives",
@@ -601,8 +561,6 @@ def parse_args():
         args.timing_v2 = True
     if args.check_bin and not args.reference:
         parser.error("--check-bin requires --reference")
-    if args.no_host and args.check_passes:
-        parser.error("--check-passes requires native host execution")
     if min(args.queue_limits) < 0:
         parser.error("queue limits must be nonnegative")
     for key in (
@@ -652,9 +610,7 @@ def compile_kernel(args):
     # Publish only after all selected numerical and machine-code checks pass.
     with tempfile.TemporaryDirectory(prefix=".bdl-", dir=out.parent) as tmp:
         pipeline = Pipeline(tmp, args.build, args.llvm)
-        pipeline.optimize(text, args.panel_k, args.passes)
-        ideal = None
-        if args.timing or any(
+        want_schedule = args.timing or any(
             value is not None
             for value in (
                 args.pipeline,
@@ -667,7 +623,12 @@ def compile_kernel(args):
                 args.ideal_machine,
                 args.physical_machine,
             )
-        ):
+        )
+        pipeline.optimize(
+            text, args.panel_k, emit_default_aref=not want_schedule
+        )
+        ideal = None
+        if want_schedule:
             ideal = pipeline.schedule(
                 args.pipeline or "both",
                 args.order or "nm",
@@ -689,7 +650,6 @@ def compile_kernel(args):
             args.seed,
             args.queue_limits,
             not args.no_host,
-            args.check_passes,
             ideal=ideal,
         )
         if ideal is not None:
@@ -733,7 +693,6 @@ def compile_kernel(args):
         result["options"] = {
             **options,
             "panel_k": args.panel_k,
-            "passes": args.passes,
         }
         result["plan"] = {k: v for k, v in plan.items() if k != "program"}
         result["artifacts"] = {

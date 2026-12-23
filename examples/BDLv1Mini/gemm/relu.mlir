@@ -1,4 +1,4 @@
-// RUN: buddy-opt %s --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-optimize --bdl-plan --bdl-plan-verify --bdl-emit --bdl-verify | buddy-translate --bdl-to-c -o /dev/null
+// RUN: buddy-opt %s --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-verify --bdl-plan --bdl-plan-verify --bdl-emit --bdl-verify | buddy-translate --bdl-to-c -o /dev/null
 module {
   func.func @gemm(%a: memref<65x257xi8>, %b: memref<19x257xi8>, %c: memref<65x19xi32>, %d: memref<65x19xi32>) {
     %zero = arith.constant 0 : i32

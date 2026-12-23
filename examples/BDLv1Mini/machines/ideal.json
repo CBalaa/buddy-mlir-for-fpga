@@ -1,22 +1,24 @@
 {
-  "name": "independent-issuers-offline-estimate",
+  "name": "in-order-issuers-offline-estimate",
+  "engines": {
+    "dma": "copy",
+    "rvm": "matrix",
+    "rvv": "vector"
+  },
   "resources": {
     "copy": {
       "num_units": 1, "num_issuers": 1, "issue_width": 1,
       "queue_depth": 8, "max_inflight": 12,
-      "issue_policy": "out_of_order", "window_size": 8,
       "latency": 4, "rate": 32, "initiation_interval": 1
     },
     "matrix": {
       "num_units": 1, "num_issuers": 1, "issue_width": 1,
       "queue_depth": 8, "max_inflight": 12,
-      "issue_policy": "out_of_order", "window_size": 8,
       "latency": 1, "rate": 512, "initiation_interval": 1
     },
     "vector": {
       "num_units": 1, "num_issuers": 1, "issue_width": 1,
       "queue_depth": 8, "max_inflight": 12,
-      "issue_policy": "in_order", "window_size": 1,
       "latency": 1, "rate": 8, "initiation_interval": 1
     }
   }

@@ -1,4 +1,4 @@
-// RUN: buddy-opt %S/../../examples/BDLv1Mini/gemm/relu.mlir --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-optimize -o %t.aref
+// RUN: buddy-opt %S/../../examples/BDLv1Mini/gemm/relu.mlir --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-verify -o %t.aref
 // RUN: buddy-opt %t.aref --bdl-plan --bdl-plan-verify --bdl-emit --bdl-verify --bdl-print-plan -o %t.bdl 2> %t.json
 // RUN: FileCheck %s --check-prefix=REUSE < %t.bdl
 // RUN: FileCheck %s --check-prefix=STATS < %t.json

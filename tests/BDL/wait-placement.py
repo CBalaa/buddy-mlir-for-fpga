@@ -37,10 +37,8 @@ def scheduled(k=256, relu=False):
         gemm.source(65, 33, k, "nk", "separate", relu),
         "--aref-tile-gemm",
         "--kernel-contract-annotate",
-        "--convert-contract-to-aref",
-        "--aref-optimize",
-        "--aref-schedule=pipeline=both order=nm",
-        "--aref-schedule-verify",
+        "--convert-contract-to-aref=pipeline=both order=nm",
+        "--aref-verify",
     ).stdout
 
 

@@ -19,7 +19,7 @@ python3 examples/BDLv1Mini/tools/compare.py --shape 64 64 768 --relu \
 | `inter` | 关 | 开 |
 | `both` | 开 | 开 |
 
-`bdl.py` 指定 `--pipeline` 即启用 v2 的调度、映射、数值回放和时序报告。单独指定 `--timing`、逻辑分块、窗口、遍历、共享或机器配置时，默认策略为 `both`。不指定这些选项时保留 v1 的物理规划入口。独立调用 `--aref-schedule` 默认生成 `both`。物理 `--mode` 选择同步协议，显式 `--mode serial` 或 `--depth 1` 会限制并行度。以 `mapping.json` 的 `actual` 为准。
+`bdl.py` 指定 `--pipeline` 即启用 ARef V3 的静态列表调度、多发射口顺序流生成、数值回放和时序报告。单独指定 `--timing`、逻辑分块、窗口、遍历、共享或机器配置时，默认策略为 `both`。不指定这些选项时保留直接物理规划入口。独立调用 `--convert-contract-to-aref` 默认生成 `both`。物理 `--mode` 选择同步协议，显式 `--mode serial` 或 `--depth 1` 会限制并行度。以 `mapping.json` 的 `actual` 为准。
 
 ## 运行一次完整编译
 
@@ -30,18 +30,18 @@ ninja -C build buddy-opt buddy-translate
 tools=examples/BDLv1Mini/tools
 src=examples/BDLv1Mini/gemm/relu.mlir
 out=build/bdl-relu
-python3 "$tools/bdl.py" "$src" --pipeline both --check-passes --check-c -o "$out"
+python3 "$tools/bdl.py" "$src" --pipeline both --check-c -o "$out"
 python3 "$tools/inspect_plan.py" "$out/plan.json" --html "$out/plan.html"
 ```
 
-成功时能看到 `matched=1235` 和 `host_checks=10`。打开 `plan.html` 可查看单个输出块的操作顺序。用 `--m-tile 1` 查看第二个 M 块省下的 B 搬运。每次运行使用一个独立的输出目录，便于比较不同选项。非默认构建位置可用 `--build` 和 `--llvm` 指定。
+成功时能看到 `matched=1235` 和 `host_checks=3`。打开 `plan.html` 可查看单个输出块的操作顺序。用 `--m-tile 1` 查看第二个 M 块省下的 B 搬运。每次运行使用一个独立的输出目录，便于比较不同选项。非默认构建位置可用 `--build` 和 `--llvm` 指定。
 
 要同时得到 ELF、BIN、反汇编和从启动到串口结果的回放记录，将环境变量 `BDL_OFFLINE` 设为 `BDLv1-mini-离线资料` 的根目录，执行以下命令。
 
 ```bash
 ref="$BDL_OFFLINE/site/assets/kernels/gemm-int8-acc-int32-512x512x512-m64-three-slot-handoff-source.zip"
 python3 examples/BDLv1Mini/tools/bdl.py examples/BDLv1Mini/gemm/relu.mlir \
-  --pipeline both --check-passes --check-c --reference "$ref" --check-bin -o build/bdl-relu
+  --pipeline both --check-c --reference "$ref" --check-bin -o build/bdl-relu
 ```
 
 **Patch15 双核平台**需将上面的 `ref` 换为 `"$BDL_OFFLINE/site/assets/patch15-int16/unified-p15r102.zip"`，请先核对[启动布局](Device.md#选择启动布局)。建议第一次上板只执行一次 MMA。按 [设备启动条件](Device.md#上板条件与同步假设) 检查内存映射和串口。程序会用到裸机物理内存，运行前需确认该区域可由自检程序独占。
@@ -49,7 +49,7 @@ python3 examples/BDLv1Mini/tools/bdl.py examples/BDLv1Mini/gemm/relu.mlir \
 ```bash
 python3 examples/BDLv1Mini/tools/bdl.py --shape 16 16 32 \
   --tile-m 16 --tile-n 16 --tile-k 32 --mode serial \
-  --check-passes --check-c --reference "$ref" --check-bin -o build/bdl-first
+  --check-c --reference "$ref" --check-bin -o build/bdl-first
 ```
 
 ## 编译路径和产物
@@ -58,10 +58,8 @@ python3 examples/BDLv1Mini/tools/bdl.py --shape 16 16 32 \
 | --- | --- | --- |
 | 同步入口 | 读取 MLIR 或构造静态 GEMM。验证已有 Contract，规范化 K 面板和私有缓冲区 | `kernel.input.mlir`、`kernel.tile.mlir` |
 | [Kernel Contract v1](../KernelContract.md) | 记录和核对访问、计算、来源及内容版本 | `kernel.contract.mlir` |
-| [ARef](ARef.md) | 建立逻辑通道、代际、读写权限和完成依赖，保留结构化循环与 Linalg 计算体 | `kernel.aref.mlir` |
-| ARef 优化 | 整理依赖、合并 A/B 通道、分析 B 复用和读者生命周期、标记两级预取 | `kernel.optimized.mlir` |
-| [ARef 理想排程](ARefMachine.md)（v2） | 实例化逻辑切片，调度各资源的任务流，按时间线重放代际和数值 | `kernel.scheduled.mlir`、`task_graph.json`、`ideal_schedule.json`、`ideal_metrics.json`、`ideal_timeline.html` |
-| 同步展开 | 分别还原优化前后的执行顺序，重新校验 Contract 并在主机运行 | `kernel.aref.sync.mlir`、`kernel.optimized.sync.mlir` |
+| [ARef V3 多流排程](ARef.md) | 静态列表调度将 Contract 一步降级为内嵌顺序抽象机器的 `aref.program` 与按引擎分流的 `aref.with @dma/@rvm/@rvv` | `kernel.aref.mlir` |
+| [ARef 顺序模拟与验证](ARefMachine.md) | 三层协议/别名/无死锁校验，按严格顺序 FIFO 独立模拟各发射口并重放四态代际与数值 | `task_graph.json`、`ideal_schedule.json`、`ideal_metrics.json`、`ideal_timeline.html` |
 | [规划与验证](Plan.md) | 选择物理 M/N/K 分块，分配 SPM、寄存器、描述符和 Event，检查单发射顺序和排空 | `kernel.planned.mlir`、`plan.json` |
 | 低层 BDL | 将计划实例化为 DMA、Event、RVM 和 RVV 操作，再次验证实际发射序列 | `kernel.bdl.mlir` |
 | [物理时序与映射](Wavefront.md)（v2） | 展开发射顺序，模拟独立队列和共享发射口，按有效区域匹配任务 | `physical_schedule.json`、`physical_metrics.json`、`physical_timeline.html`、`mapping.json` |
@@ -82,14 +80,14 @@ BDL 根据 `--tile-m`、`--tile-n`、`--tile-k` 独立选择物理分块。目�
 - 输入按有符号 INT8 扩展，乘积与初值按模 2³² 累加。ReLU 在最后一次累加回绕后按有符号 INT32 比较。零 K 保留初始化、可选 ReLU 与写回。零 M 或 N 没有设备访存。
 - 任何静态尺寸均可包含尾块，实际输入必须能用受支持的地址、描述符和内存窗口表示。默认 ABI 打包输入快照，补零后搬运完整设备块，解包时只写有效区域。自检还需要原始张量和守卫区，合计不得超过 254 MiB 非缓存 DDR。
 - 默认采用保守双缓冲。v1 中未通过逻辑预取分析的 K 循环默认串行。可显式选择 `serial`、`double-buffer` 和 `merge-ab-drain`。最后一种仅适用于单 RVM 读者，板上还需确认排空与标量握手。
-- 当前入口聚焦单个有符号 INT8 GEMM 及末尾 ReLU。动态形状、浮点、Grouped GEMM、FlashAttention 和 TTIR 直接导入尚未实现。无法证明模式安全时会给出诊断。可保留原同步程序或用 `--lower-aref-to-sync` 展开已验证的 ARef。
+- 当前入口聚焦单个有符号 INT8 GEMM 及末尾 ReLU。动态形状、浮点、Grouped GEMM、FlashAttention 和 TTIR 直接导入尚未实现。无法证明模式安全时会给出诊断。可用 `--aref-simulate="check-functional=true"` 直接在 C++ 顺序模拟器中校验张量数值与逐元素竞态。
 
 ## 后续工作入口
 
 | 目的 | 文档 |
 | --- | --- |
-| 查看通道协议、循环版本、Triton 复用边界 | [ARef 与上层转换](ARef.md) |
-| 配置独立发射口、乱序窗口和在途上限 | [ARef 理想机器](ARefMachine.md) |
+| 查看按发射口分流语法、四态通道与原地代际升级 | [ARef 与上层转换](ARef.md) |
+| 配置严格顺序发射口、队列容量和在途上限 | [ARef 理想机器](ARefMachine.md) |
 | 追踪相邻块之间的交接和发射顺序 | [跨块映射](Wavefront.md) |
 | 对照 256³ GEMM 实测，复现最后读取重载、逐 Acc 交接和行主序直传 | [32×64 的物理排程](WideGemm.md) |
 | 检查 Bank 布局、在途命令、循环证明及调度降级 | [BDL 计划](Plan.md) |

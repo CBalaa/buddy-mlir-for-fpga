@@ -1,8 +1,8 @@
-// RUN: sed 's/32x512/0x512/g;s/32x32/0x32/g' %S/../../examples/BDLv1Mini/gemm/gemm.mlir | buddy-opt --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-optimize --lower-aref-to-sync --kernel-contract-verify --convert-contract-to-aref --aref-optimize --bdl-plan --bdl-plan-verify --bdl-emit --bdl-verify -o %t.empty
+// RUN: sed 's/32x512/0x512/g;s/32x32/0x32/g' %S/../../examples/BDLv1Mini/gemm/gemm.mlir | buddy-opt --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-verify --aref-simulate --bdl-plan --bdl-plan-verify --bdl-emit --bdl-verify -o %t.empty
 // RUN: buddy-opt %t.empty --bdl-verify --bdl-print-plan -o /dev/null 2> %t.json
 // RUN: FileCheck %s --check-prefix=EMPTY < %t.json
 // RUN: buddy-translate %t.empty --bdl-to-c | FileCheck %s --check-prefix=NOP
-// RUN: sed 's/32x512/32x0/g;s/512x32/0x32/g' %S/../../examples/BDLv1Mini/gemm/gemm.mlir | buddy-opt --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-optimize --bdl-plan --bdl-emit --bdl-verify -o %t.k0
+// RUN: sed 's/32x512/32x0/g;s/512x32/0x32/g' %S/../../examples/BDLv1Mini/gemm/gemm.mlir | buddy-opt --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-verify --aref-simulate="check-functional=true" --bdl-plan --bdl-emit --bdl-verify -o %t.k0
 // RUN: FileCheck %s --check-prefix=K0 < %t.k0
 // RUN: buddy-opt %t.k0 --bdl-verify --bdl-print-plan -o /dev/null 2> %t.k0.json
 // RUN: FileCheck %s --check-prefix=STATS < %t.k0.json

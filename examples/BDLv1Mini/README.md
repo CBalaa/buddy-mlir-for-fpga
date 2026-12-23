@@ -5,7 +5,7 @@
 ```bash
 ninja -C build buddy-opt buddy-translate
 ex=examples/BDLv1Mini
-python3 "$ex/tools/bdl.py" "$ex/gemm/relu.mlir" --pipeline both --check-passes --check-c -o build/bdl-relu
+python3 "$ex/tools/bdl.py" "$ex/gemm/relu.mlir" --pipeline both --check-c -o build/bdl-relu
 python3 "$ex/tools/inspect_plan.py" build/bdl-relu/plan.json --html build/bdl-relu/plan.html
 ```
 

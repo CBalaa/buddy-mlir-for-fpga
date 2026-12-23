@@ -1,18 +1,18 @@
-// RUN: sed 's/19/67/g;s/257/1537/g' %S/../../examples/BDLv1Mini/gemm/relu.mlir | buddy-opt --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref -o %t.aref
-// RUN: buddy-opt %t.aref --aref-schedule='pipeline=both order=nm' --bdl-map --bdl-plan-verify --bdl-print-plan -o %t.plan 2> %t.json
+// RUN: sed 's/19/67/g;s/257/1537/g' %S/../../examples/BDLv1Mini/gemm/relu.mlir | buddy-opt --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify -o %t.contract
+// RUN: buddy-opt %t.contract --convert-contract-to-aref='pipeline=both order=nm' --aref-verify --bdl-map --bdl-plan-verify --bdl-print-plan -o %t.plan 2> %t.json
 // RUN: buddy-opt %t.plan --bdl-emit --bdl-verify --bdl-print-plan -o %t.bdl 2> %t.emitted
 // RUN: diff %t.json %t.emitted
 // RUN: FileCheck %s --check-prefix=BOTH < %t.bdl
 // RUN: FileCheck %s --check-prefix=STATS < %t.json
-// RUN: buddy-opt %t.aref --aref-schedule='pipeline=inter order=nm' --bdl-map --bdl-plan-verify --bdl-emit --bdl-verify | FileCheck %s --check-prefix=INTER
-// RUN: buddy-opt %t.aref --aref-schedule='pipeline=intra order=nm' --bdl-map --bdl-plan-verify --bdl-emit --bdl-verify | FileCheck %s --check-prefix=INTRA
-// RUN: buddy-opt %t.aref --aref-schedule='pipeline=serial order=nm' --bdl-map --bdl-plan-verify --bdl-emit --bdl-verify | FileCheck %s --check-prefix=SERIAL
+// RUN: buddy-opt %t.contract --convert-contract-to-aref='pipeline=inter order=nm' --aref-verify --bdl-map --bdl-plan-verify --bdl-emit --bdl-verify | FileCheck %s --check-prefix=INTER
+// RUN: buddy-opt %t.contract --convert-contract-to-aref='pipeline=intra order=nm' --aref-verify --bdl-map --bdl-plan-verify --bdl-emit --bdl-verify | FileCheck %s --check-prefix=INTRA
+// RUN: buddy-opt %t.contract --convert-contract-to-aref='pipeline=serial order=nm' --aref-verify --bdl-map --bdl-plan-verify --bdl-emit --bdl-verify | FileCheck %s --check-prefix=SERIAL
 // RUN: sed 's/65/33/g' %S/../../examples/BDLv1Mini/gemm/relu.mlir | buddy-opt --aref-tile-gemm --kernel-contract-annotate --convert-contract-to-aref -o %t.small
 // RUN: buddy-opt %t.small --bdl-plan='pipeline=both order=mn tile-m=64 tile-n=64' --bdl-plan-verify --bdl-emit --bdl-verify | FileCheck %s --check-prefix=RETILE
 // RUN: buddy-opt %t.small --bdl-plan='pipeline=both tile-m=64 tile-n=32 groups=1' --bdl-plan-verify --bdl-emit --bdl-verify | FileCheck %s --check-prefix=INTRA
 // RUN: buddy-opt %t.small --bdl-plan='pipeline=inter tile-m=64 tile-n=32 groups=1' --bdl-plan-verify --bdl-emit --bdl-verify | FileCheck %s --check-prefix=SERIAL
-// RUN: buddy-opt %t.aref --aref-schedule='pipeline=intra order=mn' --bdl-map --bdl-emit --bdl-verify | FileCheck %s --check-prefix=MN
-// RUN: buddy-opt %t.aref --aref-schedule='pipeline=serial order=mn' --bdl-map --bdl-emit --bdl-verify | FileCheck %s --check-prefix=MN
+// RUN: buddy-opt %t.contract --convert-contract-to-aref='pipeline=intra order=mn' --bdl-map --bdl-emit --bdl-verify | FileCheck %s --check-prefix=MN
+// RUN: buddy-opt %t.contract --convert-contract-to-aref='pipeline=serial order=mn' --bdl-map --bdl-emit --bdl-verify | FileCheck %s --check-prefix=MN
 // RUN: buddy-opt %t.small --bdl-plan='pipeline=intra order=mn resident=true tile-n=16' --bdl-emit --bdl-verify | FileCheck %s --check-prefix=KEEP
 
 // The seven-panel reduction peels the first panel for D(t-1), repeats

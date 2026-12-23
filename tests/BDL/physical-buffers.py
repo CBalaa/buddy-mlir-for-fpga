@@ -25,7 +25,7 @@ def trace(k, options, relu=False):
             "--aref-tile-gemm",
             "--kernel-contract-annotate",
             "--convert-contract-to-aref",
-            "--aref-optimize",
+            "--aref-verify",
             f"--bdl-plan={options}",
             "--bdl-plan-verify",
             "--bdl-emit",

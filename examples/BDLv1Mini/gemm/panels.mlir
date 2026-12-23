@@ -1,4 +1,4 @@
-// RUN: buddy-opt %s --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-optimize --bdl-plan --bdl-plan-verify --bdl-emit --bdl-verify | buddy-translate --bdl-to-c -o /dev/null
+// RUN: buddy-opt %s --aref-tile-gemm --kernel-contract-annotate --kernel-contract-verify --convert-contract-to-aref --aref-verify --bdl-plan --bdl-plan-verify --bdl-emit --bdl-verify | buddy-translate --bdl-to-c -o /dev/null
 // Synchronous input to buddy-opt --kernel-contract-annotate --kernel-contract-verify.
 // One 32x32 output tile, K = 3 x 256. A and B are physically [32, 768].
 // C is read once and updated in place. No particular alignment or noalias
