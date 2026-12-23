@@ -239,7 +239,9 @@ def _expected(plan, spm_base=0x10000000):
     mt = (plan["m"] + tm - 1) // tm
     nt = (plan["n"] + tn - 1) // tn
     panels = (plan["k"] + tk - 1) // tk
-    rows = (mt * tm * panels, nt * tn * panels, mt * tm * nt, mt * tm * nt)
+    direct = plan.get("direct_cd", False)
+    cd_rows = plan["m"] if direct else mt * tm * nt
+    rows = (mt * tm * panels, nt * tn * panels, cd_rows, cd_rows)
     if not mt or not nt:
         return
 
@@ -268,19 +270,21 @@ def _expected(plan, spm_base=0x10000000):
         elif op in ("dma.load", "dma.store"):
             desc = insn["desc"]
             p = insn["panel"]
-            row = (
-                (m * panels + p) * tm
-                if desc == 0
-                else (n * panels + p) * tn
-                if desc == 1
-                else (m * nt + n) * tm
-            )
+            x = 0
+            if desc == 0:
+                row = (m * panels + p) * tm
+            elif desc == 1:
+                row = (n * panels + p) * tn
+            elif direct:
+                row, x = m * tm, n * tn
+            else:
+                row = (m * nt + n) * tm
             z, y = divmod(row, 4096) if rows[desc] > 65536 else (0, row)
             h = tn if desc == 1 else tm
             w = tk if desc < 2 else tn
             yield 0x0060000B, insn["addr"] + delta
             yield 0x0030000B, (h << 16) | w
-            yield 0x0080000B, y << 16
+            yield 0x0080000B, (y << 16) | x
             yield 0x0090000B, z
             yield 0x1800000B | (eid << 20), 0
             yield (

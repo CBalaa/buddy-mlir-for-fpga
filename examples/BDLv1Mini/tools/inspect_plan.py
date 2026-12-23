@@ -61,6 +61,8 @@ def operands(plan, ins, m, n, panel):
         coords = {"A": (m, k), "B": (n, k), "C": (m, n), "D": (m, n)}
         i, j = coords[role]
         ddr = f"{role}[{i},{j}]"
+        if plan.get("direct_cd") and role in ("C", "D"):
+            ddr += f" row={m * plan['tm']} col={n * plan['tn']} pitch={4 * plan['n']}"
         direction = (
             f"{spm} -> {ddr}" if op == "dma.store" else f"{ddr} -> {spm}"
         )
@@ -242,7 +244,9 @@ def summary(p, m, n):
     yield f"BDLv1-mini   {p['m']}x{p['n']}x{p['k']}   {p['mode']}   B={'NK' if p['nk'] else 'KN'}   ReLU={p['relu']}"
     yield f"Grid {r['m_tiles']}x{r['n_tiles']}   tile {p['tm']}x{p['tn']}x{p['tk']}   K panels={r['k_panels']}   steady pairs={p['phases']['repetitions']}"
     conflicts = (
-        "shared bank 0 (C and A2/B2), see V2 bank_conflict"
+        "A/C banks 0,1,2 and B banks 0,2,1, see V2 bank_conflict"
+        if p["banks"] == "colored"
+        else "shared bank 0 (C and A2/B2), see V2 bank_conflict"
         if p.get("input_stages") == 3
         else f"{s['bank_conflict_pairs']} potential bank conflicts"
     )
@@ -251,6 +255,14 @@ def summary(p, m, n):
     if p.get("event_consumer") == "rvv":
         events = "E0/E2/E3" if p.get("input_events") == "merged" else "E0-E3"
         yield f"RVV consumes {events}   v.inquire + srli before unbind   E2 producer drains RVM"
+    if p.get("pin_first_a"):
+        yield "A3 holds the first M tile across all N stripes"
+    if p.get("direct_cd"):
+        yield "C and D use full row-major DDR descriptors"
+    if p.get("last_use"):
+        yield "Reload M registers after the last reader of each K slice"
+    if handoff := p.get("acc_handoff"):
+        yield f"Acc handoff {handoff}   steady E2 arrive-to-wait {p['drain_at'] - handoff} MMA"
     if p.get("drain_at"):
         yield (
             f"Inputs {p['input_stages']} stages ({p['input_events']} events)   "

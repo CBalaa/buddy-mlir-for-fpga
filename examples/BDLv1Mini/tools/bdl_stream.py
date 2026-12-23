@@ -83,6 +83,15 @@ class Program:
         self.acc_groups = plan.get("acc_groups", 1)
         self.acc_count = (tm // 16) * (tn // 16)
         self.input_events = plan.get("input_events", "split")
+        self.handoff = plan.get("acc_handoff", 0)
+        self.pin_first_a = plan.get("pin_first_a", False)
+        self.direct_cd = plan.get("direct_cd", False)
+        if plan.get("banks") == "colored" and (
+            not self.independent or self.input_stages != 3
+        ):
+            raise ValueError(
+                "colored SPM requires three independent input stages"
+            )
         if self.independent:
             self._check_independent()
         elif (
@@ -90,6 +99,10 @@ class Program:
             or self.acc_groups != 1
             or self.input_events != "split"
             or plan.get("interleave_cd")
+            or plan.get("last_use")
+            or self.handoff
+            or self.pin_first_a
+            or self.direct_cd
             or plan.get("prefetch_at")
             or plan.get("writeback_at")
             or plan.get("writeback_wait_at")
@@ -106,12 +119,6 @@ class Program:
                 if plan["banks"] == "compact"
                 else target["bank_bytes"]
             )
-            if self.input_stages == 3:
-                page = target["page_bytes"]
-                end = target["engine_base"] + 3 * self.cd_bytes
-                # A2/B2 follow the three C slots on a fresh page in bank 0.
-                third = (end + page - 1) // page * page
-                self.offsets = (0, self.step, third - self.start)
         elif any(part.delta is not None for part in self.sections):
             raise ValueError("tile guard requires a cross-tile pipeline")
 
@@ -132,8 +139,10 @@ class Program:
             )
         if self.input_stages not in (2, 3):
             raise ValueError("invalid input stages")
-        if self.input_stages == 3 and plan["banks"] != "split":
-            raise ValueError("three input stages require split banks")
+        if self.input_stages == 3 and plan["banks"] not in ("split", "colored"):
+            raise ValueError(
+                "three input stages require split or colored banks"
+            )
         if (
             self.acc_groups not in (1, 2)
             or self.acc_groups * self.acc_count > 8
@@ -143,16 +152,49 @@ class Program:
             raise ValueError("interleaved C/D requires two Acc groups")
         if self.input_events not in ("split", "merged"):
             raise ValueError("invalid input events")
+        if self.pin_first_a and (
+            plan["banks"] != "colored"
+            or not self.nm
+            or not plan["resident"]
+            or self.input_events != "merged"
+            or self.nt < 2
+        ):
+            raise ValueError(
+                "pinned A requires colored, merged, resident B stripes"
+            )
+        if self.direct_cd and (
+            not plan["init"]
+            or plan["inplace"]
+            or plan["tn"] not in (32, 64)
+            or any(
+                not 0 < plan[d] <= 65536 or plan[d] % plan["t" + d]
+                for d in "mn"
+            )
+        ):
+            raise ValueError(
+                "direct C/D requires separate full row-major tiles"
+            )
+        steps = plan["tk"] // 32
+        if plan.get("last_use") and plan["groups"] != 1:
+            raise ValueError("last-use loads require one M register group")
+        if self.handoff and (
+            not plan.get("last_use")
+            or self.acc_groups != 1
+            or self.input_events != "merged"
+            or steps < 2
+            or not 0 < self.handoff < plan["tn"] // 16
+        ):
+            raise ValueError("invalid per-Acc handoff configuration")
         points = (
             "drain_at",
             "prefetch_at",
             "writeback_at",
             "writeback_wait_at",
         )
-        if not all(
-            1 <= plan.get(k, 0) <= self.acc_count * (plan["tk"] // 32)
-            for k in points
-        ):
+        # The current tile's first MMAs precede the previous E2 arrival,
+        # and its final K step moves to the next iteration or the epilogue.
+        limit = self.acc_count * (steps - bool(self.handoff))
+        if not all(self.handoff < plan.get(k, 0) <= limit for k in points):
             raise ValueError("independent issue point outside MMA range")
         if self.input_stages == 2 and plan["prefetch_at"] < plan["drain_at"]:
             raise ValueError("DMA before E2 acknowledgement")
@@ -160,11 +202,40 @@ class Program:
             plan["drain_at"], plan["writeback_wait_at"]
         ):
             raise ValueError("writeback before E2 or E3 acknowledgement")
-        self.acc_slots = {
-            (s["role"], s["slot"]): s["addr"]
-            for s in plan["resources"]["spm"]
-            if s["role"] in ("C", "D")
+        self.slots = {
+            (s["role"], s["slot"]): s["addr"] for s in plan["resources"]["spm"]
         }
+        if (self.pin_first_a and ("A", 3) not in self.slots) or any(
+            (role, slot) not in self.slots
+            for role in "ABCD"
+            for slot in range(2 if role == "D" else self.input_stages)
+        ):
+            raise ValueError("incomplete physical slot allocation")
+
+    def slot_base(self, role, tile):
+        """Single-panel inputs rotate by tile or, if resident, by stripe."""
+        if self.pin_first_a and role == "A" and tile % self.mt == 0:
+            return self.slots["A", 3]
+        if role == self.stationary and self.plan["resident"]:
+            tile //= self.mt if self.nm else self.nt
+        slot = tile % (2 if role == "D" else self.input_stages)
+        return self.slots[role, slot]
+
+    def readers(self, role, m):
+        """Number of physical reads of one SPM generation, across all tiles."""
+        if role == "C":
+            return self.acc_count
+        if role == "D":
+            return 1
+        # One load per 16x32 operand, shared by the MMAs for that slice.
+        loads = (self.plan["tm" if role == "A" else "tn"] // 16) * (
+            self.plan["tk"] // 32
+        )
+        if self.pin_first_a and role == "A" and m == 0:
+            return loads * self.nt
+        if self.plan["resident"] and role == self.stationary:
+            return loads * (self.mt if self.nm else self.nt)
+        return loads
 
     def coordinates(self, tile):
         if self.nm:
@@ -179,27 +250,34 @@ class Program:
     def acc_base(self, tile):
         return 8 + (tile % self.acc_groups) * self.acc_count
 
-    def check_acc(self, owners, insn, tile):
-        """Validate live Acc ownership in RVM order, independent of latency."""
+    def check_registers(self, owners, operands, insn, tile):
+        """Follow M generations and each Acc's K position in RVM order."""
         reg = insn["reg"]
+        tk = self.plan["tk"]
+        row, col = divmod(reg - self.acc_base(tile), self.plan["tn"] // 16)
         if insn["op"] == "rvm.mma":
-            if owners.get(reg) != tile:
+            owner, k = owners.get(reg, (None, None))
+            if owner != tile:
                 raise ValueError("MMA uses wrong Acc generation")
+            for key, role, index in (("lhs", "A", row), ("rhs", "B", col)):
+                offset = 16 * index * tk + k
+                if operands.get(insn[key]) != (tile, role, offset):
+                    raise ValueError("MMA uses stale M operand or wrong K step")
+            owners[reg] = tile, k + 32
             return
         role = insn["role"]
-        if role not in ("C", "D"):
+        offset = insn["addr"] - self.slot_base(role, tile)
+        if role in ("A", "B"):
+            operands[reg] = tile, role, offset
             return
-        slot = tile % (self.input_stages if role == "C" else 2)
-        row, col = divmod(reg - self.acc_base(tile), self.plan["tn"] // 16)
-        offset = 64 * (row * self.plan["tn"] + col)
-        if insn["addr"] - offset != self.acc_slots.get((role, slot)):
+        if offset != 64 * (row * self.plan["tn"] + col):
             raise ValueError("wrong Acc microtile address")
         if role == "C":
             if reg in owners:
                 raise ValueError("Acc overwrite before previous store")
-            owners[reg] = tile
-        elif owners.pop(reg, None) != tile:
-            raise ValueError("store uses wrong Acc generation")
+            owners[reg] = tile, 0
+        elif owners.pop(reg, None) != (tile, tk):
+            raise ValueError("store uses wrong or incomplete Acc generation")
 
     def dma_event(self, desc):
         return (0, 0, int(self.input_events == "split"), 3)[desc]
@@ -228,13 +306,16 @@ class Program:
         if not addr:
             return insn
         role = insn["role"]
+        if self.independent:
+            # Static addresses refer to slot zero. Use the allocated bases
+            # independently: colored A/C and B rotate in opposite directions.
+            offset = addr - self.slots[role, 0]
+            return dict(insn, addr=self.slot_base(role, tile) + offset)
         if role in ("A", "B"):
             # An odd panel count swaps the bank at each tile boundary.
             # Resident panels rotate at stripe boundaries.
             if role == self.stationary and self.plan["resident"]:
                 tile = outer
-            if self.input_stages == 3:
-                return dict(insn, addr=addr + self.offsets[tile % 3])
             if tile % 2 and self.panels % 2:
                 delta = (
                     self.step if addr < self.start + self.step else -self.step
@@ -261,6 +342,9 @@ class Program:
                 return
         m, n = self.coordinates(tile)
         inner, outer = (m, n) if self.nm else (n, m)
+        # A(0) was loaded once in the prologue. On later stripe boundaries
+        # this replaces the omission of resident B on interior tiles.
+        reuse_a = self.pin_first_a and m == 0 and n != 0
         begin = part.begin
         if self.independent and delta == 2:
             # The tail observes E3(t-1) before issuing D(t). The second
@@ -291,9 +375,11 @@ class Program:
                     and insn["role"] == self.stationary
                 ):
                     raise ValueError("conditional DMA requires resident input")
-                if insn["first"] and inner:
+                if (insn["first"] and inner) or (
+                    reuse_a and insn["role"] == "A"
+                ):
                     continue
-            elif op == "event.wait" and insn["first"] and inner:
+            elif op == "event.wait" and insn["first"] and (inner or reuse_a):
                 insn = dict(insn, count=insn["count"] - 1)
             if self.cross:
                 insn = self.rotate(insn, tile, outer)
@@ -313,6 +399,7 @@ class Program:
 
     def __iter__(self):
         owners = {}
+        operands = {}
         for tile in range(self.total):
             for step in self.iteration(tile):
                 _, m, n, insn = step
@@ -321,7 +408,9 @@ class Program:
                     "rvm.store",
                     "rvm.mma",
                 ):
-                    self.check_acc(owners, insn, self.ordinal(m, n))
+                    self.check_registers(
+                        owners, operands, insn, self.ordinal(m, n)
+                    )
                 yield step
         if owners:
             raise ValueError("live Acc generation at program exit")

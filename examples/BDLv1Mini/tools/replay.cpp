@@ -182,7 +182,8 @@ uint8_t *local(Word address, unsigned bytes, bool write) {
 }
 
 // Decode the actual 512 bits written through APB by the linked DMA driver.
-// This path supports the four contiguous packed 2D/3D operand descriptors.
+// Packed 2D/3D descriptors transfer whole rows. A 2D C/D submatrix
+// transfers a box of consecutive elements from each wider DDR row.
 void launch(Word cmd) {
   require(pendingDMA < NoEvent && !vectorStores,
           "DMA missing arrival or vector fence");
@@ -213,29 +214,33 @@ void launch(Word cmd) {
     require(field(317 + 16 * i, 16) == 1, "bad DMA element stride");
 
   unsigned width = dmaReg[3] & 65535, height = dmaReg[3] >> 16;
-  unsigned y = dmaReg[8] >> 16, z = dmaReg[9];
-  require(dmaReg[4] == 0x10001 && dmaReg[5] == 1 && !dmaReg[7] &&
-              !(dmaReg[8] & 65535) && z < 65536 && !dmaReg[10] && !dmaReg[14] &&
-              !dmaReg[16],
+  unsigned col = dmaReg[8] & 65535, y = dmaReg[8] >> 16, z = dmaReg[9];
+  require(dmaReg[4] == 0x10001 && dmaReg[5] == 1 && !dmaReg[7] && z < 65536 &&
+              !dmaReg[10] && !dmaReg[14] && !dmaReg[16],
           "bad DMA coordinates or bypass");
   Word rows = field(149, 21), pitch = field(233, 21), slice = field(254, 21);
-  require(width && height && height <= 64 && width == field(128, 21) &&
-              width * elem <= 256 && pitch == width * elem &&
+  Word cols = field(128, 21), rowBytes = width * elem;
+  bool submatrix = desc >= 2 && rank == 2 && rows <= 65536 && cols <= 65536 &&
+                   (width == 32 || width == 64) && cols % width == 0 &&
+                   col % width == 0 && height && rows % height == 0 &&
+                   y % height == 0;
+  require(width && height && height <= 64 && (width == cols || submatrix) &&
+              rowBytes <= 256 && pitch == cols * elem && col + width <= cols &&
               y + height <= rows &&
               ((rank == 2 && z == 0 && !slice && !field(170, 21)) ||
                (rank == 3 && rows == 4096 && z < field(170, 21) &&
                 slice == pitch * rows)),
           "DMA box outside descriptor");
   for (unsigned row = 0; row < height; ++row) {
-    Word address = base + (y + row) * pitch + z * slice;
-    uint8_t *global = memory(address, pitch);
+    Word address = base + (y + row) * pitch + col * elem + z * slice;
+    uint8_t *global = memory(address, rowBytes);
     checkMapping(address, write);
-    checkMapping(address + pitch - 1, write);
-    uint8_t *scratch = local(dmaReg[6] + row * pitch, pitch, !write);
+    checkMapping(address + rowBytes - 1, write);
+    uint8_t *scratch = local(dmaReg[6] + row * rowBytes, rowBytes, !write);
     if (write)
-      std::memcpy(global, scratch, pitch);
+      std::memcpy(global, scratch, rowBytes);
     else
-      std::memcpy(scratch, global, pitch);
+      std::memcpy(scratch, global, rowBytes);
   }
   ++events[pendingDMA].count;
   pendingDMA = NoEvent;

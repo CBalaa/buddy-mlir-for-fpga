@@ -18,7 +18,7 @@ struct bdl_range {
 };
 
 // The caller owns all regions. A raw pointer need only be element-aligned.
-// DMA uses its own aligned workspace. Check address + size without wraparound.
+// Check address + size without wraparound before selecting DMA buffers.
 static bool bdl_contains(struct bdl_range r, uintptr_t alignment) {
   return !r.bytes ||
          (r.address >= DDR_BEGIN && r.address < DDR_END &&
@@ -41,8 +41,8 @@ static bool bdl_valid_arguments(struct staging s, const int8_t *a,
       {(uintptr_t)d, bytes},
       {(uintptr_t)s.a, BDL_A_ROWS * BDL_TK},
       {(uintptr_t)s.b, BDL_B_ROWS * BDL_TK},
-      {(uintptr_t)s.c, BDL_CD_ROWS * BDL_TN * 4},
-      {(uintptr_t)s.d, BDL_CD_ROWS * BDL_TN * 4},
+      {(uintptr_t)s.c, BDL_CD_BYTES},
+      {(uintptr_t)s.d, BDL_CD_BYTES},
   };
   if (BDL_INPLACE && c != d)
     return false;
@@ -79,11 +79,20 @@ static struct bdl_result bdl_gemm(struct staging s, const int8_t *a,
   }
   if (!bdl_valid_arguments(s, a, b, c, d))
     return (struct bdl_result){false, 0};
+  // D has been proved disjoint from every input and staging buffer.
+  // A and B are snapshotted before any DMA. The C descriptor is read
+  // only. Unaligned C and D independently retain their aligned fallback.
+  if (BDL_DIRECT_CD) {
+    if ((uintptr_t)c % 128 == 0)
+      s.c = (uint32_t *)c;
+    if ((uintptr_t)d % 128 == 0)
+      s.d = d;
+  }
   pack_inputs(s, a, b, c);
   install(0, s.a, BDL_A_ROWS, BDL_TK, 1);
   install(1, s.b, BDL_B_ROWS, BDL_TK, 1);
-  install(2, s.c, BDL_CD_ROWS, BDL_TN, 4);
-  install(3, s.d, BDL_CD_ROWS, BDL_TN, 4);
+  install(2, s.c, BDL_CD_ROWS, BDL_CD_COLS, 4);
+  install(3, s.d, BDL_CD_ROWS, BDL_CD_COLS, 4);
   uint64_t elapsed = execute();
   unpack_result(d, s);
   return (struct bdl_result){true, elapsed};

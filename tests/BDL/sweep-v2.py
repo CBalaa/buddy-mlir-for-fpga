@@ -24,7 +24,7 @@ DEFER = (
 )
 
 
-def sweep(*options, error=None):
+def sweep(*options, error=None, shape=(65, 33, 256), mma=192):
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
         result = subprocess.run(
@@ -34,9 +34,7 @@ def sweep(*options, error=None):
                 "--build",
                 BUILD,
                 "--shape",
-                "65",
-                "33",
-                "256",
+                *map(str, shape),
                 "--layout",
                 "nk",
                 "--initial",
@@ -63,7 +61,7 @@ def sweep(*options, error=None):
             ]
         for row in rows:
             assert row["offline_estimate"] and row["simulated"]
-            assert row["mma"] == 6 * 32
+            assert row["mma"] == mma
             assert row["physical_v2_efficiency"] == (
                 row["ideal_cycles"] / row["physical_v2_cycles"]
             )
@@ -144,3 +142,53 @@ assert row["pipeline"] == "inter" and row["drain_at"] == 8
 sweep("--drain-at", "1", error="independent issue points require")
 sweep(*DEFER, "--prefetch-at", "0", error="positive integer")
 sweep(*DEFER, "--writeback-at", "33", error="outside the MMA range")
+
+# One program for each legal combination. Pinning A needs coloring and
+# per-Acc handoff needs last-use reloads. Direct C/D changes the device ABI.
+result = sweep(
+    *DEFER,
+    "--top-v2",
+    "4",
+    "--tile-n",
+    "64",
+    "--groups",
+    "1",
+    "--resident",
+    "true",
+    "--drain-at",
+    "24",
+    "--prefetch-at",
+    "4",
+    "--writeback-at",
+    "24",
+    "--writeback-wait-at",
+    "4",
+    "--input-stages",
+    "3",
+    "--input-events",
+    "merged",
+    "--last-use",
+    "true",
+    "false",
+    "--banks",
+    "split",
+    "colored",
+    "--acc-handoff",
+    "0",
+    "2",
+    "--pin-first-a",
+    "true",
+    "false",
+    "--direct-cd",
+    "true",
+    "false",
+    shape=(64, 128, 256),
+    mma=256,
+)
+assert result["distinct_simulations"] == 18
+assert len(result["rejected"]) == 14
+for row in result["estimates"]:
+    assert not row["adjusted"]
+    assert not row["pin_first_a"] or row["banks"] == "colored"
+    assert not row["acc_handoff"] or row["last_use"]
+    assert row["dma_bytes"] == (120 if row["pin_first_a"] else 128) * 1024

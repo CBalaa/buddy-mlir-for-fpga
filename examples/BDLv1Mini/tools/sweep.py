@@ -18,12 +18,19 @@ import physical_timing
 from simulator import Machine
 
 POINTS = ("drain_at", "prefetch_at", "writeback_at", "writeback_wait_at")
+OPTIONAL_PLACEMENT = {
+    "last_use": False,
+    "acc_handoff": 0,
+    "pin_first_a": False,
+    "direct_cd": False,
+}
 PLACEMENT = (
     *POINTS,
     "input_stages",
     "acc_groups",
     "interleave_cd",
     "input_events",
+    *OPTIONAL_PLACEMENT,
 )
 
 
@@ -65,7 +72,10 @@ def parse_args():
         "--groups", choices=(1, 2), type=int, nargs="+", default=[2]
     )
     parser.add_argument(
-        "--banks", choices=("split", "compact"), nargs="+", default=["split"]
+        "--banks",
+        choices=("split", "compact", "colored"),
+        nargs="+",
+        default=["split"],
     )
     parser.add_argument(
         "--resident",
@@ -119,6 +129,9 @@ def parse_args():
     parser.add_argument(
         "--input-events", choices=("split", "merged"), nargs="+"
     )
+    for flag in ("--last-use", "--pin-first-a", "--direct-cd"):
+        parser.add_argument(flag, choices=("true", "false"), nargs="*")
+    parser.add_argument("--acc-handoff", type=int, nargs="+")
     args = parser.parse_args()
     args.timing_v2 = (
         args.timing_v2
@@ -131,10 +144,10 @@ def parse_args():
         args.order = ["nm"]
     if not args.mode:
         args.mode = [None] if args.pipeline else bdl.MODES
-    if args.interleave_cd is not None:
-        args.interleave_cd = [
-            s == "true" for s in args.interleave_cd or ["true"]
-        ]
+    for flag in ("interleave_cd", "last_use", "pin_first_a", "direct_cd"):
+        values = getattr(args, flag)
+        if values is not None:
+            setattr(args, flag, [s == "true" for s in values or ["true"]])
     if any(getattr(args, key) is not None for key in PLACEMENT):
         if not (
             args.event_consumer == ["rvv"]
@@ -285,7 +298,10 @@ def scan(args, *, rejected=None):
             if args.defer_drain:
                 actual["defer_drain"] = p.get("defer_drain", False)
             if "drain_at" in request:
-                actual.update((key, p[key]) for key in PLACEMENT)
+                for key in PLACEMENT:
+                    actual[key] = (
+                        p[key] if key in p else OPTIONAL_PLACEMENT[key]
+                    )
             row = {
                 f"request_{key}": v for key, v in zip(dimensions, combination)
             }

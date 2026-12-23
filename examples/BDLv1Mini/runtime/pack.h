@@ -45,10 +45,18 @@ static void pack_inputs(struct staging s, const int8_t *a, const int8_t *b,
     memset(s.a, 0, BDL_A_ROWS * BDL_TK);
   if (BDL_B_ROWS)
     memset(s.b, 0, BDL_B_ROWS * BDL_TK);
-  memset(s.c, 0, BDL_CD_ROWS * BDL_TN * 4);
+  if (!BDL_DIRECT_CD)
+    memset(s.c, 0, BDL_CD_BYTES);
   pack_panel_grid(s.a, a, BDL_M, BDL_TM, BDL_K, 1);
   pack_panel_grid(s.b, b, BDL_N, BDL_TN, BDL_NK ? BDL_K : 1,
                   BDL_NK ? 1 : BDL_N);
+  // Direct descriptors always use row-major DDR, including when an
+  // external buffer needed an aligned staging copy.
+  if (BDL_DIRECT_CD) {
+    if (s.c != c)
+      memcpy(s.c, c, BDL_CD_BYTES);
+    return;
+  }
   if (BDL_INIT)
     for (uintptr_t i = 0; i < BDL_M; ++i)
       for (uintptr_t j = 0; j < BDL_N; ++j)
@@ -56,6 +64,11 @@ static void pack_inputs(struct staging s, const int8_t *a, const int8_t *b,
 }
 
 static void unpack_result(uint32_t *dst, struct staging s) {
+  if (BDL_DIRECT_CD) {
+    if (s.d != dst)
+      memcpy(dst, s.d, BDL_CD_BYTES);
+    return;
+  }
   for (uintptr_t i = 0; i < BDL_M; ++i)
     for (uintptr_t j = 0; j < BDL_N; ++j)
       dst[i * BDL_N + j] = s.d[cd_index(i, j)];

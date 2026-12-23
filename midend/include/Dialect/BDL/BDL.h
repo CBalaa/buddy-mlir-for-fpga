@@ -74,6 +74,14 @@ struct BDLPlan {
   int64_t inputStages = 2, accGroups = 1;
   bool interleaveCD = false;
   std::string inputEvents = "split";
+  // Reload each M register after its final reader. In a handoff the first
+  // accHandoff MMAs of t precede the E2 arrival covering D(t-1).
+  bool lastUse = false;
+  int64_t accHandoff = 0;
+  // In nm order retain the first A tile in a dedicated slot for all stripes.
+  bool pinFirstA = false;
+  // Use row-major C/D coordinates with distinct, full-tile DMA descriptors.
+  bool directCD = false;
   bool independent() const { return drainAt != 0; }
   bool inter() const { return pipeline == "inter" || pipeline == "both"; }
   char residentRole() const { return order == "nm" ? 'B' : 'A'; }

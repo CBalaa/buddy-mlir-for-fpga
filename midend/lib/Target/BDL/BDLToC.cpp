@@ -27,6 +27,42 @@ struct TileLoop {
   TileLoop(const BDLPlan &p, llvm::raw_ostream &os)
       : layout(p), outer(p.order[0]), inner(p.order[1]), os(os) {}
 
+  bool stationary(char role) const {
+    return layout.p.resident && role == layout.p.residentRole();
+  }
+
+  int64_t base(char role, int64_t slot) const {
+    if (role == 'A')
+      return layout.a(slot);
+    if (role == 'B')
+      return layout.b(slot);
+    return layout.c(slot);
+  }
+
+  // Encode the three verified addresses as a linear increment with an
+  // optional exception for slot 2. B uses a different bank order from A.
+  void selectBase(char role, StringRef phase) {
+    int64_t a = base(role, 0), b = base(role, 1), c = base(role, 2);
+    os << "(";
+    if (c - b != b - a)
+      os << phase << " == 2 ? " << c << " : ";
+    os << a << " + " << phase << " * " << b - a << ")";
+  }
+
+  void inputBases(bool stripe) {
+    if (layout.p.banks != "colored")
+      return;
+    for (char role : {'A', 'B', 'C'}) {
+      if (stationary(role) != stripe)
+        continue;
+      os.indent(stripe ? 4 : 6) << "const uintptr_t base" << role << " = ";
+      if (layout.p.pinFirstA && role == 'A')
+        os << "m == 0 ? " << layout.pinnedA() << " : ";
+      selectBase(role, stripe ? "stripe" : "stage");
+      os << ";\n";
+    }
+  }
+
   void open() {
     auto loop = [&](char idx, int64_t count) {
       os << "for (uintptr_t " << idx << " = 0; " << idx << " < " << count
@@ -43,10 +79,12 @@ struct TileLoop {
     loop(outer, layout.outerTiles());
     if (layout.p.inputStages == 3 && layout.p.resident)
       os << "    const uintptr_t next_stripe = stripe == 2 ? 0 : stripe + 1;\n";
+    inputBases(true);
     os.indent(4);
     loop(inner, layout.innerTiles());
     if (layout.p.inputStages == 3)
       os << "      const uintptr_t next_stage = stage == 2 ? 0 : stage + 1;\n";
+    inputBases(false);
     if (layout.p.inter())
       os << "      const uintptr_t parity = (" << outer << " * "
          << layout.innerTiles() << " + " << inner << ") & 1;\n";
@@ -122,16 +160,28 @@ struct TileLoop {
 
   void address(const Instruction &i) {
     // In the three-stage template, input transfers in relative scopes
-    // always target t+1. The third A/B pair is on a separate page in bank 0.
+    // always target t+1. Current colored loads share the per-tile or
+    // per-stripe base, keeping the in-tile offset a constant.
     if (layout.p.inputStages == 3 &&
         (i.role == "A" || i.role == "B" || i.role == "C")) {
       StringRef stage = relative ? "next_stage" : "stage";
+      if (stationary(i.role[0]))
+        stage = relative ? "(wrap ? next_stripe : stripe)" : "stripe";
+      if (layout.p.banks == "colored") {
+        char role = i.role[0];
+        if (relative)
+          selectBase(role, stage);
+        else
+          os << "base" << role;
+        int64_t offset = i.addr - base(role, 0);
+        if (offset || i.op == "rvm.load")
+          os << " + " << offset;
+        return;
+      }
       if (i.role == "C") {
         os << i.addr << " + " << stage << " * " << layout.cdBytes();
         return;
       }
-      if (layout.p.resident && i.role[0] == layout.p.residentRole())
-        stage = relative ? "(wrap ? next_stripe : stripe)" : "stripe";
       os << "(" << stage << " == 2 ? " << layout.address(i, 2, 2) << " : "
          << i.addr << " + " << stage << " * " << layout.slotStep() << ")";
       return;
@@ -175,6 +225,8 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
   define("RELU", p.relu);
   if (p.eventConsumer == "rvv")
     define("RVV_EVENTS", 1);
+  if (p.directCD)
+    define("DIRECT_CD", 1);
   os << "#include \"bdl.h\"\n\nvoid bdl_program(void) {\n";
   if (!p.program.empty()) {
     TileLoop loop(p, os);
@@ -207,6 +259,10 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
         if (op == "dma.load" || op == "dma.store") {
           if (i.first)
             os << "if (" << loop.coord(loop.inner) << " == 0) ";
+          // The prologue seeds pinned A once. Subsequent stripe starts
+          // reuse it, so only nonzero rows need a t+1 transfer.
+          if (p.pinFirstA && i.role == "A" && loop.relative)
+            os << "if (tile_m != 0) ";
           os << "bdl_dma_" << StringRef(i.role).lower() << "(" << i.desc << ", "
              << i.id << ", ";
           loop.address(i);
@@ -218,7 +274,11 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
             os << loop.coord('m') << ", " << loop.coord('n');
         } else if (op == "event.wait") {
           os << "bdl_wait(" << i.id << ", " << i.count;
-          if (i.first)
+          // Merged inputs after tile zero always omit exactly one arrival,
+          // A at stripe starts and B elsewhere.
+          if (i.first && p.pinFirstA)
+            os << " - (m || n)";
+          else if (i.first)
             os << " - (" << loop.coord(loop.inner) << " != 0)";
         } else if (op.consume_front("event.")) {
           os << "bdl_" << op << "(" << i.id;

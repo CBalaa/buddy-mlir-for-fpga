@@ -7,10 +7,12 @@
 #ifndef BUDDY_BDL_H
 #define BUDDY_BDL_H
 
+#include "tiles.h"
+
+// The host exercises the same tile macros with emulated issue primitives.
+#ifndef BDL_HOST_DEVICE
 #include "dma.h"
 #include <stdint.h>
-
-#include "tiles.h"
 
 // The target plan numbers bytes from the legacy engine window. Patch15
 // maps the same four banks at their local addresses for every engine.
@@ -119,14 +121,18 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
 // E_ARRIVE configures the *next* same-hart launch. Keep them adjacent
 // and use immutable descriptors, so overlap never rewrites an in-flight
 // descriptor. The event channel field is a hint, not a queue selection.
+// Preserve the row-only interface used by the standalone E6 probes.
 #define BDL_DMA(dir, desc, id, spm, row, rows, height, width)                  \
+  BDL_DMA_BOX(dir, desc, id, spm, row, 0, rows, height, width)
+#define BDL_DMA_BOX(dir, desc, id, spm, row, col, rows, height, width)         \
   do {                                                                         \
     const uint32_t exec = DMA_EXEC_PACK(                                       \
         dir, DMA_MODE_DESC, desc, 1, DMA_EV_MODE_LOCAL, DMA_EV_ROLE_PRODUCER,  \
         (dir) == DMA_DIR_LOAD ? DMA_EV_CH0 : DMA_EV_CH1, 0, 0);                \
     BDL_WRITE(0, DMA_SPM_ADDR_L, bdl_spm(spm));                                \
     BDL_WRITE(0, DMA_BOXDIM_L, ((height) << 16) | (width));                    \
-    BDL_WRITE(0, DMA_COOR_L, BDL_COORD_ROW(row, rows) << 16);                  \
+    BDL_WRITE(0, DMA_COOR_L,                                                   \
+              ((uintptr_t)BDL_COORD_ROW(row, rows) << 16) | (col));            \
     BDL_WRITE(0, DMA_COOR_M, BDL_COORD_SLICE(row, rows));                      \
     __asm__ volatile(                                                          \
         ".insn i 0x0b, 0, x0, x0, %0\n\t"                                      \
@@ -154,4 +160,5 @@ static inline __attribute__((always_inline)) void bdl_relu(uintptr_t spm,
   }
 }
 
-#endif
+#endif // BDL_HOST_DEVICE
+#endif // BUDDY_BDL_H

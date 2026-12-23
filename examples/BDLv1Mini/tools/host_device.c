@@ -6,14 +6,13 @@
 // Reserve the board's DDR window in zero-initialized storage. Only pages
 // corresponding to the selected dimensions are touched.
 
-#include "tiles.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define BUDDY_BDL_H
+#define BDL_HOST_DEVICE
 #define BUDDY_BDL_BOARD_H
 static _Alignas(128) unsigned char ddr[254 * 1024 * 1024], spm[256 * 1024];
 #define DDR_BEGIN ((uintptr_t)ddr)
@@ -46,28 +45,10 @@ static unsigned char *at(unsigned addr, unsigned count) {
 
 #define DMA_DIR_LOAD 0
 #define DMA_DIR_STORE 1
-#define BDL_DMA transfer
+#define BDL_DMA_BOX transfer
 static void transfer(unsigned store, unsigned desc, unsigned event,
-                     unsigned addr, unsigned row, unsigned rows,
-                     unsigned height, unsigned width) {
-  assert(desc < 4 && heights[desc] == rows && widths[desc] == width);
-  assert(store == (desc == 3) && event < 64 && addr % 32 == 0);
-  assert(events[event] == BOUND && descriptor_event[desc] == -1);
-  descriptor_event[desc] = (int)event;
-  assert(BDL_COORD_ROW(row, rows) <= UINT16_MAX &&
-         BDL_COORD_SLICE(row, rows) <= UINT16_MAX);
-  assert(rows <= 65536 || BDL_COORD_ROW(row, rows) + height <= BDL_SLICE_ROWS);
-  unsigned y =
-      BDL_COORD_ROW(row, rows) + BDL_COORD_SLICE(row, rows) * BDL_SLICE_ROWS;
-  assert(y == row && y + height <= rows);
-  unsigned char *p = buffers[desc] + y * width * bytes[desc];
-  unsigned count = height * width * bytes[desc];
-  if (store)
-    memcpy(p, at(addr, count), count);
-  else
-    memcpy(at(addr, count), p, count);
-  arrivals[event]++;
-}
+                     unsigned addr, unsigned row, unsigned col, unsigned rows,
+                     unsigned height, unsigned width);
 
 #define bdl_mload_b bdl_mload_a
 static void bdl_mload_a(unsigned r, unsigned addr, unsigned stride) {
@@ -160,5 +141,33 @@ static uint64_t check_completion(void) {
 #define park() exit(0)
 
 #include "selftest.c"
+
+// The generated kernel sets BDL_DIRECT_CD before including tiles.h.
+static void transfer(unsigned store, unsigned desc, unsigned event,
+                     unsigned addr, unsigned row, unsigned col, unsigned rows,
+                     unsigned height, unsigned width) {
+  assert(desc < 4 && heights[desc] == rows && col <= UINT16_MAX &&
+         col + width <= widths[desc]);
+  assert(store == (desc == 3) && event < 64 && addr % 32 == 0);
+  assert(events[event] == BOUND && descriptor_event[desc] == -1);
+  descriptor_event[desc] = (int)event;
+  assert(BDL_COORD_ROW(row, rows) <= UINT16_MAX &&
+         BDL_COORD_SLICE(row, rows) <= UINT16_MAX);
+  assert(rows <= 65536 || BDL_COORD_ROW(row, rows) + height <= BDL_SLICE_ROWS);
+  unsigned y =
+      BDL_COORD_ROW(row, rows) + BDL_COORD_SLICE(row, rows) * BDL_SLICE_ROWS;
+  assert(y == row && y + height <= rows);
+  unsigned rowBytes = width * bytes[desc];
+  for (unsigned i = 0; i < height; ++i) {
+    unsigned char *p =
+        buffers[desc] + ((y + i) * widths[desc] + col) * bytes[desc];
+    unsigned char *q = at(addr + i * rowBytes, rowBytes);
+    if (store)
+      memcpy(p, q, rowBytes);
+    else
+      memcpy(q, p, rowBytes);
+  }
+  arrivals[event]++;
+}
 
 int main(void) { boot_main(); }

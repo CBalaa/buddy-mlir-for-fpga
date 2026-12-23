@@ -9,6 +9,7 @@
   "matrix_memory_queue": 8,
   "matrix_execution_queue": 16,
   "matrix_memory_rate": 32,
+  "matrix_load_tail": 0,
   "matrix_macs": 512,
   "mma_latency": 36,
   "vector_memory_rate": 32,

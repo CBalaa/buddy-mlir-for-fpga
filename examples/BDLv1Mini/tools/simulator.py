@@ -101,12 +101,25 @@ class Machine:
         if not m or not n:
             # There are no DMA descriptors or input transfers for this ABI.
             a = b = np.empty((0, 0), dtype=np.int8)
+        self.stream = Program(plan)
         self.ddr = [
             pack(a, tm, tk),
             pack(b if plan["nk"] else b.T, tn, tk),
-            pack(c if plan["init"] else np.zeros_like(c), tm, tn),
         ]
-        self.ddr.append(np.full_like(self.ddr[2], 0x5A5A5A5A))
+        if self.stream.direct_cd:
+            # The descriptor addresses row-major DDR. Indexing a tile gives
+            # a strided view, including for the destination of a DMA store.
+            for tensor in (
+                np.ascontiguousarray(c),
+                np.full((m, n), 0x5A5A5A5A, np.int32),
+            ):
+                view = tensor.reshape(m // tm, tm, n // tn, tn)
+                self.ddr.append(view.transpose(0, 2, 1, 3))
+        else:
+            self.ddr.append(
+                pack(c if plan["init"] else np.zeros_like(c), tm, tn)
+            )
+            self.ddr.append(np.full_like(self.ddr[2], 0x5A5A5A5A))
         self.written = set()
         self.spm = np.full(4 * 65536, 0xA5, dtype=np.uint8)
         self.initialized = np.zeros_like(self.spm, dtype=bool)
@@ -121,20 +134,7 @@ class Machine:
         self.drain_point = None
         # Pending accesses and live generations are distinct. An idle slot
         # may still hold the wrong panel of a different output tile.
-        self.stream = Program(plan)
         self.slots = {}
-        # Each A/B microtile is loaded once, then shared by the MMAs.
-        rows, cols, steps = tm // 16, tn // 16, tk // 32
-        self.readers = {
-            "A": rows * steps,
-            "B": cols * steps,
-            "C": rows * cols,
-            "D": 1,
-        }
-        if plan["resident"]:
-            self.readers[self.stream.stationary] *= (
-                self.stream.mt if self.stream.nm else self.stream.nt
-            )
         self.outputs = {}
         self.activated = set()
         self.handshake = None
@@ -145,6 +145,7 @@ class Machine:
         self.matrices = {}
         self.acc = {}
         self.acc_tiles = {}
+        self.operand_tiles = {}
         self.queue_limit = queue_limit
         self.counts = Counter(dma_bytes=0, mma=0, sync=0)
         self.base = 0x10000000
@@ -187,7 +188,9 @@ class Machine:
                     generation.state == "Empty",
                     "SPM overwrite before last reader return",
                 )
-        self.slots[span] = Generation(role, coord, self.readers[role], writers)
+        self.slots[span] = Generation(
+            role, coord, self.stream.readers(role, coord[0]), writers
+        )
 
     def arrive(self, eid):
         require(
@@ -245,9 +248,12 @@ class Machine:
 
     def complete_dma(self, entry):
         insn, coord, tile, (begin, end) = entry
-        data = tile.view(np.uint8).reshape(-1)
+        # SPM is always dense. Flattening a strided DDR destination would
+        # silently write back to a temporary copy instead of the tensor.
+        data = tile.view(np.uint8)
+        local = self.spm[begin:end].reshape(data.shape)
         if insn["op"] == "dma.load":
-            self.spm[begin:end] = data
+            local[:] = data
             self.initialized[begin:end] = True
             self.slots[begin, end].publish()
         else:
@@ -256,7 +262,7 @@ class Machine:
             )
             require(coord not in self.written, "duplicate DDR writeback")
             self.written.add(coord)
-            data[:] = self.spm[begin:end]
+            data[:] = local
             self.slots[begin, end].release()
         self.counts["dma_bytes"] += end - begin
         self.arrive(insn["id"])
@@ -272,7 +278,9 @@ class Machine:
         require(self.configured, "matrix issue before rvm.config")
         tile = self.stream.ordinal(m, n)
         if self.stream.independent:
-            self.stream.check_acc(self.acc_tiles, insn, tile)
+            self.stream.check_registers(
+                self.acc_tiles, self.operand_tiles, insn, tile
+            )
         span = None
         generation = None
         if insn["op"] in ("rvm.load", "rvm.store"):
@@ -295,7 +303,7 @@ class Machine:
                 base_reg = self.stream.acc_base(tile)
                 require(
                     insn["role"] == "D"
-                    and base_reg <= reg < base_reg + self.readers["C"]
+                    and base_reg <= reg < base_reg + self.stream.acc_count
                     and stride == 4 * self.plan["tn"],
                     "bad Acc store",
                 )
@@ -309,7 +317,7 @@ class Machine:
                         block,
                         "D",
                         (m, n),
-                        self.readers["C"] + self.plan["relu"],
+                        self.stream.acc_count + self.plan["relu"],
                     )
                     self.outputs[m, n] = (base, set())
                 start, regs = self.outputs[m, n]

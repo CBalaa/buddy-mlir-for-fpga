@@ -35,6 +35,10 @@ def _commands(plan):
             for csr in (6, 3, 8, 9):
                 yield dict(info, op="dma.prepare", csr=csr)
             yield dict(info, op="dma.event")
+            if desc >= 2 and plan.get("direct_cd"):
+                # Coordinates are elements. SPM is still dense, while DDR
+                # rows retain the full matrix pitch in bytes.
+                info.update(row=m * tm, col=n * tn, ddr_stride=4 * plan["n"])
             yield dict(
                 info,
                 op=kind,

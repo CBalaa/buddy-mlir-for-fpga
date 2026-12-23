@@ -55,20 +55,29 @@ struct Layout {
     return i.reg + (tile & 1) * (p.tm / BDLTargetInfo::mmaM) *
                        (p.tn / BDLTargetInfo::mmaN);
   }
+  static int64_t bankBase(int64_t bank) {
+    return BDLTargetInfo::engineBase + bank * BDLTargetInfo::bankSize;
+  }
   int64_t c(int64_t slot = 0) const {
+    if (p.banks == "colored")
+      return bankBase(slot) +
+             llvm::alignTo(aBytes() + bBytes(), BDLTargetInfo::pageSize);
     return BDLTargetInfo::engineBase + slot * cdBytes();
   }
-  int64_t d(int64_t slot = 0) const {
-    return c(slot) + 3 * BDLTargetInfo::bankSize;
+  int64_t d(int64_t slot = 0) const { return bankBase(3) + slot * cdBytes(); }
+  int64_t pinnedA() const {
+    return llvm::alignTo(c() + cdBytes(), BDLTargetInfo::pageSize);
   }
   int64_t slotStep() const {
     return p.banks == "compact" ? aBytes() + bBytes() : BDLTargetInfo::bankSize;
   }
   int64_t a(int64_t slot) const {
+    if (p.banks == "colored")
+      return bankBase(slot);
     // The third pair shares bank 0 with C, on separate pages.
     if (slot == 2)
       return llvm::alignTo(c(cSlots()), BDLTargetInfo::pageSize);
-    return c() + BDLTargetInfo::bankSize + slot * slotStep();
+    return bankBase(1) + slot * slotStep();
   }
   // Static input slots alternate by panel. For odd panel counts the first
   // slot flips at a tile boundary, or a stripe boundary for resident input.
@@ -76,17 +85,26 @@ struct Layout {
     if (!p.inter() || !i.addr)
       return i.addr;
     if (i.role == "C")
-      return i.addr + (tile % cSlots()) * cdBytes();
+      return i.addr + c(tile % cSlots()) - c();
     if (i.role != "A" && i.role != "B")
       return i.addr + (tile & 1) * cdBytes();
+    if (p.pinFirstA && i.role == "A" && tile % innerTiles() == 0)
+      return i.addr + pinnedA() - a(0);
     int64_t phase = p.resident && i.role[0] == p.residentRole() ? outer : tile;
     if (p.inputStages == 3)
-      return i.addr + a(phase % 3) - a(0);
+      return i.addr +
+             (i.role == "A" ? a(phase % 3) - a(0) : b(phase % 3) - b(0));
     if (!(panels() & phase & 1))
       return i.addr;
     return i.addr + (i.addr < a(1) ? slotStep() : -slotStep());
   }
-  int64_t b(int64_t slot) const { return a(slot) + aBytes(); }
+  int64_t b(int64_t slot) const {
+    // Rotate B in reverse order (0, 2, 1). Every bank has its own
+    // non-overlapping A/B/C regions. B's phase may advance by stripe.
+    if (p.banks == "colored" && slot)
+      slot = 3 - slot;
+    return a(slot) + aBytes();
+  }
 };
 
 // Return the first failed proof or the empty string on success. The planner

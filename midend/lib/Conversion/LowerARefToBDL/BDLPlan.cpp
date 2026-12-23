@@ -149,37 +149,76 @@ struct Scheduler {
       tile(-1, [&] { writeback(); });
   }
 
+  void multiply(int64_t r, int64_t c, int64_t base = 0) {
+    Instruction &mma = add("rvm.mma");
+    mma.reg = Target::mRegs + r * cols + c;
+    mma.lhs = base + r;
+    mma.rhs = base + rows + c;
+  }
+
+  // The last K slice stays live in M registers on the backedge. A store
+  // consumes exactly one old Acc before we can seed it for the current tile.
+  // The initial tile skips all old operations, including the old E2 arrival.
+  void handoff() {
+    for (int64_t r = 0; r < rows; ++r)
+      for (int64_t c = 0; c < cols; ++c) {
+        tile(-1, [&] {
+          multiply(r, c);
+          accumulator(D, r, c);
+        });
+        if (r * cols + c < p.accHandoff)
+          accumulator(C, r, c);
+      }
+  }
+
   void compute(int64_t slot, bool retirePrevious = false) {
     int64_t steps = p.tk / Target::mmaK;
     int64_t issued = 0;
     auto group = [&](int64_t step) {
       return (step % p.groups) * (rows + cols);
     };
+    auto operand = [&](Descriptor role, int64_t index, int64_t step) {
+      int64_t reg = group(step) + (role == A ? 0 : rows) + index;
+      int64_t base = role == A ? l.a(slot) : l.b(slot);
+      int64_t width = role == A ? Target::mmaM : Target::mmaN;
+      memory(role, reg, base + index * width * p.tk + step * Target::mmaK,
+             p.tk);
+    };
     auto load = [&](int64_t step) {
       for (int64_t r = 0; r < rows; ++r)
-        memory(A, group(step) + r,
-               l.a(slot) + r * Target::mmaM * p.tk + step * Target::mmaK, p.tk);
+        operand(A, r, step);
       for (int64_t c = 0; c < cols; ++c)
-        memory(B, group(step) + rows + c,
-               l.b(slot) + c * Target::mmaN * p.tk + step * Target::mmaK, p.tk);
+        operand(B, c, step);
     };
-    if (p.groups == 2)
+    if (p.groups == 2 || p.lastUse)
       load(0);
-    for (int64_t s = 0; s < steps; ++s) {
+    int64_t bodySteps = steps - (p.accHandoff != 0);
+    for (int64_t s = 0; s < bodySteps; ++s) {
       // When a second register group fits, issue its loads before the
       // current MMAs. No barrier is needed within the RVM scoreboard.
-      if (p.groups == 1)
+      if (!p.lastUse && p.groups == 1)
         load(s);
-      else if (s + 1 < steps)
+      else if (p.groups == 2 && s + 1 < steps)
         load(s + 1);
       for (int64_t r = 0; r < rows; ++r)
         for (int64_t c = 0; c < cols; ++c) {
-          Instruction &mma = add("rvm.mma");
-          mma.reg = Target::mRegs + r * cols + c;
-          mma.lhs = group(s) + r;
-          mma.rhs = group(s) + rows + c;
+          multiply(r, c, group(s));
           if (p.independent()) {
             issueTransfers(++issued);
+            if (p.accHandoff && issued == p.accHandoff) {
+              tile(-1, [&] { drain(); });
+              for (int64_t n = issued; n < rows * cols; ++n)
+                accumulator(C, n / cols, n % cols);
+            }
+            // Row-major traversal consumes A[r] at the last column
+            // and B[c] at the last row. RVM register ordering protects
+            // the WAR edge. Only E2 completion releases the SPM input.
+            if (p.lastUse && s + 1 < steps) {
+              if (c + 1 == cols)
+                operand(A, r, s + 1);
+              if (r + 1 == rows)
+                operand(B, c, s + 1);
+            }
             continue;
           }
           // The prior D has its own SPM slot. Confirm any outstanding
@@ -286,7 +325,9 @@ struct Scheduler {
       wait(SeedReady);
     else
       wait(InputsReady, 3);
-    if (p.interleaveCD) {
+    if (p.accHandoff) {
+      handoff();
+    } else if (p.interleaveCD) {
       if (split)
         wait(InputsReady, 2);
       for (int64_t r = 0; r < rows; ++r)
@@ -301,7 +342,7 @@ struct Scheduler {
         wait(InputsReady, 2);
     }
     compute(0);
-    if (!p.interleaveCD) {
+    if (!p.interleaveCD && !p.accHandoff) {
       accumulators(D);
       drain();
     }
@@ -309,7 +350,11 @@ struct Scheduler {
     // Even a two-tile grid has a D(t-1) here, but no guard -2 ever ran.
     tile(2, [&] {
       wait(Written);
-      if (p.interleaveCD) {
+      if (p.accHandoff)
+        for (int64_t r = 0; r < rows; ++r)
+          for (int64_t c = 0; c < cols; ++c)
+            multiply(r, c);
+      if (p.interleaveCD || p.accHandoff) {
         accumulators(D);
         drain();
       }
@@ -367,8 +412,11 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
   if (plan.mode != "serial" && plan.mode != "double-buffer" &&
       plan.mode != "merge-ab-drain")
     return "expected serial, double-buffer or merge-ab-drain";
-  if (plan.banks != "split" && plan.banks != "compact")
-    return "expected banks=split or compact";
+  if (plan.banks != "split" && plan.banks != "compact" &&
+      plan.banks != "colored")
+    return "expected banks=split, compact or colored";
+  if (plan.banks == "colored" && (!plan.independent() || plan.inputStages != 3))
+    return "colored SPM requires three independent input stages";
   if ((plan.groups != 1 && plan.groups != 2) ||
       (plan.depth != 1 && plan.depth != 2))
     return "depth and groups must each be 1 or 2";
@@ -482,6 +530,7 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
   int64_t end = p.program.size(), steady = end, tail = end, repetitions = 0;
   int64_t mma = 0, sync = 0, bytes = 0, factor = 1;
   int64_t active = tiles, first = l.outerTiles();
+  bool prologue = false;
   for (auto [pc, i] : llvm::enumerate(p.program)) {
     json::Object fields{
         {"op", i.op},       {"id", i.id},     {"count", i.count},
@@ -494,12 +543,14 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
     if (i.op == "tile.begin") {
       // A first-only resident transfer occurs at each strip boundary
       // contained in the selected range of *target* tile ordinals.
+      prologue = i.delta == 0;
       const bool here = i.delta == 0 || i.delta == 2;
       active = here ? 1 : tiles - (i.delta == -2 ? 2 : 1);
       const int64_t lo = i.delta == 1 ? 1 : i.delta == 2 ? tiles - 1 : 0;
       first = divideCeil(lo + active, l.innerTiles()) -
               divideCeil(lo, l.innerTiles());
     } else if (i.op == "tile.end") {
+      prologue = false;
       active = tiles;
       first = l.outerTiles();
     } else if (i.op == "repeat.begin") {
@@ -521,7 +572,12 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
       int64_t size = i.desc == A   ? l.aBytes()
                      : i.desc == B ? l.bBytes()
                                    : l.cdBytes();
-      bytes += factor * size * (i.first ? first : active);
+      int64_t transfers = i.first ? first : active;
+      // A is populated once by the prologue. Every later stripe starts
+      // with the same physical generation, so only B and C need a DMA.
+      if (p.pinFirstA && i.role == "A" && !prologue)
+        transfers -= first;
+      bytes += factor * size * transfers;
     }
   }
   json::Object phases{{"prologue", json::Array{0, steady}},
@@ -532,6 +588,8 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
   int64_t spm = tiles ? (l.cSlots() + l.outputSlots()) * l.cdBytes() +
                             slots * (l.aBytes() + l.bBytes())
                       : 0;
+  if (p.pinFirstA)
+    spm += l.aBytes();
   json::Array buffers;
   auto allocation = [&](StringRef name, int64_t slot, int64_t addr,
                         int64_t size) {
@@ -549,6 +607,8 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
       allocation("A", s, l.a(s), l.aBytes());
       allocation("B", s, l.b(s), l.bBytes());
     }
+    if (p.pinFirstA)
+      allocation("A", slots, l.pinnedA(), l.aBytes());
     for (int64_t s = 0; s < l.outputSlots(); ++s)
       allocation("D", s, l.d(s), l.cdBytes());
   }
@@ -622,6 +682,14 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
       result["acc_groups"] = p.accGroups;
       result["interleave_cd"] = p.interleaveCD;
       result["input_events"] = p.inputEvents;
+      if (p.directCD)
+        result["direct_cd"] = true;
+      if (p.pinFirstA)
+        result["pin_first_a"] = true;
+      if (p.lastUse)
+        result["last_use"] = true;
+      if (p.accHandoff)
+        result["acc_handoff"] = p.accHandoff;
     }
     if (p.eventConsumer != "rvm")
       result["event_consumer"] = p.eventConsumer;

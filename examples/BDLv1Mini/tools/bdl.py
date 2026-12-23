@@ -530,13 +530,36 @@ def parse_args():
     parser.add_argument("--input-stages", type=int, choices=(2, 3))
     parser.add_argument("--acc-groups", type=int, choices=(1, 2))
     parser.add_argument("--interleave-cd", action="store_true", default=None)
+    parser.add_argument(
+        "--last-use",
+        action="store_true",
+        default=None,
+        help="reload each M register immediately after its last reader",
+    )
+    parser.add_argument(
+        "--acc-handoff",
+        type=int,
+        help="issue this many MMAs before the preceding tile's E2 arrival",
+    )
+    parser.add_argument(
+        "--pin-first-a",
+        action="store_true",
+        default=None,
+        help="preserve A[0] across N stripes with a dedicated SPM slot",
+    )
+    parser.add_argument(
+        "--direct-cd",
+        action="store_true",
+        default=None,
+        help="transfer whole C/D tiles using row-major DDR descriptors",
+    )
     parser.add_argument("--input-events", choices=("split", "merged"))
     parser.add_argument("--tile-m", type=int)
     parser.add_argument("--tile-n", type=int)
     parser.add_argument("--tile-k", type=int)
     parser.add_argument("--depth", type=int, choices=(1, 2))
     parser.add_argument("--groups", type=int, choices=(1, 2))
-    parser.add_argument("--banks", choices=("split", "compact"))
+    parser.add_argument("--banks", choices=("split", "compact", "colored"))
     parser.add_argument(
         "--resident",
         action=argparse.BooleanOptionalAction,
@@ -617,6 +640,10 @@ def compile_kernel(args):
             "input_stages",
             "acc_groups",
             "interleave_cd",
+            "last_use",
+            "pin_first_a",
+            "direct_cd",
+            "acc_handoff",
             "input_events",
         )
     }

@@ -130,6 +130,19 @@ template <typename IO, typename P> void config(IO &io, P &p) {
       io("acc_groups", p.accGroups);
       io("interleave_cd", p.interleaveCD);
       io("input_events", p.inputEvents);
+      // Omit opt-in features for backward-compatible plan round trips.
+      auto optional = [&](StringRef key, auto &value) {
+        if constexpr (std::is_same_v<IO, Reader>) {
+          if (io.dict.get(key))
+            io(key, value);
+        } else if (value) {
+          io(key, value);
+        }
+      };
+      optional("last_use", p.lastUse);
+      optional("acc_handoff", p.accHandoff);
+      optional("pin_first_a", p.pinFirstA);
+      optional("direct_cd", p.directCD);
     }
     if constexpr (std::is_same_v<IO, Reader>)
       io.bad |= p.pipeline.empty() || independent != p.independent();

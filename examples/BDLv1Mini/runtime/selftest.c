@@ -114,18 +114,22 @@ static void verify(const int8_t *a, const int8_t *b, const uint32_t *d) {
 
 void boot_main(void) {
   setup_board();
-  // Deliberately violate direct DMA alignment on the external buffers.
+  // Exercise the direct path when requested. Packed inputs deliberately
+  // violate DMA alignment. The host can also force the C/D fallback.
+#ifndef BDL_CD_SKEW
+#define BDL_CD_SKEW (BDL_DIRECT_CD ? 0 : 4)
+#endif
   const int empty = !BDL_M || !BDL_N;
   const uintptr_t cd_bytes = 4UL * BDL_M * BDL_N;
   struct buffer raw_a = reserve(empty ? 0 : (uintptr_t)BDL_M * BDL_K, 1);
   struct buffer raw_b = reserve(empty ? 0 : (uintptr_t)BDL_N * BDL_K, 1);
-  struct buffer raw_c = reserve(cd_bytes, 4);
-  struct buffer raw_d = BDL_INPLACE ? raw_c : reserve(cd_bytes, 4);
+  struct buffer raw_c = reserve(cd_bytes, BDL_CD_SKEW);
+  struct buffer raw_d = BDL_INPLACE ? raw_c : reserve(cd_bytes, BDL_CD_SKEW);
   int8_t *a = (int8_t *)raw_a.data, *b = (int8_t *)raw_b.data;
   uint32_t *c = (uint32_t *)raw_c.data, *d = (uint32_t *)raw_d.data;
   struct buffer pa = reserve(BDL_A_ROWS * BDL_TK, 0);
   struct buffer pb = reserve(BDL_B_ROWS * BDL_TK, 0);
-  struct buffer pc = reserve(BDL_CD_ROWS * BDL_TN * 4, 0);
+  struct buffer pc = reserve(BDL_CD_BYTES, 0);
   struct buffer pd = reserve(pc.size, 0);
   struct staging s = {(int8_t *)pa.data, (int8_t *)pb.data, (uint32_t *)pc.data,
                       (uint32_t *)pd.data};

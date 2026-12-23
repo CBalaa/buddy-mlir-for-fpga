@@ -123,6 +123,22 @@ def selftest_config(kernel):
     ):
         raise ValueError("unsupported DMA tile dimensions")
 
+    direct = int(macros.get("DIRECT_CD", 0))
+    if direct:
+        if (
+            direct != 1
+            or not cfg["INIT"]
+            or cfg["INPLACE"]
+            or cfg["RELU"]
+            or not 0 < m <= 65536
+            or not 0 < n <= 65536
+            or m % tm
+            or n % tn
+            or tn not in (32, 64)
+            or not 0 < k <= tk
+        ):
+            raise ValueError("unsupported direct C/D descriptor geometry")
+        cfg["DIRECT_CD"] = direct
     if not m or not n:
         return cfg
 
@@ -131,10 +147,11 @@ def selftest_config(kernel):
 
     mp, np, kp = padded(m, tm), padded(n, tn), padded(k, tk)
     sizes = [m * k, n * k, m * n * 4]
-    skews = [1, 1, 4]
+    cd_skew = 0 if direct else 4
+    skews = [1, 1, cd_skew]
     if not cfg["INPLACE"]:
         sizes.append(m * n * 4)
-        skews.append(4)
+        skews.append(cd_skew)
     sizes.extend([mp * kp, np * kp, 4 * mp * np, 4 * mp * np])
     cursor = 0x80200000
     for size, skew in zip(sizes, skews + [0] * 4):
@@ -426,12 +443,14 @@ def check_bin(exe, image, plan, clock_hz=DEFAULT_UART_CLOCK):
     tiles = mt * nt
     stripes = nt if plan.get("order", "nm") == "nm" else mt
     shared = stripes if plan["resident"] and tiles else tiles
+    # A pinned first row of A is loaded once across all N stripes.
+    inputs = tiles + shared - (stripes - 1 if plan.get("pin_first_a") else 0)
     expected = {
         "matched": plan["m"] * plan["n"],
         "guards": True,
         "uart_divisor": uart_divisor(clock_hz),
         "mma": plan["stats"]["mma"],
-        "dma": tiles * 2 + (tiles + shared) * panels,
+        "dma": tiles * 2 + inputs * panels,
         "rvv": tiles * plan["tm"] * plan["tn"] // 8 if plan["relu"] else 0,
     }
     for key, value in expected.items():
@@ -539,6 +558,8 @@ def build(
                 raise ValueError(
                     "kernel.c Event consumer differs from plan.json"
                 )
+            if plan.get("direct_cd", False) != config.get("DIRECT_CD", 0):
+                raise ValueError("kernel.c C/D layout differs from plan.json")
             if any(plan.get(key.lower()) != val for key, val in config.items()):
                 raise ValueError(
                     "kernel.c dimensions or ABI differ from plan.json"

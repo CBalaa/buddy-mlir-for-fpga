@@ -119,7 +119,9 @@ class _Storage:
     postpone when the dispatcher can safely reuse the slot.
     """
 
-    def __init__(self, plan, limit):
+    def __init__(self, stream, limit):
+        self.stream = stream
+        plan = stream.plan
         self.slots = plan["resources"]["spm"]
         self.limit = limit
         self.generation = Counter()
@@ -129,21 +131,6 @@ class _Storage:
         self.latest = {}
         self.require_drain = plan.get("event_consumer") == "rvv"
         self.pending_rvm = {}
-        target = plan["target"]
-        rows = plan["tm"] // target["mma_m"]
-        cols = plan["tn"] // target["mma_n"]
-        steps = plan["tk"] // target["mma_k"]
-        self.readers = {
-            "A": rows * steps,
-            "B": cols * steps,
-            "C": rows * cols,
-            "D": 1,
-        }
-        if plan["resident"]:
-            nm = plan.get("order", "nm") == "nm"
-            self.readers["B" if nm else "A"] *= plan["resources"][
-                "m_tiles" if nm else "n_tiles"
-            ]
 
     def change(self, task, time, state):
         if task["id"] >= self.limit or len(self.history) >= self.limit:
@@ -176,6 +163,7 @@ class _Storage:
         if not slot:
             raise ValueError("physical SPM operand outside slot")
         role = slot["role"]
+        readers = self.stream.readers(role, task["m"])
         name = role + str(slot["slot"])
         task["buffer"] = name
         task["generation"] = self.generation[name]
@@ -192,7 +180,7 @@ class _Storage:
                     raise ValueError(
                         "physical slot overwrite before completion"
                     )
-                self.remaining[name] = self.readers[role]
+                self.remaining[name] = readers
                 self.change(task, task["dispatch"], "Producing")
             elif op == "dma.load":
                 raise ValueError("physical slot overwritten with live readers")
@@ -201,7 +189,7 @@ class _Storage:
         elif op in ("rvm.load", "dma.store"):
             if self.remaining[name] <= 0:
                 raise ValueError("physical slot read without a producer")
-            if self.remaining[name] == self.readers[role]:
+            if self.remaining[name] == readers:
                 self.change(task, task["start"], "Consuming")
             self.remaining[name] -= 1
             self.latest[name] = max(self.latest.get(name, 0), task["end"])
@@ -239,7 +227,7 @@ class _Timing:
         }
         self.clock = self.submission = self.count = self.critical = 0
         self.trace = []
-        self.storage = _Storage(plan, machine["trace_limit"])
+        self.storage = _Storage(self.stream, machine["trace_limit"])
         self.stalls = Counter(
             fifo=0,
             inflight=0,
@@ -521,7 +509,9 @@ class _Timing:
             col += b["line"]
             offset += a["offset"]
         elif p["resident"] and task["role"] in ("A", "B"):
-            if task["role"] == "A" and p.get("order", "nm") == "mn":
+            if task["role"] == "A" and (
+                not self.stream.nm or (self.stream.pin_first_a and row == 0)
+            ):
                 col, w = 0, n
             elif task["role"] == "B" and p.get("order", "nm") == "nm":
                 row, h = 0, m

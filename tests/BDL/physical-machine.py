@@ -25,6 +25,8 @@ for key, value in (
     ("rvm_fifo", 0),
     ("rvv_fifo", True),
     ("advance_window", -1),
+    ("matrix_load_tail", -1),
+    ("matrix_load_tail", True),
     ("dma_completed", "wrong"),
     ("matrix_completed", "accept"),
     ("guess", 1),
@@ -124,6 +126,25 @@ assert e["start"] >= d["port_free"]
 a, b = run([mma, mma])
 assert b["start"] >= a["finish"]
 assert run([mma] * 9)[-1]["finish"] - run([mma])[0]["finish"] == 8 * 36
+
+# Patch15 Load timing experiment. The same bank and port can service
+# independent loads while the first register write is still pending.
+profile = Path(sys.path[0]).parent / "machines/bdl-v2-load13.json"
+assert configuration(profile) == dict(configuration(), matrix_load_tail=13)
+pair = [load, dict(load, bytes=1024, reg=8), mma]
+assert run(pair) == run(pair, matrix_load_tail=0)
+assert [i["finish"] for i in run(pair)] == [16, 48, 84]
+timed = simulate_stream(pair, profile)
+a, b, c = timed["instructions"]
+assert a["port_free"] == b["start"] == 16 and a["finish"] == 29
+assert b["port_free"] == 48 and b["finish"] == c["start"] == 61
+assert timed["metrics"]["unit_busy_cycles"]["m.load"] == 48
+assert timed["metrics"]["stalls"]["bank_conflict"] == 0
+assert a["completed"] == a["dispatch"] + 1
+assert run([load, load], matrix_load_tail=13)[1]["start"] == 29
+a, b = run([load, arrive], matrix_load_tail=13, matrix_completed="finish")
+assert a["completed"] == a["finish"] == b["start"] == 29
+assert b["event_time"] > a["finish"]
 
 store = dict(dma, op="dma.store", addr=0, event=2)
 assert run([dma, store])[1]["start"] < run([dma])[0]["finish"]

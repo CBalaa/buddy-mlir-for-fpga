@@ -9,6 +9,8 @@ python3 "$ex/tools/bdl.py" "$ex/gemm/relu.mlir" --pipeline both --check-passes -
 python3 "$ex/tools/inspect_plan.py" build/bdl-relu/plan.json --html build/bdl-relu/plan.html
 ```
 
+单面板 GEMM 的 32×64 排程、256³ 板测数据和参数扫描见[寄存器复用与跨块交接](../../docs/BDLv1Mini/WideGemm.md)。
+
 通过 `--pipeline serial`、`intra`、`inter`、`both` 选择串行、仅块内、仅块间或两者同时启用。下例固定搬运量，一次编译四份程序，并在 `build/bdl-compare/comparison.html` 生成可离线查看的对比及时间线。使用 `--order auto` 并去掉两个 `--no-*` 参数可让调度器根据共享机会选择遍历方向。运行结果的含义见[流水验证](../../docs/BDLv1Mini/PipelineValidation.md)。
 
 ```bash

@@ -47,7 +47,7 @@ def configuration(config=None):
         if key not in params or type(value) is not type(params[key]):
             raise ValueError(f"unknown or mistyped V2 parameter {key}")
         if type(value) is int and value < int(
-            key not in {"dma_latency", "event_latency"}
+            key not in {"dma_latency", "event_latency", "matrix_load_tail"}
         ):
             raise ValueError(f"invalid V2 parameter {key}")
         if key.endswith("_completed") and value not in (
@@ -267,13 +267,18 @@ class _Resources:
             length = _cycles(i["work"], self.p["vector_elements"])
         else:
             length = 1
-        # MMA initiation interval and result availability are distinct.
-        # A chain on the same Acc measures 36 cycles per dependent MMA.
+        # The port can accept another operation before the result is ready.
         self.free[unit] = start + length
         finish = self.free[unit]
         if op == "m.mma":
+            # A chain on the same Acc measures 36 cycles per dependent MMA.
             finish = max(finish, start + self.p["mma_latency"])
             i["port_free"] = self.free[unit]
+        elif op == "m.load" and self.p["matrix_load_tail"]:
+            # The tail delays the register write and prefix completion.
+            # The SPM bank reservation ends with the transfer.
+            i["port_free"] = finish
+            finish += self.p["matrix_load_tail"]
         self.busy[unit] += length
         for reg in reads:
             read_end = self.free[unit] if op == "m.mma" else finish

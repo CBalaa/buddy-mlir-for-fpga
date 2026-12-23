@@ -40,10 +40,14 @@ std::string checkLayout(const BDLPlan &p) {
   if ((!p.pipeline.empty() && (p.pipeline == "serial") != (p.depth == 1)) ||
       (p.pipeline == "inter" && p.mode != "double-buffer"))
     return "pipeline incompatible with synchronization mode";
-  if (p.banks != "split" && p.banks != "compact")
+  if (p.banks != "split" && p.banks != "compact" && p.banks != "colored")
     return "unknown SPM bank policy";
+  if (p.banks == "colored" && (!p.independent() || p.inputStages != 3))
+    return "colored SPM requires three independent input stages";
   if (p.groups != 1 && p.groups != 2)
     return "expected one or two M register groups";
+  if (p.lastUse && p.groups != 1)
+    return "last-use loads require one M register group";
   auto valid = [](int64_t tile, int64_t min, int64_t max) {
     return tile >= min && tile <= max && llvm::isPowerOf2_64(tile);
   };
@@ -57,19 +61,36 @@ std::string checkLayout(const BDLPlan &p) {
     return "insufficient Acc registers for output tile";
 
   Layout l(p);
+  if (p.pinFirstA && (!p.independent() || p.inputStages != 3 ||
+                      p.banks != "colored" || p.order != "nm" || !p.resident ||
+                      p.inputEvents != "merged" || l.outerTiles() < 2))
+    return "pinned A requires three colored stages, merged inputs and "
+           "resident B across multiple N stripes";
+  if (p.directCD && (!p.independent() || !p.init || p.inplace || p.relu ||
+                     p.m % p.tm || p.n % p.tn || p.m > 65536 || p.n > 65536 ||
+                     (p.tn != 32 && p.tn != 64) || l.panels() != 1))
+    return "direct C/D requires independent single-panel GEMM with separate "
+           "C and D, full 32- or 64-column tiles and 16-bit coordinates";
   if (p.independent()) {
     if (!p.inter() || !p.deferDrain || p.eventConsumer != "rvv" ||
         l.panels() != 1)
       return "independent schedule requires deferred single-panel RVV events";
-    int64_t limit = rows * cols * (p.tk / Target::mmaK);
+    int64_t steps = p.tk / Target::mmaK;
+    if (p.accHandoff && (!p.lastUse || p.interleaveCD ||
+                         p.inputEvents != "merged" || p.accGroups != 1 ||
+                         steps < 2 || p.accHandoff < 1 || p.accHandoff >= cols))
+      return "invalid per-Acc handoff configuration";
+    // In a handoff, the first few MMAs precede the previous E2 arrival.
+    // The final K step runs in the next iteration or in the epilogue.
+    int64_t limit = rows * cols * (steps - (p.accHandoff != 0));
     for (int64_t point :
          {p.drainAt, p.prefetchAt, p.writebackAt, p.writebackWaitAt})
-      if (point < 1 || point > limit)
+      if (point <= p.accHandoff || point > limit)
         return "independent issue point outside the MMA range";
     if (p.inputStages != 2 && p.inputStages != 3)
       return "expected two or three input stages";
-    if (p.inputStages == 3 && p.banks != "split")
-      return "three input stages require split SPM banks";
+    if (p.inputStages == 3 && p.banks == "compact")
+      return "three input stages require split or colored SPM banks";
     if ((p.accGroups != 1 && p.accGroups != 2) ||
         rows * cols * p.accGroups > Target::accRegs)
       return "invalid or oversized Acc register groups";
@@ -83,7 +104,7 @@ std::string checkLayout(const BDLPlan &p) {
       return "writeback before E2 completion or E3 descriptor release";
   } else if (p.prefetchAt || p.writebackAt || p.writebackWaitAt ||
              p.inputStages != 2 || p.accGroups != 1 || p.interleaveCD ||
-             p.inputEvents != "split") {
+             p.inputEvents != "split" || p.accHandoff || p.lastUse) {
     return "incomplete independent schedule configuration";
   }
   if (p.deferDrain && (p.eventConsumer != "rvv" || l.panels() != 1))
@@ -139,6 +160,8 @@ std::string checkLayout(const BDLPlan &p) {
   for (int64_t s = 0; s < l.inputSlots(); ++s)
     if (!allocate(l.a(s), l.aBytes()) || !allocate(l.b(s), l.bBytes()))
       return "SPM input allocation overlaps or crosses a bank";
+  if (p.pinFirstA && !allocate(l.pinnedA(), l.aBytes()))
+    return "pinned A allocation overlaps or crosses a bank";
   return {};
 }
 
@@ -167,6 +190,8 @@ struct TileVerifier {
   Layout l;
   const int64_t rows, cols, steps;
   bool first;
+  // On later stripe heads A[0] is the retained input instead of B.
+  bool reusePinnedA = false;
   std::array<Slot, 2> input[2];
   int64_t nextPanel[2] = {};
   Operand m[Target::mRegs];
@@ -194,6 +219,11 @@ struct TileVerifier {
 
   uint64_t loadMask(int64_t role) const {
     return (1ULL << (steps * (role == 0 ? rows : cols))) - 1;
+  }
+
+  bool reused(int64_t role) const {
+    return (role == 0 && reusePinnedA) ||
+           (p.resident && !first && "AB"[role] == p.residentRole());
   }
 
   std::string dma(const Instruction &i, int64_t offset) {
@@ -233,7 +263,7 @@ struct TileVerifier {
       if (i.addr != (desc ? l.b(s) : l.a(s)))
         return "DMA address outside assigned SPM slot";
       Slot &slot = input[desc][s];
-      if (i.first && !first) {
+      if (reused(desc)) {
         if (slot.version != panel || slot.pending || slot.borrowed)
           return "resident input unavailable for next tile";
         return {};
@@ -310,13 +340,12 @@ struct TileVerifier {
       // the RVM, so backpressure cannot create a wait cycle at any positive
       // queue capacity. A future arrival cannot unblock a stalled E6.
       if (i.first != (i.id == 0 && p.resident) || i.count <= 0 || !e.arrivals ||
-          i.count - (i.first && !first) != e.arrivals)
+          i.count - (i.first && (!first || reusePinnedA)) != e.arrivals)
         return "incorrect event arrival count or queue deadlock";
       if (i.id == 0) {
         if (p.inputEvents == "merged" && (!busy[2] || i.count != 3))
           return "merged input event must cover A, B and C";
-        int resident = p.residentRole() == 'A' ? 0 : 1;
-        if (!busy[1 - resident] || busy[resident] != (!p.resident || first) ||
+        if (busy[0] == reused(0) || busy[1] == reused(1) ||
             nextPanel[0] != nextPanel[1])
           return "incomplete A/B event";
       }
@@ -557,7 +586,7 @@ struct TileVerifier {
     if (!l.panels())
       return !events[0].bound;
     return nextPanel[0] == 1 && nextPanel[1] == 1 &&
-           events[0].arrivals == (p.resident && !first ? 1u : 2u) + merged;
+           events[0].arrivals == 2u - reused(0) - reused(1) + merged;
   }
 
   std::string finish(bool final) const {
@@ -790,23 +819,27 @@ std::string verifyWave(const BDLPlan &p) {
 struct IndependentVerifier {
   const BDLPlan &p;
   Layout l;
-  const int64_t accs, mmas, tiles, inner;
+  const int64_t accs, mmas, bodyMMAs, tiles, inner;
   std::optional<TileVerifier> live[4];
   // A descriptor has exactly one event role. Exclusivity of that event
   // through unbind plus the per-tile busy check proves descriptor ownership.
   int64_t bound[4] = {-1, -1, -1, -1};
   int64_t accOwner[Target::accRegs];
+  int64_t mOwner[Target::mRegs];
+  unsigned reloads = 0;
   int64_t lastReader[3][3];
   int64_t drained = -1, written = -1, handshake = -1;
-  bool configured = false;
-  int64_t t = 0, issued = 0, seeded = 0, pair = -1;
+  bool configured = false, pinnedReady = false;
+  int64_t t = 0, issued = 0, seeded = 0, pair = -1, pendingStore = -1;
   std::optional<int64_t> guard;
 
   explicit IndependentVerifier(const BDLPlan &p)
       : p(p), l(p), accs((p.tm / Target::mmaM) * (p.tn / Target::mmaN)),
-        mmas(accs * (p.tk / Target::mmaK)), tiles(l.tiles()),
+        mmas(accs * (p.tk / Target::mmaK)),
+        bodyMMAs(mmas - (p.accHandoff ? accs : 0)), tiles(l.tiles()),
         inner(l.innerTiles()) {
     std::fill_n(accOwner, Target::accRegs, -1);
+    std::fill_n(mOwner, Target::mRegs, -1);
     for (auto &role : lastReader)
       std::fill_n(role, 3, -1);
   }
@@ -816,6 +849,7 @@ struct IndependentVerifier {
   void begin(int64_t index) {
     auto &state = live[index % 4].emplace(p);
     state.first = index % inner == 0;
+    state.reusePinnedA = p.pinFirstA && index != 0 && state.first;
   }
 
   // Reserve the whole generation until its own E2. A later tile can
@@ -823,6 +857,18 @@ struct IndependentVerifier {
   std::string input(const Instruction &i, int64_t owner) {
     if (i.desc < 0 || i.desc > 2)
       return "invalid input descriptor";
+    // The dedicated A slot is written exactly once, outside the rotating
+    // slots. Only the first tile's E0 can publish it to all later stripes.
+    if (p.pinFirstA && i.desc == 0 && tile(owner).first) {
+      if (i.addr != l.a(0) || l.address(i, owner, owner / inner) != l.pinnedA())
+        return "first M tile does not target pinned A";
+      if (owner) {
+        if (!pinnedReady)
+          return "pinned A reused before its initial E0 acknowledgement";
+        tile(owner).input[0][0].version = 0;
+      }
+      return {};
+    }
     bool resident = p.resident && "ABC"[i.desc] == p.residentRole();
     int64_t slot = (resident ? owner / inner : owner) % p.inputStages;
     auto &last = lastReader[i.desc][slot];
@@ -847,8 +893,15 @@ struct IndependentVerifier {
     if (i.op == "rvm.load") {
       if (liveOwner != -1)
         return "Acc overwritten before preceding store";
-      if (p.interleaveCD && t && pair != i.reg)
+      if (t && (p.interleaveCD || seeded < p.accHandoff) && pair != i.reg)
         return "C seed must follow its paired D store";
+      if (p.accHandoff) {
+        if (seeded < p.accHandoff && issued)
+          return "missing leading C seed before handoff MMAs";
+        if (seeded >= p.accHandoff &&
+            (issued != p.accHandoff || (t && !tile(t - 1).events[2].arrivals)))
+          return "remaining C seeds require the handoff prefix and E2 arrival";
+      }
       bool waitBeforeC = p.interleaveCD || p.inputEvents == "merged";
       if (tile(owner).events[0].bound != !waitBeforeC)
         return "C seed disagrees with input event placement";
@@ -860,10 +913,50 @@ struct IndependentVerifier {
     } else if (i.op == "rvm.store") {
       if (owner - l.outputSlots() > written)
         return "D slot overwritten before E3 completion";
-      if (owner != t)
+      if (owner != t && (p.interleaveCD || seeded < p.accHandoff))
         pair = i.reg;
       liveOwner = -1;
     }
+    return {};
+  }
+
+  // Each tile tracks the exact reader masks of its M values. The last K
+  // step can now remain in these physical registers across the backedge.
+  // Only its final MMA reader releases a register for a subsequent load.
+  std::string operands(const Instruction &i, int64_t owner) {
+    if (i.op == "rvm.load") {
+      if (mOwner[i.reg] != -1)
+        return "physical M register overwritten with outstanding readers";
+      mOwner[i.reg] = owner;
+      reloads &= ~(1u << i.reg);
+    } else {
+      if (reloads)
+        return "missing next operand load after last MMA reader";
+      for (auto reg : {i.lhs, i.rhs}) {
+        if (mOwner[reg] != owner)
+          return "wrong physical M register generation";
+        const auto &value = tile(owner).m[reg];
+        if (!value.readers) {
+          mOwner[reg] = -1;
+          if (p.lastUse && value.step + 1 < tile(owner).steps)
+            reloads |= 1u << reg;
+        }
+      }
+    }
+    return {};
+  }
+
+  // At a handoff backedge every accumulator has exactly the last K
+  // update left. Its operands must already be live, with no partial new
+  // generation in either register file.
+  std::string handoffEdge() {
+    const auto &state = tile(t);
+    for (int64_t j = 0; j < accs; ++j)
+      if (accOwner[j] != t || state.acc[j].next != state.steps - 1)
+        return "missing Acc generation at handoff backedge";
+    for (int64_t j = 0; j < state.rows + state.cols; ++j)
+      if (mOwner[j] != t || state.m[j].step != state.steps - 1)
+        return "missing final M operand at handoff backedge";
     return {};
   }
 
@@ -873,11 +966,14 @@ struct IndependentVerifier {
     bool consume = op.starts_with("event.") && !bind;
     bool drain = (bind || op == "rvm.arrive") && i.id == 2;
     bool store = op == "rvm.store";
+    bool mma = op == "rvm.mma";
     bool inputWait = consume && (i.id == 0 || i.id == 1);
     bool writeback = (bind && i.id == 3) || op == "dma.store";
     int64_t owner = t;
     if (pair != -1 && !(op == "rvm.load" && i.role == "C"))
       return "interrupted D store and C seed pair";
+    if (pendingStore != -1 && (!store || i.reg != pendingStore))
+      return "handoff MMA must be followed by its D store";
     if (!configured) {
       if (guard != 0 || op != "rvm.config")
         return "expected initial RVM configuration";
@@ -905,7 +1001,18 @@ struct IndependentVerifier {
         return "E3 acknowledgement disagrees with writeback_wait_at";
     } else if (guard == -1) {
       owner = t - 1;
-      if (p.interleaveCD && (store || drain)) {
+      if (p.accHandoff && (mma || store || drain)) {
+        if (tile(t).events[0].bound)
+          return "handoff before current input acknowledgement";
+        if (drain) {
+          if (issued != p.accHandoff || seeded != p.accHandoff)
+            return "E2 arrival disagrees with acc_handoff";
+        } else {
+          if (issued || (store && pendingStore == -1))
+            return "misplaced final MMA or D store at handoff";
+          pendingStore = mma ? i.reg : -1;
+        }
+      } else if (p.interleaveCD && (store || drain)) {
         if (issued || (drain && seeded != accs))
           return "misplaced interleaved D store or E2 arrival";
       } else if (consume && i.id == 2) {
@@ -915,21 +1022,31 @@ struct IndependentVerifier {
         return "previous D submission disagrees with writeback_at";
       }
     } else if (guard == 2) {
-      if (issued != mmas)
-        return "final epilogue before all MMAs";
+      if (issued < bodyMMAs)
+        return "final epilogue before main MMA sequence";
       if (written < t - 1) {
         if (!(consume && i.id == 3))
           return "missing previous E3 acknowledgement in epilogue";
         owner = t - 1;
+      } else if (p.accHandoff && (mma || store || drain)) {
+        if (mma ? issued >= mmas : issued != mmas)
+          return "misplaced final MMA or store in handoff epilogue";
       } else if (!(p.interleaveCD && (store || drain)) && !writeback &&
                  !(consume && (i.id == 2 || i.id == 3))) {
         return "invalid final epilogue";
       }
     } else if (store || drain) {
-      if (p.interleaveCD || issued != mmas)
+      if (p.interleaveCD || p.accHandoff || issued != mmas)
         return "misplaced current D store or E2 arrival";
-    } else if (op == "rvm.mma" || (op == "rvm.load" && i.role != "C")) {
-      if (seeded != accs || tile(t).events[0].bound ||
+    } else if (mma || (op == "rvm.load" && i.role != "C")) {
+      if (p.accHandoff && t && tile(t - 1).stored != accs)
+        return "current operands before all handoff stores";
+      // With only one row an early MMA can already release its B
+      // register. Its successor load needs no additional C seeds.
+      int64_t need =
+          p.accHandoff && (!mma || issued < p.accHandoff) ? p.accHandoff : accs;
+      if (seeded < need || tile(t).events[0].bound ||
+          (mma && issued >= bodyMMAs) ||
           (p.interleaveCD && t && !issued && !tile(t - 1).events[2].arrivals))
         return "compute before inputs or interleaved E2 arrival";
     } else if (!inputWait && !(op == "rvm.load" && i.role == "C")) {
@@ -956,6 +1073,9 @@ struct IndependentVerifier {
     // second slot can still have a different page offset.
     if (store || op == "rvm.load") {
       int64_t addr = l.address(i, owner, owner / inner);
+      if (p.pinFirstA && state.first && i.role == "A" &&
+          addr - l.pinnedA() != i.addr - l.a(0))
+        return "first M tile does not read pinned A";
       bool cd = store || i.role == "C";
       int64_t bytes = (Target::mmaM - 1) * i.stride +
                       (cd ? 4 * Target::mmaN : Target::mmaK);
@@ -966,14 +1086,19 @@ struct IndependentVerifier {
       handshake = owner;
     if (op == "event.unbind") {
       handshake = bound[i.id] = -1;
+      if (p.pinFirstA && owner == 0 && i.id == 0)
+        pinnedReady = true;
       if (i.id == 2 && ++drained != owner)
         return "out-of-order E2 completion";
       if (i.id == 3 && ++written != owner)
         return "out-of-order E3 completion";
     }
-    if (op == "rvm.mma")
+    if (mma || (op == "rvm.load" && i.role != "C"))
+      if (auto error = operands(i, owner); !error.empty())
+        return error;
+    if (mma && owner == t)
       ++issued;
-    if (store || op == "rvm.mma" || (op == "rvm.load" && i.role == "C"))
+    if (store || mma || (op == "rvm.load" && i.role == "C"))
       return accumulator(i, owner);
     return {};
   }
@@ -1035,8 +1160,12 @@ struct IndependentVerifier {
                  std::to_string(pc) + " (" + i.op + "): " + error;
         }
       }
-      if (guard || handshake >= 0 || pair >= 0 || issued != mmas)
+      if (guard || handshake >= 0 || pair >= 0 || pendingStore >= 0 ||
+          reloads || issued != (t + 1 == tiles ? mmas : bodyMMAs))
         return "incomplete independent tile or interrupted handshake";
+      if (p.accHandoff && t + 1 < tiles)
+        if (auto error = handoffEdge(); !error.empty())
+          return error;
       if (t + 1 < tiles && !tile(t + 1).prefetched())
         return "missing next tile prefetch";
       if (t >= 2)

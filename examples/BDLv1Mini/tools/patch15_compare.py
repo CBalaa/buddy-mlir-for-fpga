@@ -235,7 +235,7 @@ def load_case(root, name):
     return evidence, stream
 
 
-def distance(stream):
+def distance(stream, tiles=64):
     """Count instructions strictly between m.arrive and the same event's WFE."""
     spans = []
     pending = None
@@ -263,7 +263,7 @@ def distance(stream):
                 }
             )
             pending = None
-    if pending is not None or len(spans) != 64 or len(event_ids) != 1:
+    if pending is not None or len(spans) != tiles or len(event_ids) != 1:
         raise ValueError("incomplete matrix drain sequence")
     return {
         "event": event_ids.pop(),
@@ -311,7 +311,6 @@ def score_image(folder, config=None, *, trace=None):
         "n": 256,
         "k": 256,
         "tm": 32,
-        "tn": 32,
         "tk": 256,
         "nk": True,
         "init": True,
@@ -321,10 +320,24 @@ def score_image(folder, config=None, *, trace=None):
     for key, value in abi.items():
         if plan.get(key) != value:
             raise ValueError(f"wrong Patch15 GEMM fixture ABI for {key}")
+    if plan.get("tn") not in (32, 64):
+        raise ValueError("wrong Patch15 GEMM fixture ABI for tn")
+    tiles = (256 // plan["tm"]) * (256 // plan["tn"])
+    # Each fingerprint covers the same A/B inputs, C and golden D.
+    # Packing changes their on-disk order but never the logical values.
+    expected_hash = PAYLOAD_SHA256
+    if plan.get("direct_cd"):
+        expected_hash = (
+            "6965bf8fa52c7b18e120e49462533e92a939263f7b91a81cd5712dd5166e40c8"
+        )
+    elif plan["tn"] == 64:
+        expected_hash = (
+            "fa594ef0c4ea168929e67894882a7eb51ec4fa6e9a8fcc6475a2b44405d38a8c"
+        )
     binary = (folder / "kernel.bin").read_bytes()
     payload_hash = hashlib.sha256(binary[0x40000:]).hexdigest()
-    if payload_hash != PAYLOAD_SHA256:
-        raise ValueError("BIN does not contain the packed website fixture")
+    if payload_hash != expected_hash:
+        raise ValueError("BIN does not contain the expected website fixture")
     dump = folder / "kernel.dump"
     text = dump.read_text()
     elf = folder / "kernel.elf"
@@ -355,7 +368,7 @@ def score_image(folder, config=None, *, trace=None):
     for name, expected in (
         ("m.mma", 2048),
         ("m.store", 256),
-        ("dma.store", 64),
+        ("dma.store", tiles),
         ("fence", 2),
     ):
         if counts[name] != expected:
@@ -371,7 +384,7 @@ def score_image(folder, config=None, *, trace=None):
             wait_cycles[inst["event"]] += max(
                 0, inst["event_time"] - inst["start"]
             )
-    spans = distance(rows)
+    spans = distance(rows, tiles)
     if trace:
         with Path(trace).open("w") as out:
             json.dump({**sim, "buffers": buffers}, out, separators=(",", ":"))

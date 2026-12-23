@@ -63,11 +63,14 @@ python3 "$tools/physical_machine.py" "$out/gemm/plan.json" \
 | E6 | 顺序双发射，16 条推进窗口 | 双发射为核配置。16 来自等待期间的直线序列，含最老未回执指令，不能据此确定 ROB 深度或分支代价 |
 | RVM | 入口 16，读写和 MMA 分端口，跟踪 M 与 Acc 的 RAW、WAR、WAW | 等待后入口实测 16 条 Load。后端访存、计算队列分别取 8、16，均为估计。每个引擎默认每拍派发一条 |
 | 回执 | 矩阵数据指令在派发后、DMA 在接收后各加一拍 | 可试 `matrix_completed` 为 `dispatch/start/finish` 和 `dma_completed` 为 `accept/dispatch/start/finish`。选 finish 时直接用完成时点。矩阵 CSR 和向量查询依赖序列按强同步估算 |
+| 矩阵加载 | 32 B/拍，读端口释放后的附加时延 `matrix_load_tail` 默认为 0 | [可选 13 拍配置](../../examples/BDLv1Mini/machines/bdl-v2-load13.json)将寄存器就绪和前缀完成推迟 13 拍，保持读端口和 Bank 的占用时长。旧波形支持这一假设，仍需单独标定 |
 | 矩阵计算 | 512 MAC/拍，16×16×32 MMA 占端口 16 拍，结果至少 36 拍后可读 | 同一 Acc 的依赖链与四 Acc 轮换实测支持区分延迟与吞吐。寄存器读取占用到 MMA 端口释放为止 |
 | 矩阵到达 | 前缀完成才发布，默认允许后续独立操作派发 | 两组等长换序支持此选择。设 `drain_on_arrive` 可测试串行假设。WFE 和向量到达保守阻塞本端后续派发 |
 | RVV | 16 项 VIB，4 项译码结果队列，独立 LSU 与 ALU | 实测区分寄存器运算与访存。未回执矩阵指令限制向量访存。向量等待后的连续访存间插入向量 ALU，可限制下一组访存。具体握手位置未知 |
 | DMA 与 SPM | 读写方向分开，入口及每方向在途量各取 4，32 B/拍，启动 4 拍 | 同向第二笔请求的接收时间未知。按指令覆盖区间独占一个 64 KiB Bank，包含 DMA 启动，未模拟逐拍仲裁 |
 | 其他 | Event 传播 1 拍，标量指令通常 1 拍 | 未标定取指、缓存、分支预测、全部配对规则及各配置寄存器的提交代价 |
+
+给 `bdl.py` 或 `sweep.py` 增加 `--physical-machine-v2 examples/BDLv1Mini/machines/bdl-v2-load13.json` 可复核该假设。加载的 `port_free` 和 `finish` 分离时，Buffer 生命周期保守追踪到 `finish`。模型参数不影响生成的机器码。新一组 256³ 反汇编回放与实板对照见[宽块 GEMM](WideGemm.md)。
 
 `unit_utilization` 用端口占用时间除以总周期，`e6_issue_utilization` 用指令数除以发射宽度与总周期的乘积。`arrive_pending` 表示没有阻止后续派发的前缀等待。`metrics.stalls` 还汇总引擎内延迟。引擎并发时，这些时间有重叠，不能相加得到总耗时，也不能当成可直接节省的周期。
 

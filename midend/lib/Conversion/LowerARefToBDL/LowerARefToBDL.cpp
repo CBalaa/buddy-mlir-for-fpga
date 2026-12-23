@@ -304,6 +304,20 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
   Option<std::string> inputEvents{
       *this, "input-events", llvm::cl::init("split"),
       llvm::cl::desc("Use split or merged input events")};
+  Option<bool> pinFirstA{
+      *this, "pin-first-a", llvm::cl::init(false),
+      llvm::cl::desc("Keep the first A tile resident across all N stripes")};
+  Option<bool> directCD{
+      *this, "direct-cd", llvm::cl::init(false),
+      llvm::cl::desc("Use row-major C and D DMA descriptors for full tiles")};
+  Option<bool> lastUse{
+      *this, "last-use", llvm::cl::init(false),
+      llvm::cl::desc(
+          "Reload each M operand immediately after its last reader")};
+  Option<int64_t> accHandoff{
+      *this, "acc-handoff", llvm::cl::init(0),
+      llvm::cl::desc(
+          "Start this many new MMAs before the previous E2 arrival")};
   Option<std::string> waitPlacement{
       *this, "wait-placement", llvm::cl::init("original"),
       llvm::cl::desc("Single-panel cross-tile waits: original, early-input, "
@@ -326,7 +340,7 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
       llvm::cl::desc("Requested live M register groups (1 or 2)")};
   Option<std::string> banks{
       *this, "banks", llvm::cl::init(BDLTargetInfo::banks),
-      llvm::cl::desc("Input slot bank policy (split or compact)")};
+      llvm::cl::desc("Input slot bank policy (split, compact or colored)")};
   Option<bool> resident{
       *this, "resident", llvm::cl::init(false),
       llvm::cl::desc(
@@ -394,7 +408,8 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
     if (drainAt.hasValue() || prefetchAt.hasValue() || writebackAt.hasValue() ||
         writebackWaitAt.hasValue() || inputStages.hasValue() ||
         accGroups.hasValue() || interleaveCD.hasValue() ||
-        inputEvents.hasValue()) {
+        inputEvents.hasValue() || pinFirstA.hasValue() || directCD.hasValue() ||
+        lastUse.hasValue() || accHandoff.hasValue()) {
       if (drainAt <= 0) {
         module.emitError("drain-at must be positive");
         return signalPassFailure();
@@ -408,6 +423,10 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
       p.accGroups = accGroups;
       p.interleaveCD = interleaveCD;
       p.inputEvents = inputEvents.getValue();
+      p.pinFirstA = pinFirstA;
+      p.directCD = directCD;
+      p.lastUse = lastUse;
+      p.accHandoff = accHandoff;
     }
     WaitPlacement placement = WaitPlacement::Original;
     if (waitPlacement == "early-input")
