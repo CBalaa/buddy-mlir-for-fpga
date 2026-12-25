@@ -1,1 +1,7 @@
 add_mlir_dialect(ARef aref)
+set(LLVM_TARGET_DEFINITIONS ARef.td)
+mlir_tablegen(ARefEnums.h.inc -gen-enum-decls)
+mlir_tablegen(ARefEnums.cpp.inc -gen-enum-defs)
+mlir_tablegen(ARefAttrs.h.inc -gen-attrdef-decls -attrdefs-dialect=aref)
+mlir_tablegen(ARefAttrs.cpp.inc -gen-attrdef-defs -attrdefs-dialect=aref)
+add_public_tablegen_target(BuddyARefAttributesIncGen)

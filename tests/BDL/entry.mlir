@@ -31,7 +31,7 @@
 // DIRECT: aref.program machine
 // DIRECT: aref.create
 // DIRECT: aref.with @dma
-// DIRECT: aref.copy
+// DIRECT: memref.copy
 // DIRECT: aref.with @rvm
 // DIRECT: linalg.matmul
 // TAIL: contract.producer = "test-frontend"

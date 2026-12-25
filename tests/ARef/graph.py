@@ -50,8 +50,8 @@ def closure(tasks, node):
     return seen
 
 
-# An explicit two-reader protocol and a subsequent write to the same
-# channel slot need no GEMM annotations to be simulated.
+# A two-consumer multi-stream broadcast and a two-lap single-slot reuse need no
+# GEMM annotations to be simulated.
 broadcast, reuse = simulate("tests/ARef/readers.mlir")
 assert [s["state"] for s in broadcast["states"]] == [
     "Producing",
@@ -67,8 +67,8 @@ assert first["buffer"] == second["buffer"]
 assert release["id"] in second["deps"]
 
 
-# Explicit aref.wait in a stream orders subsequent tasks on that stream
-# without creating artificial edges from unrelated earlier tasks.
+# Intra-stream memory dependencies order dependent transfers without adding
+# artificial edges from independent transfers on the same stream.
 control = """
 func.func @control(%src: memref<4xi8>) {
   aref.program machine({resources = {copy = {latency = 4 : i64, rate = 32 : i64}}}) {
@@ -76,11 +76,9 @@ func.func @control(%src: memref<4xi8>) {
       %a = memref.alloca() : memref<4xi8>
       %b = memref.alloca() : memref<4xi8>
       %c = memref.alloca() : memref<4xi8>
-      %x = aref.copy %src to %a : memref<4xi8> to memref<4xi8>
-      %y = aref.copy %src to %b : memref<4xi8> to memref<4xi8>
-      aref.wait[%y]
-      %z = aref.copy %src to %c : memref<4xi8> to memref<4xi8>
-      aref.wait[%x, %z]
+      memref.copy %src, %a : memref<4xi8> to memref<4xi8>
+      memref.copy %src, %b : memref<4xi8> to memref<4xi8>
+      memref.copy %b, %c : memref<4xi8> to memref<4xi8>
     }
   }
   return
@@ -109,20 +107,20 @@ def at(tasks, kind, m, n, panel=-1):
     )
 
 
-# Two stripes of two tiles each. With three live tiles allowed, only tile
-# four needs a completed store from lane 0. Neither the stripe boundary nor
-# the shared B publication introduces an all-tile barrier.
+# Two stripes of two tiles each. With three live accumulator lanes allowed,
+# only tile four (lane 0 wraparound) awaits lane 0's retired store before
+# reusing lane 0's accumulator.
 tasks = panels(16)
 assert sum(t["kind"] == "load_b" for t in tasks) == 6
 first_store = at(tasks, "store", 0, 0)["id"]
-assert first_store not in closure(tasks, at(tasks, "load_c", 0, 1))
-assert first_store in closure(tasks, at(tasks, "load_c", 1, 1))
+assert first_store not in closure(tasks, at(tasks, "matmul", 0, 1, 0))
+assert first_store in closure(tasks, at(tasks, "matmul", 1, 1, 0))
 first_dot = at(tasks, "matmul", 0, 0, 0)
 peer = at(tasks, "matmul", 1, 0, 0)
 assert first_dot["input_b"] == peer["input_b"]
 assert peer["input_a"] not in closure(tasks, first_dot)
 
-# The first input slot can be overwritten only after both consumers return.
+# The first shared B slot can be overwritten only after both consumers finish.
 reuse_deps = closure(tasks, at(tasks, "load_b", 0, 0, 2))
 assert {first_dot["id"], peer["id"]} <= reuse_deps
 prefetch = at(tasks, "load_b", 0, 0, 1)
@@ -148,5 +146,5 @@ for kind in ("load_a", "load_b"):
 tasks = panels(32)
 assert sum(t["kind"] == "load_b" for t in tasks) == 6
 assert at(tasks, "store", 0, 0)["id"] not in closure(
-    tasks, at(tasks, "load_c", 0, 1)
+    tasks, at(tasks, "matmul", 0, 1, 0)
 )

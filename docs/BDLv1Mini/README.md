@@ -19,7 +19,7 @@ python3 examples/BDLv1Mini/tools/compare.py --shape 64 64 768 --relu \
 | `inter` | 关 | 开 |
 | `both` | 开 | 开 |
 
-`bdl.py` 指定 `--pipeline` 即启用 ARef V3 的静态列表调度、多发射口顺序流生成、数值回放和时序报告。单独指定 `--timing`、逻辑分块、窗口、遍历、共享或机器配置时，默认策略为 `both`。不指定这些选项时保留直接物理规划入口。独立调用 `--convert-contract-to-aref` 默认生成 `both`。物理 `--mode` 选择同步协议，显式 `--mode serial` 或 `--depth 1` 会限制并行度。以 `mapping.json` 的 `actual` 为准。
+`bdl.py` 指定 `--pipeline` 即启用 Triton 风格 ARef 的静态列表调度、多发射口顺序流生成、数值回放和时序报告。单独指定 `--timing`、逻辑分块、窗口、遍历、共享或机器配置时，默认策略为 `both`。不指定这些选项时保留直接物理规划入口。独立调用 `--convert-contract-to-aref` 默认生成 `both`。物理 `--mode` 选择同步协议，显式 `--mode serial` 或 `--depth 1` 会限制并行度。以 `mapping.json` 的 `actual` 为准。
 
 ## 运行一次完整编译
 
@@ -58,8 +58,8 @@ python3 examples/BDLv1Mini/tools/bdl.py --shape 16 16 32 \
 | --- | --- | --- |
 | 同步入口 | 读取 MLIR 或构造静态 GEMM。验证已有 Contract，规范化 K 面板和私有缓冲区 | `kernel.input.mlir`、`kernel.tile.mlir` |
 | [Kernel Contract v1](../KernelContract.md) | 记录和核对访问、计算、来源及内容版本 | `kernel.contract.mlir` |
-| [ARef V3 多流排程](ARef.md) | 静态列表调度将 Contract 一步降级为内嵌顺序抽象机器的 `aref.program` 与按引擎分流的 `aref.with @dma/@rvm/@rvv` | `kernel.aref.mlir` |
-| [ARef 顺序模拟与验证](ARefMachine.md) | 三层协议/别名/无死锁校验，按严格顺序 FIFO 独立模拟各发射口并重放四态代际与数值 | `task_graph.json`、`ideal_schedule.json`、`ideal_metrics.json`、`ideal_timeline.html` |
+| [ARef 多流排程](ARef.md) | 静态列表调度将 Contract 一步降级为内嵌顺序抽象机器的 `aref.program` 与按引擎分流的 Triton 风格 `aref.with @dma/@rvm/@rvv` | `kernel.aref.mlir` |
+| [ARef 顺序模拟与验证](ARefMachine.md) | 三层协议/别名/无死锁校验，按严格顺序 FIFO 独立模拟各发射口并重放环形屏障相位与数值 | `task_graph.json`、`ideal_schedule.json`、`ideal_metrics.json`、`ideal_timeline.html` |
 | [规划与验证](Plan.md) | 选择物理 M/N/K 分块，分配 SPM、寄存器、描述符和 Event，检查单发射顺序和排空 | `kernel.planned.mlir`、`plan.json` |
 | 低层 BDL | 将计划实例化为 DMA、Event、RVM 和 RVV 操作，再次验证实际发射序列 | `kernel.bdl.mlir` |
 | [物理时序与映射](Wavefront.md)（v2） | 展开发射顺序，模拟独立队列和共享发射口，按有效区域匹配任务 | `physical_schedule.json`、`physical_metrics.json`、`physical_timeline.html`、`mapping.json` |
@@ -86,7 +86,7 @@ BDL 根据 `--tile-m`、`--tile-n`、`--tile-k` 独立选择物理分块。目�
 
 | 目的 | 文档 |
 | --- | --- |
-| 查看按发射口分流语法、四态通道与原地代际升级 | [ARef 与上层转换](ARef.md) |
+| 查看按发射口分流语法、Triton 风格环形通道与屏障降级 | [ARef 与上层转换](ARef.md) |
 | 配置严格顺序发射口、队列容量和在途上限 | [ARef 理想机器](ARefMachine.md) |
 | 追踪相邻块之间的交接和发射顺序 | [跨块映射](Wavefront.md) |
 | 对照 256³ GEMM 实测，复现最后读取重载、逐 Acc 交接和行主序直传 | [32×64 的物理排程](WideGemm.md) |

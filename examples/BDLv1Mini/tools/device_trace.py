@@ -198,6 +198,8 @@ def _execute(body, *, on_scalar=None):
                 value = _signed(int(args[1], 0) << 12, 32)
             elif op in ("mv", "sext.w", "neg"):
                 value = read(args[1]) * (-1 if op == "neg" else 1)
+            elif op == "zext.b":
+                value = read(args[1]) & 0xFF
             elif op in ("seqz", "snez"):
                 value = int((read(args[1]) == 0) == (op == "seqz"))
             elif len(args) == 3:

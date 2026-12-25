@@ -128,7 +128,8 @@ namespace {} // namespace
 bool signedRelu(linalg::GenericOp op, Value acc) {
   if (!op || op.getNumResults() || op.getOutputs().size() != 1 ||
       (acc && op.getOutputs()[0] != acc) || op.getInputs().size() > 1 ||
-      (!op.getInputs().empty() && op.getInputs()[0] != op.getOutputs()[0]) ||
+      (acc && !op.getInputs().empty() &&
+       op.getInputs()[0] != op.getOutputs()[0]) ||
       !llvm::hasSingleElement(op.getRegion()) || op.getNumLoops() != 2 ||
       op.getNumParallelLoops() != 2 ||
       !llvm::all_of(op.getIndexingMapsArray(),
@@ -146,7 +147,11 @@ bool signedRelu(linalg::GenericOp op, Value acc) {
         return &item == max || isa<arith::ConstantOp>(item);
       }))
     return false;
-  // An in-place generic may read the same matrix through its ins or outs.
+  // When `ins` is provided (out-of-place `@rvv` epilogue or explicit in-place
+  // `ins`), the clamped value must come from the input argument `arg0`.
+  if (!op.getInputs().empty())
+    return (max.getLhs() == body.getArgument(0) && zeroI32(max.getRhs())) ||
+           (max.getRhs() == body.getArgument(0) && zeroI32(max.getLhs()));
   return (llvm::is_contained(body.getArguments(), max.getLhs()) &&
           zeroI32(max.getRhs())) ||
          (llvm::is_contained(body.getArguments(), max.getRhs()) &&

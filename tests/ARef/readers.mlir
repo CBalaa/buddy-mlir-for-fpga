@@ -1,17 +1,24 @@
-// RUN: buddy-opt %s --aref-verify --aref-simulate -o %t
+// RUN: buddy-opt %s --aref-verify --aref-simulate="check-functional=true" -o %t
 // RUN: FileCheck %s < %t
 // RUN: buddy-opt %t --aref-verify -o %t.rt
 // RUN: diff %t %t.rt
+// RUN: buddy-opt %t --aref-assign-stage-phase --aref-verify --aref-simulate="check-functional=true" --aref-lower --aref-verify -o /dev/null
 
+// Multi-consumer broadcast across two streams (`@dma[0]` and `@dma[1]`) where
+// `Empty` barrier arrivalCount = 2 is inferred automatically (matching Triton
+// `NVWS` `@two_consumers`), plus two-lap slot reuse on a single-stage channel.
 // CHECK-LABEL: func.func @broadcast
 // CHECK: aref.program machine
-// CHECK: aref.create : <1 x memref<8xi8>>
-// CHECK: aref.with @dma
-// CHECK: aref.put.enter {{.*}} readers %
-// CHECK-COUNT-2: aref.get.enter
-// CHECK-COUNT-2: aref.get.exit
-// CHECK: aref.wait
-// CHECK: aref.destroy
+// CHECK: aref.create %{{.*}} : <memref<1x8xi8>>
+// CHECK: aref.with @dma {
+// CHECK: aref.put.enter
+// CHECK: aref.get.enter
+// CHECK: aref.get.exit {{.*}} [#aref.async_op<dma_store>]
+// CHECK: }
+// CHECK: aref.with @dma[1] {
+// CHECK: aref.get.enter
+// CHECK: aref.get.exit {{.*}} [#aref.async_op<dma_store>]
+// CHECK: }
 // CHECK: return
 module attributes {contract.abi = {args_disjoint = true}} {
   func.func @broadcast(%src: memref<8xi8>, %out0: memref<8xi8>, %out1: memref<8xi8>) {
@@ -19,34 +26,33 @@ module attributes {contract.abi = {args_disjoint = true}} {
       name = "in-order-issuers-offline-estimate",
       engines = {dma = "copy"},
       resources = {
-        copy = {num_units = 1 : i64, num_issuers = 1 : i64, queue_depth = 8 : i64, max_inflight = 12 : i64, issue_width = 1 : i64, initiation_interval = 1 : i64, latency = 4 : i64, rate = 32 : i64}
+        copy = {num_units = 2 : i64, num_issuers = 2 : i64, queue_depth = 8 : i64, max_inflight = 12 : i64, issue_width = 1 : i64, initiation_interval = 1 : i64, latency = 4 : i64, rate = 32 : i64}
       }
     }) {
-      %ch = aref.create : <1 x memref<8xi8>>
-      aref.with @dma {
-        %c0 = arith.constant 0 : index
-        %c2 = arith.constant 2 : index
-        %w, %slot = aref.put.enter %ch[%c0] gen %c0 readers %c2 : <1 x memref<8xi8>>
-        %t = aref.copy %src to %slot after(%w : !aref.lease<write>) : memref<8xi8> to memref<8xi8>
-        aref.put.exit %w after[%t]
+      %buf = memref.alloc() : memref<1x8xi8>
+      %ch = aref.create %buf : <memref<1x8xi8>>
+      aref.with @dma[0] {
+        %slot, %wtok = aref.put.enter %ch : <memref<1x8xi8>> -> memref<8xi8>, !aref.token
+        memref.copy %src, %slot : memref<8xi8> to memref<8xi8>
+        aref.put.exit %ch, %wtok [#aref.async_op<dma_load>] : <memref<1x8xi8>>
 
-        %x, %vx = aref.get.enter %ch[%c0] gen %c0 : <1 x memref<8xi8>>
-        %y, %vy = aref.get.enter %ch[%c0] gen %c0 : <1 x memref<8xi8>>
-        %a = aref.copy %vx to %out0 after(%x : !aref.lease<read>) : memref<8xi8> to memref<8xi8>
-        %b = aref.copy %vy to %out1 after(%y : !aref.lease<read>) : memref<8xi8> to memref<8xi8>
-        aref.get.exit %y after[%b]
-        aref.get.exit %x after[%a]
-        aref.wait[%a, %b]
+        %vx, %rtok0 = aref.get.enter %ch : <memref<1x8xi8>> -> memref<8xi8>, !aref.token
+        memref.copy %vx, %out0 : memref<8xi8> to memref<8xi8>
+        aref.get.exit %ch, %rtok0 [#aref.async_op<dma_store>] : <memref<1x8xi8>>
       }
-      aref.destroy %ch : <1 x memref<8xi8>>
+      aref.with @dma[1] {
+        %vy, %rtok1 = aref.get.enter %ch : <memref<1x8xi8>> -> memref<8xi8>, !aref.token
+        memref.copy %vy, %out1 : memref<8xi8> to memref<8xi8>
+        aref.get.exit %ch, %rtok1 [#aref.async_op<dma_store>] : <memref<1x8xi8>>
+      }
     }
     return
   }
 
-  // The second put.enter waits on the release of gen 0 on the same slot.
+  // The second put.enter automatically waits on the release of lap 0 on slot 0.
   // CHECK-LABEL: func.func @reuse
   // CHECK-COUNT-2: aref.put.enter
-  // CHECK: aref.wait
+  // CHECK-NOT: aref.wait
   func.func @reuse(%src: memref<8xi8>, %dst: memref<8xi8>) {
     aref.program machine({
       name = "in-order-issuers-offline-estimate",
@@ -55,26 +61,23 @@ module attributes {contract.abi = {args_disjoint = true}} {
         copy = {num_units = 1 : i64, num_issuers = 1 : i64, queue_depth = 8 : i64, max_inflight = 12 : i64, issue_width = 1 : i64, initiation_interval = 1 : i64, latency = 4 : i64, rate = 32 : i64}
       }
     }) {
-      %ch = aref.create : <1 x memref<8xi8>>
+      %buf = memref.alloc() : memref<1x8xi8>
+      %ch = aref.create %buf : <memref<1x8xi8>>
       aref.with @dma {
-        %c0 = arith.constant 0 : index
-        %c1 = arith.constant 1 : index
-        %w0, %s0 = aref.put.enter %ch[%c0] gen %c0 : <1 x memref<8xi8>>
-        %t0 = aref.copy %src to %s0 after(%w0 : !aref.lease<write>) : memref<8xi8> to memref<8xi8>
-        aref.put.exit %w0 after[%t0]
-        %r0, %v0 = aref.get.enter %ch[%c0] gen %c0 : <1 x memref<8xi8>>
-        %d0 = aref.copy %v0 to %dst after(%r0 : !aref.lease<read>) : memref<8xi8> to memref<8xi8>
-        aref.get.exit %r0 after[%d0]
+        %s0, %w0 = aref.put.enter %ch : <memref<1x8xi8>> -> memref<8xi8>, !aref.token
+        memref.copy %src, %s0 : memref<8xi8> to memref<8xi8>
+        aref.put.exit %ch, %w0 [#aref.async_op<dma_load>] : <memref<1x8xi8>>
+        %v0, %r0 = aref.get.enter %ch : <memref<1x8xi8>> -> memref<8xi8>, !aref.token
+        memref.copy %v0, %dst : memref<8xi8> to memref<8xi8>
+        aref.get.exit %ch, %r0 [#aref.async_op<dma_store>] : <memref<1x8xi8>>
 
-        %w1, %s1 = aref.put.enter %ch[%c0] gen %c1 : <1 x memref<8xi8>>
-        %t1 = aref.copy %src to %s1 after(%w1 : !aref.lease<write>) : memref<8xi8> to memref<8xi8>
-        aref.put.exit %w1 after[%t1]
-        %r1, %v1 = aref.get.enter %ch[%c0] gen %c1 : <1 x memref<8xi8>>
-        %d1 = aref.copy %v1 to %dst after(%r1 : !aref.lease<read>) : memref<8xi8> to memref<8xi8>
-        aref.get.exit %r1 after[%d1]
-        aref.wait[%d0, %d1]
+        %s1, %w1 = aref.put.enter %ch : <memref<1x8xi8>> -> memref<8xi8>, !aref.token
+        memref.copy %src, %s1 : memref<8xi8> to memref<8xi8>
+        aref.put.exit %ch, %w1 [#aref.async_op<dma_load>] : <memref<1x8xi8>>
+        %v1, %r1 = aref.get.enter %ch : <memref<1x8xi8>> -> memref<8xi8>, !aref.token
+        memref.copy %v1, %dst : memref<8xi8> to memref<8xi8>
+        aref.get.exit %ch, %r1 [#aref.async_op<dma_store>] : <memref<1x8xi8>>
       }
-      aref.destroy %ch : <1 x memref<8xi8>>
     }
     return
   }

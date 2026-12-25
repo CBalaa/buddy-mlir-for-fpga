@@ -1,4 +1,4 @@
-//===- ARef.h - Multi-issuer in-order asynchronous dialect ------*- C++ -*-===//
+//===- ARef.h - Triton-style asynchronous references ------------*- C++ -*-===//
 //
 // Licensed under the Apache License, Version 2.0. See LICENSE for details.
 //
@@ -14,18 +14,17 @@
 #include "mlir/IR/Dialect.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
-#include "llvm/ADT/Hashing.h"
 #include "llvm/Support/JSON.h"
 
-namespace buddy::aref {
-enum class LeaseKind : uint32_t { Read = 0, Write = 1, Modify = 2 };
-
-inline llvm::hash_code hash_value(LeaseKind kind) {
-  return llvm::hash_value(static_cast<uint32_t>(kind));
-}
-} // namespace buddy::aref
-
 #include "ARef/ARefDialect.h.inc"
+#include "ARef/ARefEnums.h.inc"
+
+#define GET_ATTRDEF_CLASSES
+#include "ARef/ARefAttrs.h.inc"
+
+namespace buddy::aref {
+using AsyncOpAttr = AsyncOpKindAttr;
+} // namespace buddy::aref
 
 #define GET_TYPEDEF_CLASSES
 #include "ARef/ARefTypes.h.inc"
@@ -48,11 +47,18 @@ mlir::DictionaryAttr machineToAttr(mlir::MLIRContext *ctx,
 mlir::LogicalResult parseMachineAttr(mlir::Operation *op,
                                      mlir::DictionaryAttr attr,
                                      Machine &machine);
+mlir::LogicalResult parseProgramMachine(ProgramOp program, Machine &machine);
 mlir::LogicalResult parseMachineJson(mlir::Operation *op, llvm::StringRef text,
                                      Machine &machine);
 llvm::json::Object machineToJson(const Machine &machine);
 mlir::FailureOr<std::string> resolveStreamResource(WithOp stream,
                                                    const Machine &machine);
+mlir::ArrayAttr makeAsyncOpArrayAttr(mlir::MLIRContext *ctx,
+                                     llvm::ArrayRef<AsyncOpKind> kinds);
+llvm::SmallVector<AsyncOpKind> parseAsyncOpArrayAttr(mlir::ArrayAttr attr);
+
+mlir::LogicalResult assignARefStagePhase(mlir::func::FuncOp function);
+mlir::LogicalResult lowerARefToBarriers(mlir::func::FuncOp function);
 
 void registerARefPasses();
 mlir::LogicalResult verifyARef(mlir::func::FuncOp function);

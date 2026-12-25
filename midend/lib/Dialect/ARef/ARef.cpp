@@ -1,4 +1,4 @@
-//===- ARef.cpp - Multi-issuer in-order asynchronous dialect --------------===//
+//===- ARef.cpp - Triton-style asynchronous references --------------------===//
 //
 // Licensed under the Apache License, Version 2.0. See LICENSE for details.
 //
@@ -7,6 +7,7 @@
 #include "ARef/ARef.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -19,6 +20,10 @@ using namespace mlir;
 using namespace buddy::aref;
 
 #include "ARef/ARefDialect.cpp.inc"
+#include "ARef/ARefEnums.cpp.inc"
+
+#define GET_ATTRDEF_CLASSES
+#include "ARef/ARefAttrs.cpp.inc"
 
 #define GET_TYPEDEF_CLASSES
 #include "ARef/ARefTypes.cpp.inc"
@@ -27,6 +32,10 @@ using namespace buddy::aref;
 #include "ARef/ARef.cpp.inc"
 
 void ARefDialect::initialize() {
+  addAttributes<
+#define GET_ATTRDEF_LIST
+#include "ARef/ARefAttrs.cpp.inc"
+      >();
   addTypes<
 #define GET_TYPEDEF_LIST
 #include "ARef/ARefTypes.cpp.inc"
@@ -42,63 +51,98 @@ void ARefDialect::initialize() {
 //===----------------------------------------------------------------------===//
 
 LogicalResult RefType::verify(function_ref<InFlightDiagnostic()> emitError,
-                              int64_t depth, MemRefType elementType) {
-  if (depth < 1)
-    return emitError() << "expected positive ARef channel depth, got " << depth;
-  if (!elementType || elementType.getRank() < 1 ||
-      !elementType.hasStaticShape() || elementType.getMemorySpace() ||
-      !elementType.getLayout().isIdentity())
-    return emitError()
-           << "expected a static identity-layout ARef slot memref, got "
-           << elementType;
-  int64_t count = 1;
-  for (int64_t dim : elementType.getShape()) {
-    if (dim < 0 || llvm::MulOverflow(count, dim, count))
-      return emitError() << "ARef slot shape overflows signed extent";
+                              ArrayRef<MemRefType> bufferTypes) {
+  if (bufferTypes.empty())
+    return emitError() << "expected at least one multi-buffered memref in ARef";
+  int64_t expectedDepth = -1;
+  for (MemRefType ty : bufferTypes) {
+    if (!ty || ty.getRank() < 2 || !ty.hasStaticShape() ||
+        !ty.getLayout().isIdentity())
+      return emitError() << "expected a static identity-layout multi-buffered "
+                            "memref of rank >= 2, got "
+                         << ty;
+    int64_t depth = ty.getDimSize(0);
+    if (depth < 1)
+      return emitError() << "expected positive ARef stage depth, got " << depth;
+    if (expectedDepth < 0)
+      expectedDepth = depth;
+    else if (depth != expectedDepth)
+      return emitError() << "mismatched leading stage depth across ARef "
+                            "buffers ("
+                         << depth << " vs " << expectedDepth << ")";
+    int64_t count = 1;
+    for (int64_t dim : ty.getShape()) {
+      if (dim < 0 || llvm::MulOverflow(count, dim, count))
+        return emitError() << "ARef buffer shape overflows signed extent";
+    }
   }
   return success();
 }
 
+MemRefType RefType::getSlotType(size_t index) const {
+  MemRefType ty = getBufferTypes()[index];
+  return MemRefType::get(ty.getShape().drop_front(1), ty.getElementType(),
+                         MemRefLayoutAttrInterface{}, ty.getMemorySpace());
+}
+
+SmallVector<MemRefType> RefType::getSlotTypes() const {
+  SmallVector<MemRefType> slots;
+  slots.reserve(getBufferTypes().size());
+  for (size_t i = 0, e = getBufferTypes().size(); i < e; ++i)
+    slots.push_back(getSlotType(i));
+  return slots;
+}
+
 Type RefType::parse(AsmParser &parser) {
   SMLoc loc = parser.getCurrentLocation();
-  int64_t depth = 0;
-  MemRefType elementType;
-  if (parser.parseLess() || parser.parseInteger(depth) ||
-      parser.parseKeyword("x") || parser.parseType(elementType) ||
-      parser.parseGreater())
+  if (parser.parseLess())
     return Type();
-  return parser.getChecked<RefType>(loc, parser.getContext(), depth,
-                                    elementType);
+  SmallVector<MemRefType> buffers;
+  do {
+    MemRefType ty;
+    if (parser.parseType(ty))
+      return Type();
+    buffers.push_back(ty);
+  } while (succeeded(parser.parseOptionalComma()));
+  if (parser.parseGreater())
+    return Type();
+  return parser.getChecked<RefType>(loc, parser.getContext(), buffers);
 }
 
 void RefType::print(AsmPrinter &printer) const {
-  printer << "<" << getDepth() << " x " << getElementType() << ">";
+  printer << "<";
+  llvm::interleaveComma(getBufferTypes(), printer);
+  printer << ">";
 }
 
-Type LeaseType::parse(AsmParser &parser) {
-  StringRef kw;
-  if (parser.parseLess() || parser.parseKeyword(&kw) || parser.parseGreater())
-    return Type();
-  LeaseKind kind;
-  if (kw == "read")
-    kind = LeaseKind::Read;
-  else if (kw == "write")
-    kind = LeaseKind::Write;
-  else if (kw == "modify")
-    kind = LeaseKind::Modify;
-  else {
-    parser.emitError(parser.getNameLoc(),
-                     "expected read, write or modify ARef lease");
-    return Type();
-  }
-  return get(parser.getContext(), kind);
+LogicalResult BarrierType::verify(function_ref<InFlightDiagnostic()> emitError,
+                                  int64_t depth) {
+  if (depth < 1)
+    return emitError() << "expected positive ARef barrier depth, got " << depth;
+  return success();
 }
 
-void LeaseType::print(AsmPrinter &printer) const {
-  StringRef kw = getKind() == LeaseKind::Read    ? "read"
-                 : getKind() == LeaseKind::Write ? "write"
-                                                 : "modify";
-  printer << "<" << kw << ">";
+//===----------------------------------------------------------------------===//
+// AsyncOp Attribute Helpers
+//===----------------------------------------------------------------------===//
+
+ArrayAttr buddy::aref::makeAsyncOpArrayAttr(MLIRContext *ctx,
+                                            ArrayRef<AsyncOpKind> kinds) {
+  SmallVector<Attribute> attrs;
+  attrs.reserve(kinds.size());
+  for (AsyncOpKind kind : kinds)
+    attrs.push_back(AsyncOpAttr::get(ctx, kind));
+  return ArrayAttr::get(ctx, attrs);
+}
+
+SmallVector<AsyncOpKind> buddy::aref::parseAsyncOpArrayAttr(ArrayAttr attr) {
+  SmallVector<AsyncOpKind> kinds;
+  if (!attr)
+    return kinds;
+  kinds.reserve(attr.size());
+  for (Attribute item : attr)
+    kinds.push_back(cast<AsyncOpAttr>(item).getValue());
+  return kinds;
 }
 
 //===----------------------------------------------------------------------===//
@@ -133,17 +177,33 @@ LogicalResult requireStreamScope(Operation *op) {
   return success();
 }
 
-LogicalResult checkLocalStreamValues(Operation *op) {
+LogicalResult checkLocalStreamTokens(Operation *op) {
   WithOp stream = op->getParentOfType<WithOp>();
   if (!stream)
     return op->emitOpError("must reside inside an 'aref.with' stream");
   for (Value v : op->getOperands()) {
-    if (!isa<buddy::aref::LeaseType, buddy::aref::TokenType>(v.getType()))
+    if (!isa<buddy::aref::TokenType>(v.getType()))
       continue;
     Region *defRegion = v.getParentRegion();
     if (!defRegion || !stream->isAncestor(defRegion->getParentOp()))
       return op->emitOpError(
-          "cannot reference an ARef lease or token from another stream");
+          "cannot reference an ARef token from another stream");
+  }
+  return success();
+}
+
+LogicalResult verifySlotResults(Operation *op, Value refVal,
+                                ValueRange slotResults) {
+  auto refTy = cast<RefType>(refVal.getType());
+  SmallVector<MemRefType> expected = refTy.getSlotTypes();
+  if (slotResults.size() != expected.size())
+    return op->emitOpError("expected ")
+           << expected.size() << " slot buffer result(s) for " << refTy
+           << ", got " << slotResults.size();
+  for (auto [got, exp] : llvm::zip(slotResults.getTypes(), expected)) {
+    if (got != exp)
+      return op->emitOpError("slot buffer type ")
+             << got << " does not match expected " << exp;
   }
   return success();
 }
@@ -248,6 +308,14 @@ LogicalResult buddy::aref::parseMachineAttr(Operation *op, DictionaryAttr attr,
   return success();
 }
 
+LogicalResult buddy::aref::parseProgramMachine(ProgramOp program,
+                                               Machine &machine) {
+  if (auto attr = program.getMachine())
+    return parseMachineAttr(program, *attr, machine);
+  machine = defaultMachine();
+  return success();
+}
+
 LogicalResult buddy::aref::parseMachineJson(Operation *op, StringRef text,
                                             Machine &machine) {
   machine = Machine{};
@@ -347,20 +415,23 @@ FailureOr<std::string> buddy::aref::resolveStreamResource(WithOp stream,
 }
 
 //===----------------------------------------------------------------------===//
-// Operation Verifiers
+// Operation Builders & Verifiers
 //===----------------------------------------------------------------------===//
+
+DictionaryAttr ProgramOp::getEffectiveMachineAttr() {
+  if (auto attr = getMachine())
+    return *attr;
+  return machineToAttr(getContext(), defaultMachine());
+}
 
 LogicalResult ProgramOp::verify() {
   Machine m;
-  if (failed(parseMachineAttr(getOperation(), getMachine(), m)))
+  if (failed(parseProgramMachine(*this, m)))
     return failure();
   std::set<std::pair<std::string, int64_t>> seenIssuers;
-  bool sawWith = false, sawDestroy = false;
+  bool sawWith = false;
   for (Operation &op : getBody().front()) {
     if (auto stream = dyn_cast<WithOp>(op)) {
-      if (sawDestroy)
-        return stream.emitOpError(
-            "issuer streams must precede channel destroy operations");
       sawWith = true;
       auto res = resolveStreamResource(stream, m);
       if (failed(res))
@@ -368,12 +439,19 @@ LogicalResult ProgramOp::verify() {
       if (!seenIssuers.emplace(*res, stream.getIssuer()).second)
         return stream.emitOpError("duplicate ARef issuer stream for resource '")
                << *res << "'[" << stream.getIssuer() << "]";
-    } else if (isa<CreateOp>(op)) {
-      if (sawWith || sawDestroy)
-        return op.emitOpError(
-            "channels must be created before issuer streams in aref.program");
-    } else if (isa<DestroyOp>(op)) {
-      sawDestroy = true;
+    } else if (isa<CreateOp, InitBarrierOp>(op)) {
+      if (sawWith)
+        return op.emitOpError("ARef channels and barriers must be declared "
+                              "before 'aref.with' streams");
+    } else if (isa<memref::AllocOp, memref::AllocaOp>(op)) {
+      if (sawWith)
+        return op.emitOpError("multi-buffered backing allocations in "
+                              "'aref.program' must precede 'aref.with' "
+                              "streams");
+    } else if (isa<memref::DeallocOp>(op)) {
+      if (!sawWith)
+        return op.emitOpError("backing deallocations in 'aref.program' must "
+                              "follow 'aref.with' streams");
     } else if (isa<ViewLikeOpInterface>(op)) {
       if (!isMemoryEffectFree(&op) || op.getNumRegions())
         return op.emitOpError("expected a pure view operation in aref.program");
@@ -389,88 +467,131 @@ LogicalResult WithOp::verify() {
   if (!program)
     return emitOpError("must reside directly inside 'aref.program'");
   Machine m;
-  if (failed(parseMachineAttr(program, program.getMachine(), m)))
+  if (failed(parseProgramMachine(program, m)))
     return failure();
   return success(succeeded(resolveStreamResource(*this, m)));
 }
 
-LogicalResult PutEnterOp::verify() { return requireStreamScope(*this); }
-
-LogicalResult PutExitOp::verify() { return checkLocalStreamValues(*this); }
-
-LogicalResult ModifyEnterOp::verify() { return requireStreamScope(*this); }
-
-LogicalResult ModifyExitOp::verify() { return checkLocalStreamValues(*this); }
-
-LogicalResult GetEnterOp::verify() { return requireStreamScope(*this); }
-
-LogicalResult GetExitOp::verify() { return checkLocalStreamValues(*this); }
-
-LogicalResult WaitOp::verify() { return checkLocalStreamValues(*this); }
-
-void CopyOp::getEffects(
-    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
-  effects.emplace_back(MemoryEffects::Read::get(),
-                       &getOperation()->getOpOperand(0));
-  effects.emplace_back(MemoryEffects::Write::get(),
-                       &getOperation()->getOpOperand(1));
+void CreateOp::build(OpBuilder &builder, OperationState &state,
+                     ValueRange buffers) {
+  SmallVector<MemRefType> types;
+  types.reserve(buffers.size());
+  for (Value buf : buffers)
+    types.push_back(cast<MemRefType>(buf.getType()));
+  auto refTy = RefType::get(builder.getContext(), types);
+  build(builder, state, refTy, buffers);
 }
 
-LogicalResult CopyOp::verify() {
-  if (failed(checkLocalStreamValues(*this)))
-    return failure();
-  auto src = getSource().getType();
-  auto dst = getTarget().getType();
-  if (src.getElementType() != dst.getElementType() ||
-      failed(verifyCompatibleShape(src, dst)))
-    return emitOpError("expects compatible source and destination tiles");
+LogicalResult CreateOp::verify() {
+  if (getBuffers().empty())
+    return emitOpError("expected at least one multi-buffered memref operand");
   return success();
 }
 
-LogicalResult ExecuteOp::verify() {
-  if (failed(checkLocalStreamValues(*this)))
+void BufferOp::build(OpBuilder &builder, OperationState &state, Value ref,
+                     Value token) {
+  SmallVector<MemRefType> slots = cast<RefType>(ref.getType()).getSlotTypes();
+  SmallVector<Type> resTypes(slots.begin(), slots.end());
+  build(builder, state, resTypes, ref, token, Value());
+}
+
+LogicalResult BufferOp::verify() {
+  if (failed(checkLocalStreamTokens(*this)))
     return failure();
-  Block &body = getBody().front();
-  if (!body.getArguments().empty())
-    return emitOpError("execute body must not take block arguments");
-  auto handle = [](Type type) {
-    return isa<buddy::aref::RefType, buddy::aref::LeaseType,
-               buddy::aref::TokenType>(type);
-  };
-  unsigned linalgCount = 0;
-  for (Operation &top : body) {
-    if (llvm::any_of(top.getOperandTypes(), handle) ||
-        llvm::any_of(top.getResultTypes(), handle))
-      return emitOpError("unexpected captured ARef handle in execute body");
-    if (auto linalgOp = dyn_cast<linalg::LinalgOp>(top)) {
-      if (top.getNumResults() || !linalgOp.hasPureBufferSemantics())
-        return emitOpError(
-            "expects bufferized Linalg operations without SSA results");
-      ++linalgCount;
-      WalkResult inner = top.walk([&](Operation *nested) {
-        if (llvm::any_of(nested->getOperandTypes(), handle) ||
-            llvm::any_of(nested->getResultTypes(), handle))
-          return WalkResult::interrupt();
-        if (nested == &top || isa<linalg::YieldOp>(nested))
-          return WalkResult::advance();
-        if (!isMemoryEffectFree(nested) ||
-            llvm::any_of(nested->getOperandTypes(),
-                         llvm::IsaPred<BaseMemRefType>))
-          return WalkResult::interrupt();
-        return WalkResult::advance();
-      });
-      if (inner.wasInterrupted())
-        return emitOpError("unexpected effect in Linalg scalar computation or "
-                           "captured ARef handle");
-    } else if (isa<ViewLikeOpInterface>(top)) {
-      if (!isMemoryEffectFree(&top) || top.getNumRegions())
-        return emitOpError("expected pure view operation in execute body");
-    } else if (!isa<arith::ConstantOp>(top)) {
-      return emitOpError(
-          "expected bufferized Linalg, pure view or constant in execute body");
-    }
-  }
-  if (!linalgCount)
-    return emitOpError("expects at least one bufferized Linalg operation");
+  return verifySlotResults(*this, getRef(), getBuffers());
+}
+
+void PutEnterOp::build(OpBuilder &builder, OperationState &state, Value ref) {
+  build(builder, state, ref, Value(), Value());
+}
+
+void PutEnterOp::build(OpBuilder &builder, OperationState &state, Value ref,
+                       Value stage, Value phase) {
+  SmallVector<MemRefType> slots = cast<RefType>(ref.getType()).getSlotTypes();
+  SmallVector<Type> bufTypes(slots.begin(), slots.end());
+  build(builder, state, bufTypes, TokenType::get(builder.getContext()), ref,
+        stage, phase);
+}
+
+LogicalResult PutEnterOp::verify() {
+  if (failed(requireStreamScope(*this)))
+    return failure();
+  if (static_cast<bool>(getStage()) != static_cast<bool>(getPhase()))
+    return emitOpError("stage and phase must both be present or both omitted");
+  return verifySlotResults(*this, getRef(), getBuffers());
+}
+
+void PutExitOp::build(OpBuilder &builder, OperationState &state, Value ref,
+                      Value token, ArrayAttr asyncOps) {
+  build(builder, state, ref, token, Value(), asyncOps);
+}
+
+void PutExitOp::build(OpBuilder &builder, OperationState &state, Value ref,
+                      Value token, ArrayRef<AsyncOpKind> kinds) {
+  build(builder, state, ref, token, Value(),
+        makeAsyncOpArrayAttr(builder.getContext(), kinds));
+}
+
+LogicalResult PutExitOp::verify() {
+  if (failed(checkLocalStreamTokens(*this)))
+    return failure();
+  if (getAsyncOps().empty())
+    return emitOpError("expected at least one #aref.async_op attribute");
+  return success();
+}
+
+void GetEnterOp::build(OpBuilder &builder, OperationState &state, Value ref) {
+  build(builder, state, ref, Value(), Value());
+}
+
+void GetEnterOp::build(OpBuilder &builder, OperationState &state, Value ref,
+                       Value stage, Value phase) {
+  SmallVector<MemRefType> slots = cast<RefType>(ref.getType()).getSlotTypes();
+  SmallVector<Type> bufTypes(slots.begin(), slots.end());
+  build(builder, state, bufTypes, TokenType::get(builder.getContext()), ref,
+        stage, phase);
+}
+
+LogicalResult GetEnterOp::verify() {
+  if (failed(requireStreamScope(*this)))
+    return failure();
+  if (static_cast<bool>(getStage()) != static_cast<bool>(getPhase()))
+    return emitOpError("stage and phase must both be present or both omitted");
+  return verifySlotResults(*this, getRef(), getBuffers());
+}
+
+void GetExitOp::build(OpBuilder &builder, OperationState &state, Value ref,
+                      Value token, ArrayAttr asyncOps) {
+  build(builder, state, ref, token, Value(), asyncOps);
+}
+
+void GetExitOp::build(OpBuilder &builder, OperationState &state, Value ref,
+                      Value token, ArrayRef<AsyncOpKind> kinds) {
+  build(builder, state, ref, token, Value(),
+        makeAsyncOpArrayAttr(builder.getContext(), kinds));
+}
+
+LogicalResult GetExitOp::verify() {
+  if (failed(checkLocalStreamTokens(*this)))
+    return failure();
+  if (getAsyncOps().empty())
+    return emitOpError("expected at least one #aref.async_op attribute");
+  return success();
+}
+
+LogicalResult InitBarrierOp::verify() {
+  if (getArrivalCount() < 1)
+    return emitOpError("expected positive barrier arrival count, got ")
+           << getArrivalCount();
+  return success();
+}
+
+LogicalResult WaitBarrierOp::verify() { return requireStreamScope(*this); }
+
+LogicalResult ArriveBarrierOp::verify() {
+  if (failed(requireStreamScope(*this)))
+    return failure();
+  if (getAsyncOps().empty())
+    return emitOpError("expected at least one #aref.async_op attribute");
   return success();
 }

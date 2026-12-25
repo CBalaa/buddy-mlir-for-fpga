@@ -1,4 +1,4 @@
-//===- ARefSimulator.cpp - Independent in-order multi-issuer simulator ----===//
+//===- ARefSimulator.cpp - In-order multi-stream Triton-style simulator ---===//
 //
 // Licensed under the Apache License, Version 2.0. See LICENSE for details.
 //
@@ -20,8 +20,8 @@
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
-#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include <algorithm>
@@ -49,6 +49,7 @@ struct BackingStorage {
   bool mayHaveWriteConflict = false;
   int64_t channelId = -1;
   int64_t slotIndex = -1;
+  int64_t bufferIndex = 0;
   unsigned elementBytes = 1;
   std::vector<int64_t> shape;
   std::vector<uint8_t> *externalBytes = nullptr;
@@ -72,28 +73,48 @@ struct RuntimeView {
   int64_t offset = 0; // in elements
   std::vector<int64_t> sizes;
   std::vector<int64_t> strides;
-  // Coordinate origin in root tensor (for GEMM slice identification).
   std::vector<int64_t> rootOffsets;
   bool transposedRoot = false;
   bool unitStepFromRoot = true;
   unsigned elementBytes = 1;
 };
 
+bool viewsDisjointOnSameBacking(const RuntimeView &a, const RuntimeView &b) {
+  if (a.backingId != b.backingId)
+    return true;
+  if (!a.unitStepFromRoot || !b.unitStepFromRoot ||
+      a.transposedRoot != b.transposedRoot ||
+      a.rootOffsets.size() != b.rootOffsets.size())
+    return false;
+  for (size_t d = 0; d < a.sizes.size(); ++d) {
+    if (a.sizes[d] == 0 || b.sizes[d] == 0)
+      return true;
+    if (a.rootOffsets[d] + a.sizes[d] <= b.rootOffsets[d] ||
+        b.rootOffsets[d] + b.sizes[d] <= a.rootOffsets[d])
+      return true;
+  }
+  return false;
+}
+
 struct RuntimeSlot {
   enum State { Empty, Producing, Full, Consuming } state = Empty;
   std::string name;
-  int64_t backingId = -1;
+  std::vector<int64_t> backingIds;
+  std::vector<Id> lastProducerTasks;
+  // Hardware mbarrier-style parity phases (both start at 1).
+  int64_t emptyPhase = 1;
+  int64_t fullPhase = 1;
+  int64_t emptyPending = 1;
   Id generation = -1;
-  Id expected = 0;
+  Id expected = 1;
   Id remaining = 0;
-  std::set<Id> acquired, activeReaders;
+  std::set<Id> activeReaders;
   bool writerActive = false;
   Id lastPublishNode = -1;
   std::vector<Id> lastReleaseNodes;
-  Id lastProducerTask = -1;
   int64_t tileM = -1, tileN = -1;
   SmallVector<Id, 2> unlocatedTasks;
-  std::vector<RuntimeView> publishedRegions;
+  std::vector<std::vector<RuntimeView>> publishedRegions;
 };
 
 struct RuntimeChannel {
@@ -101,39 +122,42 @@ struct RuntimeChannel {
   CreateOp op;
   std::string role;
   int64_t depth = 1;
-  MemRefType elementType;
-  unsigned elementBytes = 1;
-  bool destroyed = false;
+  int64_t numConsumers = 1;
+  Id nextGeneration = 0;
+  SmallVector<MemRefType> slotTypes;
+  SmallVector<unsigned> elementBytes;
   std::vector<RuntimeSlot> slots;
 };
 
-struct LeaseRecord {
+struct TokenRecord {
   Id id = -1;
-  LeaseKind kind = LeaseKind::Read;
+  bool isPut = false;
   Id channelId = -1;
-  int64_t slot = 0;
+  int64_t stage = 0;
   Id generation = 0;
   Id readerId = -1;
   Id enterNodeId = -1;
   bool active = true;
   std::vector<Id> taskUses;
+  std::vector<Id> seedDeps;
 };
 
-struct PendingCallback {
+struct PendingArrival {
   enum Kind { Publish, Release } kind = Publish;
   Operation *exitOp = nullptr;
   Id channelId = -1;
-  int64_t slot = 0;
+  int64_t stage = 0;
   Id generation = 0;
   Id readerId = -1;
   Id enterNodeId = -1;
   std::vector<Id> waitTasks;
+  std::vector<Id> extraDeps;
   int64_t m = -1, n = -1, panel = -1;
 };
 
 struct StagedWrite {
   RuntimeView target;
-  std::vector<uint8_t> data; // packed row-major elements matching target.sizes
+  std::vector<uint8_t> data;
 };
 
 struct InFlightFunctional {
@@ -152,6 +176,25 @@ struct Frame {
   scf::IfOp ifOp;
 };
 
+struct RingCursor {
+  int64_t stage = 0;
+  int64_t phase = 0;
+
+  RingCursor next(int64_t depth) const {
+    if (depth <= 1)
+      return {0, phase ^ 1};
+    int64_t s = stage + 1;
+    if (s == depth)
+      return {0, phase ^ 1};
+    return {s, phase};
+  }
+};
+
+struct TrackedAccess {
+  Id tid = -1;
+  RuntimeView view;
+};
+
 struct StreamInterpreter {
   std::string resource;
   std::string engine;
@@ -161,13 +204,21 @@ struct StreamInterpreter {
 
   DenseMap<Value, int64_t> scalars;
   DenseMap<Value, RuntimeView> views;
-  DenseMap<Value, Id> leases;
   DenseMap<Value, Id> tokens;
+
+  // Cyclic (stage, phase) cursors per channel (Put starts at {S-1, 0}, Get at
+  // {S-1, 1}, matching Triton NVWS AssignStagePhase).
+  std::unordered_map<Id, RingCursor> putCursors;
+  std::unordered_map<Id, RingCursor> getCursors;
+
+  // Intra-stream memory hazard scoreboard so in-order streams automatically
+  // enforce RAW/WAW/WAR dependencies without per-op completion tokens.
+  std::unordered_map<int64_t, SmallVector<TrackedAccess, 2>> recentWrites;
+  std::unordered_map<int64_t, SmallVector<TrackedAccess, 4>> recentReads;
 
   std::vector<Id> fifo;
   Id inflight = 0;
   int64_t pcCounter = 0;
-  Id lastWaitNode = -1;
   std::string waitReason;
 
   bool finished() const { return stack.empty(); }
@@ -226,6 +277,17 @@ void writeScalarInt(uint8_t *ptr, unsigned bytes, int64_t val) {
   }
 }
 
+bool isHardwareWorkOp(Operation *op, const StreamInterpreter &st) {
+  if (isa<linalg::LinalgOp>(op))
+    return true;
+  if (auto copy = dyn_cast<memref::CopyOp>(op)) {
+    if (st.resource == "matrix")
+      return false; // Zero-latency internal SPM->ACC seed transfer on @rvm.
+    return true;
+  }
+  return false;
+}
+
 class ProgramSimulator {
   func::FuncOp fn;
   ProgramOp program;
@@ -236,8 +298,8 @@ class ProgramSimulator {
   std::vector<BackingStorage> backings;
   DenseMap<Value, Id> channelMap;
   std::vector<RuntimeChannel> channels;
-  std::vector<LeaseRecord> leaseRecords;
-  std::vector<PendingCallback> pendingCallbacks;
+  std::vector<TokenRecord> tokenRecords;
+  std::vector<PendingArrival> pendingArrivals;
 
   DenseMap<Value, int64_t> globalScalars;
   DenseMap<Value, RuntimeView> globalViews;
@@ -257,7 +319,6 @@ class ProgramSimulator {
   Id sequence = 0;
   Tick now = 0;
 
-  // Inferred logical tile dimensions for reporting M/N/K coordinates.
   int64_t logicalTm = 32, logicalTn = 32;
   int64_t fullM = 0, fullN = 0, fullK = 0;
   bool looksLikeGemm = false;
@@ -370,7 +431,7 @@ public:
           anyNonNoAliasArgWritten = true;
       };
       program.walk([&](Operation *op) {
-        if (auto cp = dyn_cast<CopyOp>(op))
+        if (auto cp = dyn_cast<memref::CopyOp>(op))
           markWrittenValue(cp.getTarget());
         else if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op))
           for (Value init : linalgOp.getDpsInits())
@@ -397,7 +458,6 @@ public:
       }
     }
 
-    // Evaluate top-level constants/views in fn.front() before ProgramOp.
     for (Operation &op : fn.front()) {
       if (&op == program.getOperation())
         break;
@@ -405,17 +465,24 @@ public:
         return failure();
     }
 
-    // Process ProgramOp body: CreateOp, pure constants/views, WithOp,
-    // DestroyOp.
+    // Process ProgramOp body: multi-buffer backing allocs, CreateOp, pure
+    // constants/views, and WithOp streams.
     for (Operation &op : program.getBody().front()) {
-      if (auto create = dyn_cast<CreateOp>(op)) {
+      if (isa<memref::AllocOp, memref::AllocaOp, memref::DeallocOp>(op)) {
+        continue;
+      } else if (auto create = dyn_cast<CreateOp>(op)) {
         RefType rt = create.getRef().getType();
-        MemRefType mt = rt.getElementType();
-        unsigned elemBytes = std::max<unsigned>(
-            1, llvm::divideCeil(mt.getElementTypeBitWidth(), 8));
-        int64_t elems = 1;
-        for (int64_t d : mt.getShape())
-          elems *= d;
+        SmallVector<MemRefType> slotTypes = rt.getSlotTypes();
+
+        // Statically determine distinct consumer streams (matching LowerAref).
+        DenseSet<Operation *> consumerStreams;
+        for (Operation *user : create.getRef().getUsers()) {
+          if (isa<GetEnterOp, GetExitOp>(user))
+            if (WithOp w = user->getParentOfType<WithOp>())
+              consumerStreams.insert(w.getOperation());
+        }
+        int64_t numConsumers =
+            std::max<int64_t>(1, static_cast<int64_t>(consumerStreams.size()));
 
         RuntimeChannel ch;
         ch.id = static_cast<Id>(channels.size());
@@ -423,13 +490,16 @@ public:
         if (auto r = create->getAttrOfType<StringAttr>("aref.role"))
           ch.role = r.str();
         ch.depth = rt.getDepth();
-        ch.elementType = mt;
-        ch.elementBytes = elemBytes;
+        ch.numConsumers = numConsumers;
+        ch.slotTypes = slotTypes;
+        for (MemRefType st : slotTypes)
+          ch.elementBytes.push_back(std::max<unsigned>(
+              1, llvm::divideCeil(st.getElementTypeBitWidth(), 8)));
         ch.slots.resize(ch.depth);
+
         std::string prefix =
             !ch.role.empty() ? ch.role : ("ch" + std::to_string(ch.id));
         if (!ch.role.empty()) {
-          // Disambiguate multiple channels sharing the same role name.
           int sameRoleCount = 0;
           for (const auto &prev : channels)
             if (prev.role == ch.role)
@@ -437,18 +507,35 @@ public:
           if (sameRoleCount > 0)
             prefix += std::to_string(sameRoleCount);
         }
+
         for (int64_t s = 0; s < ch.depth; ++s) {
-          BackingStorage bs;
-          bs.channelId = ch.id;
-          bs.slotIndex = s;
-          bs.elementBytes = elemBytes;
-          bs.shape.assign(mt.getShape().begin(), mt.getShape().end());
-          if (tensors)
-            bs.ownedBytes.assign(static_cast<size_t>(elems) * elemBytes, 0);
-          int64_t bid = static_cast<int64_t>(backings.size());
-          backings.push_back(std::move(bs));
-          ch.slots[s].backingId = bid;
-          ch.slots[s].name = prefix + "[" + std::to_string(s) + "]";
+          RuntimeSlot &slot = ch.slots[s];
+          slot.name = prefix + "[" + std::to_string(s) + "]";
+          slot.emptyPhase = 1;
+          slot.fullPhase = 1;
+          slot.emptyPending = numConsumers;
+          slot.expected = numConsumers;
+          slot.backingIds.resize(slotTypes.size());
+          slot.lastProducerTasks.assign(slotTypes.size(), -1);
+          slot.publishedRegions.resize(slotTypes.size());
+          for (size_t bIdx = 0; bIdx < slotTypes.size(); ++bIdx) {
+            MemRefType mt = slotTypes[bIdx];
+            unsigned eb = ch.elementBytes[bIdx];
+            int64_t elems = 1;
+            for (int64_t d : mt.getShape())
+              elems *= d;
+            BackingStorage bs;
+            bs.channelId = ch.id;
+            bs.slotIndex = s;
+            bs.bufferIndex = static_cast<int64_t>(bIdx);
+            bs.elementBytes = eb;
+            bs.shape.assign(mt.getShape().begin(), mt.getShape().end());
+            if (tensors)
+              bs.ownedBytes.assign(static_cast<size_t>(elems) * eb, 0);
+            int64_t bid = static_cast<int64_t>(backings.size());
+            backings.push_back(std::move(bs));
+            slot.backingIds[bIdx] = bid;
+          }
         }
         channelMap[create.getRef()] = ch.id;
         channels.push_back(std::move(ch));
@@ -464,16 +551,14 @@ public:
         st.streamOp = streamOp;
         st.scalars = globalScalars;
         st.views = globalViews;
+        for (const RuntimeChannel &ch : channels) {
+          st.putCursors[ch.id] = RingCursor{ch.depth - 1, 0};
+          st.getCursors[ch.id] = RingCursor{ch.depth - 1, 1};
+        }
         Block &b = streamOp.getBody().front();
         if (!b.empty())
           st.stack.push_back(
               Frame{Frame::StreamRoot, &b, b.begin(), {}, 0, 0, 1, false, {}});
-      } else if (auto destroy = dyn_cast<DestroyOp>(op)) {
-        auto it = channelMap.find(destroy.getRef());
-        if (it == channelMap.end() || channels[it->second].destroyed)
-          return destroy.emitOpError(
-              "destroy of unknown or already retired ARef channel");
-        channels[it->second].destroyed = true;
       } else if (failed(evalGlobalPureOp(&op))) {
         return failure();
       }
@@ -509,20 +594,17 @@ public:
       now = next;
     }
 
-    // Final exit checks: no active leases, no pending callbacks, all slots
-    // Empty.
-    for (const auto &lr : leaseRecords) {
-      if (lr.active)
-        return program.emitOpError("live ARef lease at program exit");
+    for (const auto &tr : tokenRecords) {
+      if (tr.active)
+        return program.emitOpError("unclosed ARef enter region at exit");
     }
-    if (!pendingCallbacks.empty())
-      return program.emitOpError(
-          "pending ARef publication/return callback at exit");
+    if (!pendingArrivals.empty())
+      return program.emitOpError("pending ARef barrier arrival at exit");
     for (auto &ch : channels) {
       for (const auto &s : ch.slots) {
         if (s.state != RuntimeSlot::Empty)
-          return ch.op.emitOpError("channel destroyed or exited without "
-                                   "complete reader returns on ")
+          return ch.op.emitOpError("ARef channel exited without complete "
+                                   "consumer releases on ")
                  << s.name;
       }
     }
@@ -616,6 +698,30 @@ private:
       if (failed(getInt(bin.getLhs(), a)) || failed(getInt(bin.getRhs(), b)))
         return failure();
       scalars[bin.getResult()] = static_cast<int64_t>(static_cast<uint64_t>(a) *
+                                                      static_cast<uint64_t>(b));
+      return success();
+    }
+    if (auto bin = dyn_cast<arith::XOrIOp>(op)) {
+      int64_t a, b;
+      if (failed(getInt(bin.getLhs(), a)) || failed(getInt(bin.getRhs(), b)))
+        return failure();
+      scalars[bin.getResult()] = static_cast<int64_t>(static_cast<uint64_t>(a) ^
+                                                      static_cast<uint64_t>(b));
+      return success();
+    }
+    if (auto bin = dyn_cast<arith::AndIOp>(op)) {
+      int64_t a, b;
+      if (failed(getInt(bin.getLhs(), a)) || failed(getInt(bin.getRhs(), b)))
+        return failure();
+      scalars[bin.getResult()] = static_cast<int64_t>(static_cast<uint64_t>(a) &
+                                                      static_cast<uint64_t>(b));
+      return success();
+    }
+    if (auto bin = dyn_cast<arith::OrIOp>(op)) {
+      int64_t a, b;
+      if (failed(getInt(bin.getLhs(), a)) || failed(getInt(bin.getRhs(), b)))
+        return failure();
+      scalars[bin.getResult()] = static_cast<int64_t>(static_cast<uint64_t>(a) |
                                                       static_cast<uint64_t>(b));
       return success();
     }
@@ -881,83 +987,220 @@ private:
     return evalPureOp(op, globalScalars, globalViews);
   }
 
-  RuntimeView makeSlotView(const RuntimeChannel &ch, int64_t slot) const {
-    MemRefType mt = ch.elementType;
+  RuntimeView makeSlotView(const RuntimeChannel &ch, int64_t stage,
+                           size_t bufIdx) const {
+    MemRefType mt = ch.slotTypes[bufIdx];
     SmallVector<int64_t> strides;
     int64_t off = 0;
     (void)mt.getStridesAndOffset(strides, off);
     RuntimeView v;
-    v.backingId = ch.slots[slot].backingId;
+    v.backingId = ch.slots[stage].backingIds[bufIdx];
     v.offset = 0;
     v.sizes.assign(mt.getShape().begin(), mt.getShape().end());
     v.strides.assign(strides.begin(), strides.end());
     v.rootOffsets.assign(mt.getRank(), 0);
-    v.elementBytes = ch.elementBytes;
+    v.elementBytes = ch.elementBytes[bufIdx];
     return v;
   }
 
-  // Fire any PendingCallback whose `waitTasks` have all completed.
-  LogicalResult fireReadyCallbacks(bool &progressed) {
-    for (size_t i = 0; i < pendingCallbacks.size();) {
-      const PendingCallback &cb = pendingCallbacks[i];
-      if (!llvm::all_of(cb.waitTasks,
+  TokenRecord *findActiveTokenForBacking(const StreamInterpreter &st,
+                                         int64_t backingId) {
+    const BackingStorage &bs = backings[backingId];
+    if (bs.channelId < 0)
+      return nullptr;
+    for (const auto &[tokVal, recId] : st.tokens) {
+      if (recId >= 0 && recId < static_cast<Id>(tokenRecords.size())) {
+        TokenRecord &tr = tokenRecords[recId];
+        if (tr.active && tr.channelId == bs.channelId &&
+            tr.stage == bs.slotIndex)
+          return &tr;
+      }
+    }
+    return nullptr;
+  }
+
+  static bool viewContainedIn(const RuntimeView &sub, const RuntimeView &sup) {
+    if (sub.backingId != sup.backingId ||
+        sub.unitStepFromRoot != sup.unitStepFromRoot || !sub.unitStepFromRoot ||
+        sub.transposedRoot != sup.transposedRoot ||
+        sub.rootOffsets.size() != sup.rootOffsets.size())
+      return sub.offset == sup.offset && sub.sizes == sup.sizes &&
+             sub.strides == sup.strides;
+    for (size_t d = 0; d < sub.sizes.size(); ++d) {
+      if (sub.sizes[d] == 0)
+        return true;
+      if (sub.rootOffsets[d] < sup.rootOffsets[d] ||
+          sub.rootOffsets[d] + sub.sizes[d] > sup.rootOffsets[d] + sup.sizes[d])
+        return false;
+    }
+    return true;
+  }
+
+  // Zero-latency internal SPM->ACC copy on `@rvm` (e.g., seeding `%acc_slot`
+  // from `%c_slot`).
+  LogicalResult executeInternalMatrixSeed(StreamInterpreter &st,
+                                          memref::CopyOp copy) {
+    auto sIt = st.views.find(copy.getSource());
+    auto dIt = st.views.find(copy.getTarget());
+    if (sIt == st.views.end() || dIt == st.views.end())
+      return copy.emitOpError("unknown memref operand in internal ARef copy");
+    const RuntimeView &src = sIt->second;
+    const RuntimeView &dst = dIt->second;
+    if (src.sizes != dst.sizes || src.elementBytes != dst.elementBytes)
+      return copy.emitOpError("runtime slice shape mismatch in ARef copy");
+
+    const BackingStorage &srcB = backings[src.backingId];
+    const BackingStorage &dstB = backings[dst.backingId];
+    if (srcB.channelId < 0 || dstB.channelId < 0)
+      return copy.emitOpError(
+          "matrix stream memref.copy is restricted to channel buffers");
+
+    const RuntimeSlot &srcSlot = channels[srcB.channelId].slots[srcB.slotIndex];
+    if (!llvm::any_of(
+            srcSlot.publishedRegions[srcB.bufferIndex],
+            [&](const RuntimeView &w) { return viewContainedIn(src, w); }))
+      return copy.emitOpError("reader uses an unpublished tile view");
+
+    RuntimeSlot &dstSlot = channels[dstB.channelId].slots[dstB.slotIndex];
+    dstSlot.publishedRegions[dstB.bufferIndex].push_back(dst);
+    if (srcSlot.tileM >= 0) {
+      dstSlot.tileM = srcSlot.tileM;
+      dstSlot.tileN = srcSlot.tileN;
+    }
+
+    TokenRecord *srcTok = findActiveTokenForBacking(st, src.backingId);
+    TokenRecord *dstTok = findActiveTokenForBacking(st, dst.backingId);
+    if (!srcTok || !dstTok || !dstTok->isPut)
+      return copy.emitOpError("tile access without a live ARef region");
+    if (srcTok->enterNodeId >= 0)
+      dstTok->seedDeps.push_back(srcTok->enterNodeId);
+    if (srcSlot.lastProducerTasks[srcB.bufferIndex] >= 0)
+      dstTok->seedDeps.push_back(srcSlot.lastProducerTasks[srcB.bufferIndex]);
+
+    if (tensors) {
+      const uint8_t *srcBase = backings[src.backingId].data();
+      uint8_t *dstBase = backings[dst.backingId].data();
+      int64_t total = 1;
+      for (int64_t s : src.sizes)
+        total *= s;
+      std::vector<int64_t> idx(src.sizes.size(), 0);
+      for (int64_t linear = 0; linear < total; ++linear) {
+        int64_t rem = linear;
+        for (int d = static_cast<int>(src.sizes.size()) - 1; d >= 0; --d) {
+          idx[d] = src.sizes[d] ? rem % src.sizes[d] : 0;
+          rem = src.sizes[d] ? rem / src.sizes[d] : 0;
+        }
+        int64_t sOff = src.offset, dOff = dst.offset;
+        for (size_t d = 0; d < idx.size(); ++d) {
+          sOff += idx[d] * src.strides[d];
+          dOff += idx[d] * dst.strides[d];
+        }
+        std::memcpy(dstBase + static_cast<size_t>(dOff) * dst.elementBytes,
+                    srcBase + static_cast<size_t>(sOff) * src.elementBytes,
+                    src.elementBytes);
+      }
+    }
+    return success();
+  }
+
+  LogicalResult fireReadyArrivals(bool &progressed) {
+    for (size_t i = 0; i < pendingArrivals.size();) {
+      const PendingArrival &pa = pendingArrivals[i];
+      if (!llvm::all_of(pa.waitTasks,
                         [&](Id tid) { return isTaskDone(tid); })) {
         ++i;
         continue;
       }
-      RuntimeChannel &ch = channels[cb.channelId];
-      RuntimeSlot &s = ch.slots[cb.slot];
+      RuntimeChannel &ch = channels[pa.channelId];
+      RuntimeSlot &s = ch.slots[pa.stage];
       Node n;
       n.buffer = s.name;
-      n.slot = cb.slot;
-      n.generation = cb.generation;
+      n.slot = pa.stage;
+      n.generation = pa.generation;
       n.readers = s.expected;
-      n.m = cb.m;
-      n.n = cb.n;
-      n.panel = cb.panel;
-      n.deps = cb.waitTasks;
-      if (cb.enterNodeId >= 0)
-        n.deps.push_back(cb.enterNodeId);
+      n.m = pa.m;
+      n.n = pa.n;
+      n.panel = pa.panel;
+      n.deps = pa.waitTasks;
+      llvm::append_range(n.deps, pa.extraDeps);
+      if (pa.enterNodeId >= 0)
+        n.deps.push_back(pa.enterNodeId);
 
-      if (cb.kind == PendingCallback::Publish) {
-        if (s.state != RuntimeSlot::Producing || s.generation != cb.generation)
-          return emitError(cb.exitOp->getLoc(),
-                           "publication callback on non-Producing ARef slot ")
+      if (pa.kind == PendingArrival::Publish) {
+        if (s.state != RuntimeSlot::Producing || s.generation != pa.generation)
+          return emitError(pa.exitOp->getLoc(),
+                           "Full arrival on non-Producing ARef slot ")
                  << s.name;
         n.kind = "publish";
         n.source = ch.id;
         s.state = RuntimeSlot::Full;
         s.writerActive = false;
+        s.fullPhase ^= 1;
         Id pid = appendNode(std::move(n),
                             {-1, -1, now, now, now, now, sequence++, 0, 0},
                             /*alreadyDone=*/true);
         s.lastPublishNode = pid;
       } else {
         if (s.state != RuntimeSlot::Consuming ||
-            s.generation != cb.generation ||
-            !s.activeReaders.erase(cb.readerId))
-          return emitError(cb.exitOp->getLoc(),
-                           "invalid reader release callback on ARef slot ")
+            s.generation != pa.generation ||
+            !s.activeReaders.erase(pa.readerId))
+          return emitError(pa.exitOp->getLoc(),
+                           "Empty arrival on non-Consuming ARef slot ")
                  << s.name;
         n.kind = "release";
-        n.source = cb.readerId;
+        n.source = pa.readerId;
         Id rid = appendNode(std::move(n),
                             {-1, -1, now, now, now, now, sequence++, 0, 0},
                             /*alreadyDone=*/true);
         s.lastReleaseNodes.push_back(rid);
-        if (s.remaining == 0 && s.activeReaders.empty())
+        if (--s.emptyPending == 0) {
+          s.emptyPending = ch.numConsumers;
+          s.emptyPhase ^= 1;
           s.state = RuntimeSlot::Empty;
+        }
       }
-      pendingCallbacks.erase(pendingCallbacks.begin() + i);
+      pendingArrivals.erase(pendingArrivals.begin() + i);
       progressed = true;
     }
     return success();
   }
 
-  // Drain non-blocking control flow, pure arithmetic, and `*.exit` callbacks
-  // on `st`, plus optionally advance `enter` / `wait` when `allowGates` is
-  // true. Sets `blocked = true` if PC is stopped at an unready gate or hardware
-  // task.
+  LogicalResult verifyExplicitStagePhase(Operation *op,
+                                         const StreamInterpreter &st,
+                                         Value stageVal, Value phaseVal,
+                                         RingCursor expected) {
+    auto evalVal = [&](Value v, int64_t &out) -> LogicalResult {
+      if (auto c = getConstantIntValue(v)) {
+        out = *c;
+        return success();
+      }
+      auto it = st.scalars.find(v);
+      if (it == st.scalars.end())
+        return op->emitOpError("unknown stage/phase operand in ARef simulator");
+      out = it->second;
+      return success();
+    };
+    if (stageVal) {
+      int64_t gotStage = 0;
+      if (failed(evalVal(stageVal, gotStage)))
+        return failure();
+      if (gotStage != expected.stage)
+        return op->emitOpError("explicit ARef stage ")
+               << gotStage << " disagrees with cyclic ring stage "
+               << expected.stage;
+    }
+    if (phaseVal) {
+      int64_t gotPhase = 0;
+      if (failed(evalVal(phaseVal, gotPhase)))
+        return failure();
+      if (gotPhase != expected.phase)
+        return op->emitOpError("explicit ARef phase ")
+               << gotPhase << " disagrees with cyclic ring phase "
+               << expected.phase;
+    }
+    return success();
+  }
+
   LogicalResult stepZeroCost(StreamInterpreter &st, const Resource &resCfg,
                              bool allowGates, bool &progressed,
                              bool &atHardwareTask) {
@@ -971,10 +1214,19 @@ private:
       }
       Operation *op = &*f.it;
 
-      if (isa<CopyOp, ExecuteOp>(op)) {
+      if (isHardwareWorkOp(op, st)) {
         atHardwareTask = true;
         st.waitReason.clear();
         return success();
+      }
+
+      if (auto copy = dyn_cast<memref::CopyOp>(op)) {
+        // Internal zero-latency SPM->ACC copy on `@rvm`.
+        if (failed(executeInternalMatrixSeed(st, copy)))
+          return failure();
+        ++f.it;
+        progressed = true;
+        continue;
       }
 
       if (auto yield = dyn_cast<scf::YieldOp>(op)) {
@@ -1089,7 +1341,11 @@ private:
       }
 
       if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
-        int64_t cond = st.scalars.lookup(ifOp.getCondition());
+        int64_t cond = 0;
+        if (auto c = getConstantIntValue(ifOp.getCondition()))
+          cond = *c;
+        else
+          cond = st.scalars.lookup(ifOp.getCondition());
         ++f.it;
         if (cond != 0) {
           Block &thenB = ifOp.getThenRegion().front();
@@ -1118,315 +1374,206 @@ private:
         continue;
       }
 
-      // Non-blocking completion callback registrations: put.exit / modify.exit
-      // / get.exit. Always execute immediately without consuming issue_width.
-      if (isa<PutExitOp, ModifyExitOp, GetExitOp>(op)) {
-        Value leaseVal = op->getOperand(0);
-        auto it = st.leases.find(leaseVal);
-        if (it == st.leases.end() || !leaseRecords[it->second].active)
-          return op->emitOpError("unmatched or already returned ARef lease");
-        LeaseRecord &lr = leaseRecords[it->second];
-        ValueRange doneRange =
-            isa<PutExitOp>(op)      ? cast<PutExitOp>(op).getDone()
-            : isa<ModifyExitOp>(op) ? cast<ModifyExitOp>(op).getDone()
-                                    : cast<GetExitOp>(op).getDone();
-        std::vector<Id> waitIds;
-        for (Value tok : doneRange) {
-          Id tid = st.tokens.count(tok) ? st.tokens[tok] : -1;
-          if (tid >= 0)
-            waitIds.push_back(tid);
-        }
-        if (lr.taskUses.empty())
-          return op->emitOpError(isa<GetExitOp>(op)
-                                     ? "return lacks last read completion"
-                                     : "publication lacks write completion");
-        PendingCallback cb;
-        cb.kind = isa<GetExitOp>(op) ? PendingCallback::Release
-                                     : PendingCallback::Publish;
-        cb.exitOp = op;
-        cb.channelId = lr.channelId;
-        cb.slot = lr.slot;
-        cb.generation = lr.generation;
-        cb.readerId = lr.readerId;
-        cb.enterNodeId = lr.enterNodeId;
-        cb.waitTasks = std::move(waitIds);
-        if (!lr.taskUses.empty()) {
-          const Node &lastUse = graph.nodes[lr.taskUses.back()];
-          cb.m = lastUse.m;
-          cb.n = lastUse.n;
-          cb.panel = lastUse.panel;
-          if (lr.enterNodeId >= 0) {
-            Node &en = graph.nodes[lr.enterNodeId];
+      if (auto bufOp = dyn_cast<BufferOp>(op)) {
+        auto it = st.tokens.find(bufOp.getToken());
+        if (it == st.tokens.end() || it->second < 0 ||
+            !tokenRecords[it->second].active)
+          return bufOp.emitOpError("aref.buffer uses an inactive ARef token");
+        TokenRecord &tr = tokenRecords[it->second];
+        if (failed(verifyExplicitStagePhase(bufOp, st, bufOp.getStage(),
+                                            Value(), {tr.stage, 0})))
+          return failure();
+        const RuntimeChannel &ch = channels[tr.channelId];
+        for (auto [bIdx, resBuf] : llvm::enumerate(bufOp.getBuffers()))
+          st.views[resBuf] = makeSlotView(ch, tr.stage, bIdx);
+        ++f.it;
+        progressed = true;
+        continue;
+      }
+
+      if (isa<PutExitOp, GetExitOp>(op)) {
+        bool isPut = isa<PutExitOp>(op);
+        Value tokVal = isPut ? cast<PutExitOp>(op).getToken()
+                             : cast<GetExitOp>(op).getToken();
+        Value stageVal = isPut ? cast<PutExitOp>(op).getStage()
+                               : cast<GetExitOp>(op).getStage();
+        auto it = st.tokens.find(tokVal);
+        if (it == st.tokens.end() || it->second < 0 ||
+            !tokenRecords[it->second].active)
+          return op->emitOpError("unmatched or already exited ARef token");
+        TokenRecord &tr = tokenRecords[it->second];
+        if (tr.isPut != isPut)
+          return op->emitOpError("mismatched put/get ARef exit");
+        if (failed(verifyExplicitStagePhase(op, st, stageVal, Value(),
+                                            {tr.stage, 0})))
+          return failure();
+
+        PendingArrival pa;
+        pa.kind = isPut ? PendingArrival::Publish : PendingArrival::Release;
+        pa.exitOp = op;
+        pa.channelId = tr.channelId;
+        pa.stage = tr.stage;
+        pa.generation = tr.generation;
+        pa.readerId = tr.readerId;
+        pa.enterNodeId = tr.enterNodeId;
+        pa.waitTasks = tr.taskUses;
+        pa.extraDeps = tr.seedDeps;
+        if (!tr.taskUses.empty()) {
+          const Node &lastUse = graph.nodes[tr.taskUses.back()];
+          pa.m = lastUse.m;
+          pa.n = lastUse.n;
+          pa.panel = lastUse.panel;
+          if (tr.enterNodeId >= 0) {
+            Node &en = graph.nodes[tr.enterNodeId];
             if (en.m < 0) {
               en.m = lastUse.m;
               en.n = lastUse.n;
               en.panel = lastUse.panel;
             }
           }
+        } else {
+          const RuntimeSlot &s = channels[tr.channelId].slots[tr.stage];
+          pa.m = s.tileM;
+          pa.n = s.tileN;
         }
-        lr.active = false;
-        st.leases.erase(it);
-        pendingCallbacks.push_back(std::move(cb));
+        tr.active = false;
+        pendingArrivals.push_back(std::move(pa));
         ++f.it;
         ++st.pcCounter;
         progressed = true;
-        if (failed(fireReadyCallbacks(progressed)))
+        if (failed(fireReadyArrivals(progressed)))
           return failure();
         continue;
       }
 
-      // Blocking PC gates: WaitOp, PutEnterOp, ModifyEnterOp, GetEnterOp.
-      if (auto waitOp = dyn_cast<WaitOp>(op)) {
-        std::vector<Id> deps;
-        bool blocked = false;
-        for (Value tok : waitOp.getTokens()) {
-          Id tid = st.tokens.count(tok) ? st.tokens[tok] : -1;
-          if (tid >= 0) {
-            deps.push_back(tid);
-            if (!isTaskDone(tid))
-              blocked = true;
-          }
-        }
-        if (blocked) {
-          st.waitReason = "waiting on local token completion at aref.wait";
+      if (auto put = dyn_cast<PutEnterOp>(op)) {
+        if (!allowGates)
+          return success();
+        if (!st.capacity(resCfg)) {
+          st.waitReason = "issuer FIFO or inflight limit full before put.enter";
           return success();
         }
+        Id cid = channelMap.lookup(put.getRef());
+        RuntimeChannel &ch = channels[cid];
+        RingCursor nextCur = st.putCursors[cid].next(ch.depth);
+        if (failed(verifyExplicitStagePhase(put, st, put.getStage(),
+                                            put.getPhase(), nextCur)))
+          return failure();
+
+        RuntimeSlot &s = ch.slots[nextCur.stage];
+        if (s.emptyPhase != nextCur.phase || s.state != RuntimeSlot::Empty) {
+          st.waitReason = "waiting for " + s.name + " Empty phase " +
+                          std::to_string(nextCur.phase);
+          return success();
+        }
+
+        st.putCursors[cid] = nextCur;
+        Id gen = ch.nextGeneration++;
+        s.state = RuntimeSlot::Producing;
+        s.generation = gen;
+        s.expected = ch.numConsumers;
+        s.remaining = ch.numConsumers;
+        s.activeReaders.clear();
+        for (auto &reg : s.publishedRegions)
+          reg.clear();
+        s.tileM = -1;
+        s.tileN = -1;
+        s.unlocatedTasks.clear();
+        s.writerActive = true;
+
         Node n;
-        n.kind = "await";
+        n.kind = "reserve";
         n.engine = st.engine;
         n.pc = st.pcCounter++;
-        n.deps = std::move(deps);
-        if (st.lastWaitNode >= 0)
-          n.deps.push_back(st.lastWaitNode);
-        st.lastWaitNode = appendNode(
+        n.source = cid;
+        n.buffer = s.name;
+        n.slot = nextCur.stage;
+        n.generation = gen;
+        n.readers = ch.numConsumers;
+        n.deps = s.lastReleaseNodes;
+        s.lastReleaseNodes.clear();
+        Id nid = appendNode(
             std::move(n), {st.issuer, -1, now, now, now, now, sequence++, 0, 0},
             /*alreadyDone=*/true);
+
+        Id tidRec = static_cast<Id>(tokenRecords.size());
+        tokenRecords.push_back(
+            {tidRec, true, cid, nextCur.stage, gen, -1, nid, true, {}, {}});
+        st.tokens[put.getToken()] = tidRec;
+        for (auto [bIdx, resBuf] : llvm::enumerate(put.getBuffers()))
+          st.views[resBuf] = makeSlotView(ch, nextCur.stage, bIdx);
         st.waitReason.clear();
         ++f.it;
         progressed = true;
         continue;
       }
 
-      if (isa<PutEnterOp, ModifyEnterOp, GetEnterOp>(op)) {
+      if (auto get = dyn_cast<GetEnterOp>(op)) {
         if (!allowGates)
           return success();
         if (!st.capacity(resCfg)) {
-          st.waitReason = "issuer FIFO or inflight limit full before enter";
+          st.waitReason = "issuer FIFO or inflight limit full before get.enter";
           return success();
         }
-        auto evalScalar = [&](Value v, int64_t &out) -> LogicalResult {
-          if (auto c = getConstantIntValue(v)) {
-            out = *c;
-            return success();
-          }
-          auto it = st.scalars.find(v);
-          if (it == st.scalars.end())
-            return op->emitOpError("unknown index operand in ARef enter");
-          out = it->second;
+        Id cid = channelMap.lookup(get.getRef());
+        RuntimeChannel &ch = channels[cid];
+        RingCursor nextCur = st.getCursors[cid].next(ch.depth);
+        if (failed(verifyExplicitStagePhase(get, st, get.getStage(),
+                                            get.getPhase(), nextCur)))
+          return failure();
+
+        RuntimeSlot &s = ch.slots[nextCur.stage];
+        if (s.fullPhase != nextCur.phase ||
+            (s.state != RuntimeSlot::Full &&
+             s.state != RuntimeSlot::Consuming)) {
+          st.waitReason = "waiting for " + s.name + " Full phase " +
+                          std::to_string(nextCur.phase);
           return success();
-        };
-
-        if (auto put = dyn_cast<PutEnterOp>(op)) {
-          Id cid = channelMap.lookup(put.getRef());
-          RuntimeChannel &ch = channels[cid];
-          int64_t slot = 0, gen = 0, readers = 1;
-          if (failed(evalScalar(put.getSlot(), slot)) ||
-              failed(evalScalar(put.getGeneration(), gen)) ||
-              (put.getReaders() &&
-               failed(evalScalar(put.getReaders(), readers))))
-            return failure();
-          if (slot < 0 || slot >= ch.depth)
-            return put.emitOpError("ARef slot index out of bounds: ") << slot;
-          if (gen < 0)
-            return put.emitOpError("expected nonnegative ARef generation");
-          if (readers < 1)
-            return put.emitOpError("expected positive ARef reader count");
-          RuntimeSlot &s = ch.slots[slot];
-          if (s.state != RuntimeSlot::Empty) {
-            if (gen <= s.generation)
-              return put.emitOpError("overwrite before all readers have "
-                                     "returned or stale generation");
-            st.waitReason = "waiting for " + s.name + " Empty (gen " +
-                            std::to_string(s.generation) + " still active)";
-            return success();
-          }
-          if (gen <= s.generation)
-            return put.emitOpError("ARef generations must increase");
-
-          s.state = RuntimeSlot::Producing;
-          s.generation = gen;
-          s.expected = readers;
-          s.remaining = readers;
-          s.acquired.clear();
-          s.activeReaders.clear();
-          s.publishedRegions.clear();
-          s.tileM = -1;
-          s.tileN = -1;
-          s.unlocatedTasks.clear();
-          s.writerActive = true;
-
-          Node n;
-          n.kind = "reserve";
-          n.engine = st.engine;
-          n.pc = st.pcCounter++;
-          n.source = cid;
-          n.buffer = s.name;
-          n.slot = slot;
-          n.generation = gen;
-          n.readers = readers;
-          n.deps = s.lastReleaseNodes;
-          if (st.lastWaitNode >= 0)
-            n.deps.push_back(st.lastWaitNode);
-          s.lastReleaseNodes.clear();
-          Id nid =
-              appendNode(std::move(n),
-                         {st.issuer, -1, now, now, now, now, sequence++, 0, 0},
-                         /*alreadyDone=*/true);
-
-          Id lid = static_cast<Id>(leaseRecords.size());
-          leaseRecords.push_back(
-              {lid, LeaseKind::Write, cid, slot, gen, -1, nid, true, {}});
-          st.leases[put.getLease()] = lid;
-          st.views[put.getBuffer()] = makeSlotView(ch, slot);
-          st.waitReason.clear();
-          ++f.it;
-          progressed = true;
-          continue;
         }
+        if (s.remaining <= 0)
+          return get.emitOpError("too many consumers for ARef slot ") << s.name;
 
-        if (auto mod = dyn_cast<ModifyEnterOp>(op)) {
-          Id cid = channelMap.lookup(mod.getRef());
-          RuntimeChannel &ch = channels[cid];
-          int64_t slot = 0, fromGen = 0, toGen = 0, readers = 1;
-          if (failed(evalScalar(mod.getSlot(), slot)) ||
-              failed(evalScalar(mod.getFromGeneration(), fromGen)) ||
-              failed(evalScalar(mod.getToGeneration(), toGen)) ||
-              (mod.getReaders() &&
-               failed(evalScalar(mod.getReaders(), readers))))
-            return failure();
-          if (slot < 0 || slot >= ch.depth)
-            return mod.emitOpError("ARef slot index out of bounds: ") << slot;
-          if (fromGen < 0 || toGen <= fromGen)
-            return mod.emitOpError(
-                "ARef modify.enter generations must increase");
-          if (readers < 1)
-            return mod.emitOpError("expected positive ARef reader count");
-          RuntimeSlot &s = ch.slots[slot];
-          if (s.generation > fromGen)
-            return mod.emitOpError(
-                "modify.enter must match the published ARef generation");
-          if (s.generation < fromGen || s.state == RuntimeSlot::Empty ||
-              s.state == RuntimeSlot::Producing) {
-            st.waitReason = "waiting for " + s.name + " Full gen " +
-                            std::to_string(fromGen);
-            return success();
-          }
-          if (s.state != RuntimeSlot::Full || s.expected != 1 ||
-              s.remaining != 1 || !s.activeReaders.empty())
-            return mod.emitOpError(
-                "modify.enter requires an exclusive Full single-reader slot");
+        st.getCursors[cid] = nextCur;
+        --s.remaining;
+        Id readerId = nextReaderId++;
+        s.activeReaders.insert(readerId);
+        s.state = RuntimeSlot::Consuming;
 
-          s.state = RuntimeSlot::Producing;
-          s.generation = toGen;
-          s.expected = readers;
-          s.remaining = readers;
-          s.acquired.clear();
-          s.activeReaders.clear();
-          s.writerActive = true;
+        Node n;
+        n.kind = "acquire";
+        n.engine = st.engine;
+        n.pc = st.pcCounter++;
+        n.source = readerId;
+        n.buffer = s.name;
+        n.slot = nextCur.stage;
+        n.generation = s.generation;
+        n.readers = s.expected;
+        if (s.lastPublishNode >= 0)
+          n.deps.push_back(s.lastPublishNode);
+        Id nid = appendNode(
+            std::move(n), {st.issuer, -1, now, now, now, now, sequence++, 0, 0},
+            /*alreadyDone=*/true);
 
-          Node n;
-          n.kind = "modify_enter";
-          n.engine = st.engine;
-          n.pc = st.pcCounter++;
-          n.source = cid;
-          n.buffer = s.name;
-          n.slot = slot;
-          n.fromGeneration = fromGen;
-          n.generation = toGen;
-          n.readers = readers;
-          if (s.lastPublishNode >= 0)
-            n.deps.push_back(s.lastPublishNode);
-          if (st.lastWaitNode >= 0)
-            n.deps.push_back(st.lastWaitNode);
-          Id nid =
-              appendNode(std::move(n),
-                         {st.issuer, -1, now, now, now, now, sequence++, 0, 0},
-                         /*alreadyDone=*/true);
-
-          Id lid = static_cast<Id>(leaseRecords.size());
-          leaseRecords.push_back(
-              {lid, LeaseKind::Modify, cid, slot, toGen, -1, nid, true, {}});
-          st.leases[mod.getLease()] = lid;
-          st.views[mod.getBuffer()] = makeSlotView(ch, slot);
-          st.waitReason.clear();
-          ++f.it;
-          progressed = true;
-          continue;
-        }
-
-        if (auto get = dyn_cast<GetEnterOp>(op)) {
-          Id cid = channelMap.lookup(get.getRef());
-          RuntimeChannel &ch = channels[cid];
-          int64_t slot = 0, gen = 0;
-          if (failed(evalScalar(get.getSlot(), slot)) ||
-              failed(evalScalar(get.getGeneration(), gen)))
-            return failure();
-          if (slot < 0 || slot >= ch.depth)
-            return get.emitOpError("ARef slot index out of bounds: ") << slot;
-          if (gen < 0)
-            return get.emitOpError("expected nonnegative ARef generation");
-          RuntimeSlot &s = ch.slots[slot];
-          if (s.generation > gen)
-            return get.emitOpError(
-                "read must depend on the matching published generation");
-          if (s.generation < gen || s.state == RuntimeSlot::Empty ||
-              s.state == RuntimeSlot::Producing) {
-            st.waitReason =
-                "waiting for " + s.name + " Full gen " + std::to_string(gen);
-            return success();
-          }
-          if ((s.state != RuntimeSlot::Full &&
-               s.state != RuntimeSlot::Consuming) ||
-              s.remaining <= 0)
-            return get.emitOpError("too many readers for this generation");
-
-          --s.remaining;
-          Id readerId = nextReaderId++;
-          s.acquired.insert(readerId);
-          s.activeReaders.insert(readerId);
-          s.state = RuntimeSlot::Consuming;
-
-          Node n;
-          n.kind = "acquire";
-          n.engine = st.engine;
-          n.pc = st.pcCounter++;
-          n.source = readerId;
-          n.buffer = s.name;
-          n.slot = slot;
-          n.generation = gen;
-          n.readers = s.expected;
-          if (s.lastPublishNode >= 0)
-            n.deps.push_back(s.lastPublishNode);
-          if (st.lastWaitNode >= 0)
-            n.deps.push_back(st.lastWaitNode);
-          Id nid =
-              appendNode(std::move(n),
-                         {st.issuer, -1, now, now, now, now, sequence++, 0, 0},
-                         /*alreadyDone=*/true);
-
-          Id lid = static_cast<Id>(leaseRecords.size());
-          leaseRecords.push_back(
-              {lid, LeaseKind::Read, cid, slot, gen, readerId, nid, true, {}});
-          st.leases[get.getLease()] = lid;
-          st.views[get.getBuffer()] = makeSlotView(ch, slot);
-          st.waitReason.clear();
-          ++f.it;
-          progressed = true;
-          continue;
-        }
+        Id tidRec = static_cast<Id>(tokenRecords.size());
+        tokenRecords.push_back({tidRec,
+                                false,
+                                cid,
+                                nextCur.stage,
+                                s.generation,
+                                readerId,
+                                nid,
+                                true,
+                                {},
+                                {}});
+        st.tokens[get.getToken()] = tidRec;
+        for (auto [bIdx, resBuf] : llvm::enumerate(get.getBuffers()))
+          st.views[resBuf] = makeSlotView(ch, nextCur.stage, bIdx);
+        st.waitReason.clear();
+        ++f.it;
+        progressed = true;
+        continue;
       }
 
-      // Pure scalar or view operation.
       if (failed(evalPureOp(op, st.scalars, st.views)))
         return failure();
       ++f.it;
@@ -1450,7 +1597,7 @@ private:
 
     for (;;) {
       bool progressed = false;
-      if (failed(fireReadyCallbacks(progressed)))
+      if (failed(fireReadyArrivals(progressed)))
         return failure();
       for (auto &[resName, eng] : engines) {
         for (StreamInterpreter &st : eng.issuers) {
@@ -1472,32 +1619,12 @@ private:
     n.resource = st.resource;
     n.engine = st.engine;
     n.pc = st.pcCounter++;
-    if (st.lastWaitNode >= 0)
-      n.deps.push_back(st.lastWaitNode);
-
-    ValueRange depVals = isa<CopyOp>(op) ? cast<CopyOp>(op).getDeps()
-                                         : cast<ExecuteOp>(op).getDeps();
-    SmallVector<LeaseRecord *> usedLeases;
-    for (Value dep : depVals) {
-      if (isa<buddy::aref::TokenType>(dep.getType())) {
-        Id tid = st.tokens.count(dep) ? st.tokens[dep] : -1;
-        if (tid >= 0)
-          n.deps.push_back(tid);
-      } else if (isa<buddy::aref::LeaseType>(dep.getType())) {
-        auto it = st.leases.find(dep);
-        if (it == st.leases.end() || !leaseRecords[it->second].active)
-          return op->emitOpError("task uses an expired ARef lease");
-        LeaseRecord &lr = leaseRecords[it->second];
-        if (lr.enterNodeId >= 0)
-          n.deps.push_back(lr.enterNodeId);
-        usedLeases.push_back(&lr);
-      }
-    }
 
     DenseMap<Value, RuntimeView> localViews;
     DenseMap<Value, int64_t> localScalars;
+    SmallVector<std::pair<RuntimeView, bool>> taskAccesses;
 
-    if (auto copy = dyn_cast<CopyOp>(op)) {
+    if (auto copy = dyn_cast<memref::CopyOp>(op)) {
       auto sIt = st.views.find(copy.getSource());
       auto dIt = st.views.find(copy.getTarget());
       if (sIt == st.views.end() || dIt == st.views.end())
@@ -1508,6 +1635,8 @@ private:
         return copy.emitOpError("runtime slice shape mismatch in ARef copy");
       localViews[copy.getSource()] = src;
       localViews[copy.getTarget()] = dst;
+      taskAccesses.push_back({src, false});
+      taskAccesses.push_back({dst, true});
 
       int64_t elems = 1;
       for (int64_t s : dst.sizes)
@@ -1527,20 +1656,12 @@ private:
           n.k = src.rootOffsets[1];
           n.rows = src.sizes[0];
           n.width = src.sizes[1];
-          if (auto pAttr = copy->getAttrOfType<IntegerAttr>("aref.panel"))
-            n.panel = pAttr.getInt();
-          if (auto nAttr = copy->getAttrOfType<IntegerAttr>("aref.n"))
-            n.n = nAttr.getInt();
         } else if (srcB.argIndex == 1 && src.sizes.size() == 2) {
           n.kind = "load_b";
           n.k = src.rootOffsets[0];
           n.n = src.rootOffsets[1] / logicalTn;
           n.width = src.sizes[0];
           n.cols = src.sizes[1];
-          if (auto pAttr = copy->getAttrOfType<IntegerAttr>("aref.panel"))
-            n.panel = pAttr.getInt();
-          if (auto mAttr = copy->getAttrOfType<IntegerAttr>("aref.m"))
-            n.m = mAttr.getInt();
         } else if (srcB.argIndex == 2 && dstB.channelId >= 0 &&
                    src.sizes.size() == 2) {
           n.kind = "load_c";
@@ -1548,9 +1669,9 @@ private:
           n.n = src.rootOffsets[1] / logicalTn;
           n.rows = src.sizes[0];
           n.cols = src.sizes[1];
-          RuntimeSlot &accSlot = channels[dstB.channelId].slots[dstB.slotIndex];
-          accSlot.tileM = n.m;
-          accSlot.tileN = n.n;
+          RuntimeSlot &cSlot = channels[dstB.channelId].slots[dstB.slotIndex];
+          cSlot.tileM = n.m;
+          cSlot.tileN = n.n;
         } else if (dstB.argIndex ==
                        static_cast<int64_t>(fn.getNumArguments()) - 1 &&
                    dst.sizes.size() == 2) {
@@ -1560,199 +1681,183 @@ private:
           n.rows = dst.sizes[0];
           n.cols = dst.sizes[1];
           if (srcB.channelId >= 0) {
-            RuntimeSlot &accSlot =
+            RuntimeSlot &outSlot =
                 channels[srcB.channelId].slots[srcB.slotIndex];
-            accSlot.tileM = n.m;
-            accSlot.tileN = n.n;
-            for (Id uid : accSlot.unlocatedTasks) {
+            outSlot.tileM = n.m;
+            outSlot.tileN = n.n;
+            for (Id uid : outSlot.unlocatedTasks) {
               graph.nodes[uid].m = n.m;
               graph.nodes[uid].n = n.n;
             }
-            accSlot.unlocatedTasks.clear();
+            outSlot.unlocatedTasks.clear();
           }
         }
       }
-      if (auto pAttr = op->getAttrOfType<IntegerAttr>("aref.panel");
-          pAttr && n.panel < 0)
-        n.panel = pAttr.getInt();
-      if (auto mAttr = op->getAttrOfType<IntegerAttr>("aref.m");
-          mAttr && n.m < 0)
-        n.m = mAttr.getInt();
-      if (auto nAttr = op->getAttrOfType<IntegerAttr>("aref.n");
-          nAttr && n.n < 0)
-        n.n = nAttr.getInt();
-      if (looksLikeGemm) {
+    } else if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op)) {
+      for (Value operand : op->getOperands()) {
+        if (isa<BaseMemRefType>(operand.getType())) {
+          if (!st.views.count(operand))
+            return op->emitOpError("unknown memref in ARef Linalg op");
+          localViews[operand] = st.views[operand];
+        } else if (st.scalars.count(operand)) {
+          localScalars[operand] = st.scalars[operand];
+        }
+      }
+      op->walk([&](Operation *inner) {
+        for (Value operand : inner->getOperands()) {
+          if (st.scalars.count(operand))
+            localScalars[operand] = st.scalars[operand];
+        }
+      });
+      for (Value in : linalgOp.getDpsInputs())
+        if (isa<BaseMemRefType>(in.getType()))
+          taskAccesses.push_back({localViews.at(in), false});
+      for (Value out : linalgOp.getDpsInits())
+        if (isa<BaseMemRefType>(out.getType()))
+          taskAccesses.push_back({localViews.at(out), true});
+
+      if (auto dot = dyn_cast<linalg::MatmulOp>(op)) {
+        const RuntimeView &va = localViews[dot.getInputs()[0]];
+        const RuntimeView &vb = localViews[dot.getInputs()[1]];
+        const RuntimeView &vc = localViews[dot.getOutputs()[0]];
+        if (va.sizes.size() != 2 || vb.sizes.size() != 2 ||
+            vc.sizes.size() != 2 || va.sizes[0] != vc.sizes[0] ||
+            va.sizes[1] != vb.sizes[0] || vb.sizes[1] != vc.sizes[1])
+          return dot.emitOpError("incompatible runtime matmul dimensions");
+        n.kind = "matmul";
+        n.rows = vc.sizes[0];
+        n.cols = vc.sizes[1];
+        n.width = va.sizes[1];
+        if (llvm::MulOverflow(n.rows, n.cols, n.work) ||
+            llvm::MulOverflow(n.work, n.width, n.work))
+          return dot.emitOpError("ARef matrix work overflow");
+        const BackingStorage &ba = backings[va.backingId];
+        const BackingStorage &bb = backings[vb.backingId];
+        if (ba.channelId >= 0) {
+          const RuntimeSlot &sa = channels[ba.channelId].slots[ba.slotIndex];
+          n.inputA = sa.lastProducerTasks[ba.bufferIndex];
+          if (n.inputA >= 0) {
+            n.m = graph.nodes[n.inputA].m;
+            n.k = graph.nodes[n.inputA].k;
+            n.panel = graph.nodes[n.inputA].panel;
+          }
+        }
+        if (bb.channelId >= 0) {
+          const RuntimeSlot &sb = channels[bb.channelId].slots[bb.slotIndex];
+          n.inputB = sb.lastProducerTasks[bb.bufferIndex];
+          if (n.inputB >= 0) {
+            n.n = graph.nodes[n.inputB].n;
+            if (n.k == 0)
+              n.k = graph.nodes[n.inputB].k;
+            if (n.panel < 0)
+              n.panel = graph.nodes[n.inputB].panel;
+          }
+        }
+        const BackingStorage &bc = backings[vc.backingId];
+        if (bc.channelId >= 0 && n.m >= 0 && n.n >= 0) {
+          RuntimeSlot &sc = channels[bc.channelId].slots[bc.slotIndex];
+          sc.tileM = n.m;
+          sc.tileN = n.n;
+          for (Id uid : sc.unlocatedTasks) {
+            graph.nodes[uid].m = n.m;
+            graph.nodes[uid].n = n.n;
+          }
+          sc.unlocatedTasks.clear();
+        }
+      } else if (auto fill = dyn_cast<linalg::FillOp>(op)) {
+        const RuntimeView &vc = localViews[fill.getOutputs()[0]];
+        n.kind = looksLikeGemm ? "zero" : "fill";
+        n.rows = vc.sizes.size() >= 1 ? vc.sizes[0] : 1;
+        n.cols = vc.sizes.size() >= 2 ? vc.sizes[1] : 1;
+        const BackingStorage &bc = backings[vc.backingId];
+        if (bc.channelId >= 0) {
+          const RuntimeSlot &sc = channels[bc.channelId].slots[bc.slotIndex];
+          if (sc.tileM >= 0) {
+            n.m = sc.tileM;
+            n.n = sc.tileN;
+          }
+        }
+        int64_t elems = 1;
+        for (int64_t s : vc.sizes)
+          if (llvm::MulOverflow(elems, s, elems))
+            return fill.emitOpError("ARef fill work overflow");
+        n.work = elems * (looksLikeGemm ? 4 : 1);
+      } else {
+        Value outBuf = linalgOp.getDpsInits().front();
+        const RuntimeView &vc = localViews[outBuf];
+        n.kind = looksLikeGemm ? "relu" : "generic";
+        n.rows = vc.sizes.size() >= 1 ? vc.sizes[0] : 1;
+        n.cols = vc.sizes.size() >= 2 ? vc.sizes[1] : 1;
+        for (const auto &[v, isWrite] : taskAccesses) {
+          const BackingStorage &bs = backings[v.backingId];
+          if (!isWrite && bs.channelId >= 0) {
+            const RuntimeSlot &sc = channels[bs.channelId].slots[bs.slotIndex];
+            if (sc.tileM >= 0) {
+              n.m = sc.tileM;
+              n.n = sc.tileN;
+            }
+          }
+        }
+        const BackingStorage &bc = backings[vc.backingId];
+        if (bc.channelId >= 0 && n.m >= 0 && n.n >= 0) {
+          channels[bc.channelId].slots[bc.slotIndex].tileM = n.m;
+          channels[bc.channelId].slots[bc.slotIndex].tileN = n.n;
+        }
+        int64_t elems = 1;
+        for (int64_t s : vc.sizes)
+          if (llvm::MulOverflow(elems, s, elems))
+            return op->emitOpError("ARef generic work overflow");
+        n.work = elems;
+      }
+    }
+
+    if (auto pAttr = op->getAttrOfType<IntegerAttr>("aref.panel");
+        pAttr && n.panel < 0)
+      n.panel = pAttr.getInt();
+    if (auto mAttr = op->getAttrOfType<IntegerAttr>("aref.m"); mAttr && n.m < 0)
+      n.m = mAttr.getInt();
+    if (auto nAttr = op->getAttrOfType<IntegerAttr>("aref.n"); nAttr && n.n < 0)
+      n.n = nAttr.getInt();
+    if (looksLikeGemm) {
+      if (n.kind != "zero" && n.kind != "relu") {
         if (n.m < 0 && fullM > 0)
           n.m = 0;
         if (n.n < 0 && fullN > 0)
           n.n = 0;
-        if (n.m >= 0 && n.rows == 0 && fullM > 0)
-          n.rows = std::min(logicalTm, fullM - n.m * logicalTm);
-        if (n.n >= 0 && n.cols == 0 && fullN > 0)
-          n.cols = std::min(logicalTn, fullN - n.n * logicalTn);
-        if ((n.kind == "load_a" || n.kind == "load_b") && n.panel < 0)
-          n.panel = inferredPanels[{n.kind, n.m, n.n}]++;
       }
-    } else {
-      auto exec = cast<ExecuteOp>(op);
-      n.kind = "execute";
-      int64_t totalWork = 0;
-      // Evaluate any local pure constants/views inside ExecuteOp body and
-      // inspect Linalg payloads.
-      DenseMap<Value, int64_t> bodyScalars = st.scalars;
-      DenseMap<Value, RuntimeView> bodyViews = st.views;
-      for (Operation &inner : exec.getBody().front()) {
-        if (auto linalgOp = dyn_cast<linalg::LinalgOp>(inner)) {
-          for (Value operand : inner.getOperands()) {
-            if (isa<BaseMemRefType>(operand.getType())) {
-              if (!bodyViews.count(operand))
-                return exec.emitOpError("unknown memref in ARef execute body");
-              localViews[operand] = bodyViews[operand];
-            } else if (bodyScalars.count(operand)) {
-              localScalars[operand] = bodyScalars[operand];
-            }
-          }
-          if (auto dot = dyn_cast<linalg::MatmulOp>(inner)) {
-            const RuntimeView &va = bodyViews[dot.getInputs()[0]];
-            const RuntimeView &vb = bodyViews[dot.getInputs()[1]];
-            const RuntimeView &vc = bodyViews[dot.getOutputs()[0]];
-            if (va.sizes.size() != 2 || vb.sizes.size() != 2 ||
-                vc.sizes.size() != 2 || va.sizes[0] != vc.sizes[0] ||
-                va.sizes[1] != vb.sizes[0] || vb.sizes[1] != vc.sizes[1])
-              return dot.emitOpError("incompatible runtime matmul dimensions");
-            n.kind = "matmul";
-            n.rows = vc.sizes[0];
-            n.cols = vc.sizes[1];
-            n.width = va.sizes[1];
-            int64_t w = 0;
-            if (llvm::MulOverflow(n.rows, n.cols, w) ||
-                llvm::MulOverflow(w, n.width, w) ||
-                llvm::AddOverflow(totalWork, w, totalWork))
-              return dot.emitOpError("ARef matrix work overflow");
-            const BackingStorage &ba = backings[va.backingId];
-            const BackingStorage &bb = backings[vb.backingId];
-            if (ba.channelId >= 0) {
-              const RuntimeSlot &sa =
-                  channels[ba.channelId].slots[ba.slotIndex];
-              n.inputA = sa.lastProducerTask;
-              if (n.inputA >= 0) {
-                n.m = graph.nodes[n.inputA].m;
-                n.k = graph.nodes[n.inputA].k;
-                n.panel = graph.nodes[n.inputA].panel;
-              }
-            }
-            if (bb.channelId >= 0) {
-              const RuntimeSlot &sb =
-                  channels[bb.channelId].slots[bb.slotIndex];
-              n.inputB = sb.lastProducerTask;
-              if (n.inputB >= 0) {
-                n.n = graph.nodes[n.inputB].n;
-                if (n.k == 0)
-                  n.k = graph.nodes[n.inputB].k;
-                if (n.panel < 0)
-                  n.panel = graph.nodes[n.inputB].panel;
-              }
-            }
-            const BackingStorage &bc = backings[vc.backingId];
-            if (bc.channelId >= 0 && n.m >= 0 && n.n >= 0) {
-              RuntimeSlot &sc = channels[bc.channelId].slots[bc.slotIndex];
-              sc.tileM = n.m;
-              sc.tileN = n.n;
-              for (Id uid : sc.unlocatedTasks) {
-                graph.nodes[uid].m = n.m;
-                graph.nodes[uid].n = n.n;
-              }
-              sc.unlocatedTasks.clear();
-            }
-          } else if (auto fill = dyn_cast<linalg::FillOp>(inner)) {
-            const RuntimeView &vc = bodyViews[fill.getOutputs()[0]];
-            if (looksLikeGemm)
-              n.kind = "zero";
-            n.rows = vc.sizes.size() >= 1 ? vc.sizes[0] : 1;
-            n.cols = vc.sizes.size() >= 2 ? vc.sizes[1] : 1;
-            const BackingStorage &bc = backings[vc.backingId];
-            if (bc.channelId >= 0) {
-              const RuntimeSlot &sc =
-                  channels[bc.channelId].slots[bc.slotIndex];
-              if (sc.tileM >= 0) {
-                n.m = sc.tileM;
-                n.n = sc.tileN;
-              }
-            }
-            int64_t elems = 1;
-            for (int64_t s : vc.sizes)
-              if (llvm::MulOverflow(elems, s, elems))
-                return fill.emitOpError("ARef fill work overflow");
-            int64_t w = elems * (looksLikeGemm ? 4 : 1);
-            totalWork += w;
-          } else {
-            Value outBuf = linalgOp.getDpsInits().front();
-            const RuntimeView &vc = bodyViews[outBuf];
-            if (looksLikeGemm)
-              n.kind = "relu";
-            n.rows = vc.sizes.size() >= 1 ? vc.sizes[0] : 1;
-            n.cols = vc.sizes.size() >= 2 ? vc.sizes[1] : 1;
-            const BackingStorage &bc = backings[vc.backingId];
-            if (bc.channelId >= 0) {
-              const RuntimeSlot &sc =
-                  channels[bc.channelId].slots[bc.slotIndex];
-              if (sc.tileM >= 0) {
-                n.m = sc.tileM;
-                n.n = sc.tileN;
-              }
-            }
-            int64_t elems = 1;
-            for (int64_t s : vc.sizes)
-              if (llvm::MulOverflow(elems, s, elems))
-                return inner.emitOpError("ARef execute work overflow");
-            totalWork += elems;
-          }
-        } else if (failed(evalPureOp(&inner, bodyScalars, bodyViews))) {
-          return failure();
-        }
-      }
-      n.work = totalWork;
-      if (auto pAttr = op->getAttrOfType<IntegerAttr>("aref.panel");
-          pAttr && n.panel < 0)
-        n.panel = pAttr.getInt();
-      if (auto mAttr = op->getAttrOfType<IntegerAttr>("aref.m");
-          mAttr && n.m < 0)
-        n.m = mAttr.getInt();
-      if (auto nAttr = op->getAttrOfType<IntegerAttr>("aref.n");
-          nAttr && n.n < 0)
-        n.n = nAttr.getInt();
-      if (looksLikeGemm) {
-        if (n.kind != "zero" && n.kind != "relu") {
-          if (n.m < 0 && fullM > 0)
-            n.m = 0;
-          if (n.n < 0 && fullN > 0)
-            n.n = 0;
-        }
-        if (n.m >= 0 && n.rows == 0 && fullM > 0)
-          n.rows = std::min(logicalTm, fullM - n.m * logicalTm);
-        if (n.n >= 0 && n.cols == 0 && fullN > 0)
-          n.cols = std::min(logicalTn, fullN - n.n * logicalTn);
-        if ((n.kind == "load_a" || n.kind == "load_b") && n.panel < 0)
-          n.panel = inferredPanels[{n.kind, n.m, n.n}]++;
-      }
+      if (n.m >= 0 && n.rows == 0 && fullM > 0)
+        n.rows = std::min(logicalTm, fullM - n.m * logicalTm);
+      if (n.n >= 0 && n.cols == 0 && fullN > 0)
+        n.cols = std::min(logicalTn, fullN - n.n * logicalTn);
+      if ((n.kind == "load_a" || n.kind == "load_b") && n.panel < 0)
+        n.panel = inferredPanels[{n.kind, n.m, n.n}]++;
     }
 
-    // Collect concrete read/write RuntimeViews for channel view coverage and
-    // cross-stream happens-before memory hazard verification.
-    SmallVector<std::pair<RuntimeView, bool>> taskAccesses;
-    if (auto copy = dyn_cast<CopyOp>(op)) {
-      taskAccesses.push_back({localViews.at(copy.getSource()), false});
-      taskAccesses.push_back({localViews.at(copy.getTarget()), true});
-    } else {
-      auto exec = cast<ExecuteOp>(op);
-      for (Operation &inner : exec.getBody().front()) {
-        if (auto linalgOp = dyn_cast<linalg::LinalgOp>(inner)) {
-          for (Value in : linalgOp.getDpsInputs())
-            if (isa<BaseMemRefType>(in.getType()))
-              taskAccesses.push_back({localViews.at(in), false});
-          for (Value out : linalgOp.getDpsInits())
-            if (isa<BaseMemRefType>(out.getType()))
-              taskAccesses.push_back({localViews.at(out), true});
+    // Bind active ARef regions and intra-stream memory scoreboard dependencies.
+    SmallVector<TokenRecord *, 4> usedTokens;
+    for (const auto &[v, isWrite] : taskAccesses) {
+      const BackingStorage &bs = backings[v.backingId];
+      if (bs.channelId >= 0) {
+        TokenRecord *tr = findActiveTokenForBacking(st, v.backingId);
+        if (!tr)
+          return op->emitOpError("tile access without a live ARef region");
+        if (tr->enterNodeId >= 0)
+          n.deps.push_back(tr->enterNodeId);
+        llvm::append_range(n.deps, tr->seedDeps);
+        if (!llvm::is_contained(usedTokens, tr))
+          usedTokens.push_back(tr);
+      }
+
+      auto &writes = st.recentWrites[v.backingId];
+      for (const TrackedAccess &prev : writes) {
+        if (!viewsDisjointOnSameBacking(v, prev.view))
+          n.deps.push_back(prev.tid);
+      }
+      if (isWrite) {
+        auto &reads = st.recentReads[v.backingId];
+        for (const TrackedAccess &prev : reads) {
+          if (!viewsDisjointOnSameBacking(v, prev.view))
+            n.deps.push_back(prev.tid);
         }
       }
     }
@@ -1768,41 +1873,43 @@ private:
                               (n.m < 0 || n.n < 0);
     Id tid = appendNode(std::move(n), p, /*alreadyDone=*/false);
     if (deferCoordBackfill) {
-      for (LeaseRecord *lr : usedLeases) {
-        if (lr->kind == LeaseKind::Write || lr->kind == LeaseKind::Modify) {
-          channels[lr->channelId].slots[lr->slot].unlocatedTasks.push_back(tid);
-        }
+      for (TokenRecord *tr : usedTokens) {
+        if (tr->isPut)
+          channels[tr->channelId].slots[tr->stage].unlocatedTasks.push_back(
+              tid);
       }
     }
 
-    auto viewContainedIn = [](const RuntimeView &sub,
-                              const RuntimeView &sup) -> bool {
-      if (sub.backingId != sup.backingId ||
-          sub.unitStepFromRoot != sup.unitStepFromRoot ||
-          !sub.unitStepFromRoot || sub.transposedRoot != sup.transposedRoot ||
-          sub.rootOffsets.size() != sup.rootOffsets.size())
-        return sub.offset == sup.offset && sub.sizes == sup.sizes &&
-               sub.strides == sup.strides;
-      for (size_t d = 0; d < sub.sizes.size(); ++d) {
-        if (sub.sizes[d] == 0)
-          return true;
-        if (sub.rootOffsets[d] < sup.rootOffsets[d] ||
-            sub.rootOffsets[d] + sub.sizes[d] >
-                sup.rootOffsets[d] + sup.sizes[d])
-          return false;
-      }
-      return true;
-    };
-
+    // Update intra-stream scoreboard and check cross-stream hazards.
     for (const auto &[v, isWrite] : taskAccesses) {
+      if (isWrite) {
+        auto &writes = st.recentWrites[v.backingId];
+        writes.erase(std::remove_if(writes.begin(), writes.end(),
+                                    [&](const TrackedAccess &prev) {
+                                      return viewContainedIn(prev.view, v);
+                                    }),
+                     writes.end());
+        writes.push_back({tid, v});
+        auto &reads = st.recentReads[v.backingId];
+        reads.erase(std::remove_if(reads.begin(), reads.end(),
+                                   [&](const TrackedAccess &prev) {
+                                     return viewContainedIn(prev.view, v);
+                                   }),
+                    reads.end());
+      } else {
+        st.recentReads[v.backingId].push_back({tid, v});
+      }
+
       const BackingStorage &bs = backings[v.backingId];
       if (bs.channelId >= 0) {
         RuntimeSlot &s = channels[bs.channelId].slots[bs.slotIndex];
         if (isWrite) {
-          s.publishedRegions.push_back(v);
-        } else if (!llvm::any_of(s.publishedRegions, [&](const RuntimeView &w) {
-                     return viewContainedIn(v, w);
-                   })) {
+          s.publishedRegions[bs.bufferIndex].push_back(v);
+          s.lastProducerTasks[bs.bufferIndex] = tid;
+        } else if (!llvm::any_of(s.publishedRegions[bs.bufferIndex],
+                                 [&](const RuntimeView &w) {
+                                   return viewContainedIn(v, w);
+                                 })) {
           return op->emitOpError("reader uses an unpublished tile view");
         }
       } else if (timingIndependent && (isWrite || bs.mayHaveWriteConflict)) {
@@ -1819,17 +1926,8 @@ private:
               if (bs.argIndex < 0 || pbs.argIndex < 0 || argsDisjoint ||
                   bs.noAlias || pbs.noAlias)
                 disjoint = true;
-            } else if (v.unitStepFromRoot && prev.view.unitStepFromRoot &&
-                       v.transposedRoot == prev.view.transposedRoot &&
-                       v.rootOffsets.size() == prev.view.rootOffsets.size()) {
-              for (size_t d = 0; d < v.sizes.size(); ++d) {
-                if (v.rootOffsets[d] + v.sizes[d] <= prev.view.rootOffsets[d] ||
-                    prev.view.rootOffsets[d] + prev.view.sizes[d] <=
-                        v.rootOffsets[d]) {
-                  disjoint = true;
-                  break;
-                }
-              }
+            } else {
+              disjoint = viewsDisjointOnSameBacking(v, prev.view);
             }
             if (!disjoint && !happensBefore(prev.tid, tid))
               return op->emitOpError(
@@ -1864,8 +1962,6 @@ private:
                 gridUnmanaged[{v.backingId, rc, cc}].push_back(
                     {tid, v, isWrite});
           } else {
-            // Also check existing grid entries of the same backingId if this
-            // access is non-2D/transposed/potential-alias.
             for (const auto &[key, bucket] : gridUnmanaged) {
               if (std::get<0>(key) == v.backingId ||
                   (!argsDisjoint && bs.argIndex >= 0 && !bs.noAlias)) {
@@ -1880,13 +1976,9 @@ private:
       }
     }
 
-    for (LeaseRecord *lr : usedLeases) {
-      lr->taskUses.push_back(tid);
-      if (lr->kind == LeaseKind::Write) {
-        RuntimeSlot &s = channels[lr->channelId].slots[lr->slot];
-        s.lastProducerTask = tid;
-      }
-    }
+    for (TokenRecord *tr : usedTokens)
+      tr->taskUses.push_back(tid);
+
     taskOps[tid] = op;
     taskViews[tid] = std::move(localViews);
     taskScalars[tid] = std::move(localScalars);
@@ -1916,13 +2008,10 @@ private:
         Id tid = -1;
         if (failed(classifyAndCreateTask(st, hwOp, tid)))
           return failure();
-        st.tokens[hwOp->getResult(0)] = tid;
         st.fifo.push_back(tid);
         ++st.inflight;
         ++admitted;
         ++f.it;
-        // Immediately drain any non-blocking `*.exit` callbacks attached to
-        // this task so publication/release triggers on completion.
         bool postProg = false, postHw = false;
         if (failed(stepZeroCost(st, eng.r, /*allowGates=*/false, postProg,
                                 postHw)))
@@ -1932,9 +2021,8 @@ private:
     return success();
   }
 
-  // Strictly in-order FIFO head-of-line execution! Only `st.fifo.front()` is
-  // ever inspected.
-  LogicalResult issueEngineHeads(const std::string &resName, EngineState &eng) {
+  LogicalResult issueEngineHeads(const std::string & /*resName*/,
+                                 EngineState &eng) {
     std::vector<Id> issuedCount(eng.issuers.size(), 0);
     for (;;) {
       auto unitIt =
@@ -1947,7 +2035,7 @@ private:
         StreamInterpreter &st = eng.issuers[idx];
         if (issuedCount[idx] >= eng.r.issueWidth || st.fifo.empty())
           continue;
-        Id head = st.fifo.front(); // STRICT IN-ORDER: queue index 0 ONLY!
+        Id head = st.fifo.front();
         bool ready = llvm::all_of(graph.nodes[head].deps,
                                   [&](Id d) { return isTaskDone(d); });
         if (!ready)
@@ -2065,7 +2153,7 @@ private:
              static_cast<size_t>(off) * v.elementBytes;
     };
 
-    if (auto copy = dyn_cast<CopyOp>(op)) {
+    if (auto copy = dyn_cast<memref::CopyOp>(op)) {
       const RuntimeView &src = views.at(copy.getSource());
       const RuntimeView &dst = views.at(copy.getTarget());
       if (failed(lockViewRead(src)) || failed(lockViewWrite(dst)))
@@ -2093,32 +2181,23 @@ private:
       return success();
     }
 
-    auto exec = cast<ExecuteOp>(op);
+    auto linalgOp = cast<linalg::LinalgOp>(op);
     DenseSet<Value> lockedReadVals, lockedWriteVals;
-    for (Operation &inner : exec.getBody().front()) {
-      auto linalgOp = dyn_cast<linalg::LinalgOp>(inner);
-      if (!linalgOp)
+    for (Value outVal : linalgOp.getDpsInits()) {
+      if (lockedWriteVals.insert(outVal).second &&
+          failed(lockViewWrite(views.at(outVal))))
+        return failure();
+    }
+    for (Value inVal : linalgOp.getDpsInputs()) {
+      if (!isa<BaseMemRefType>(inVal.getType()))
         continue;
-      for (Value outVal : linalgOp.getDpsInits()) {
-        if (lockedWriteVals.insert(outVal).second &&
-            failed(lockViewWrite(views.at(outVal))))
-          return failure();
-      }
-      for (Value inVal : linalgOp.getDpsInputs()) {
-        if (!isa<BaseMemRefType>(inVal.getType()))
-          continue;
-        if (!lockedWriteVals.contains(inVal) &&
-            lockedReadVals.insert(inVal).second &&
-            failed(lockViewRead(views.at(inVal))))
-          return failure();
-      }
+      if (!lockedWriteVals.contains(inVal) &&
+          lockedReadVals.insert(inVal).second &&
+          failed(lockViewRead(views.at(inVal))))
+        return failure();
     }
 
-    // Maintain working copies per output view so multi-Linalg bodies chain.
-    DenseMap<Value, std::vector<uint8_t>> working;
     auto loadView = [&](Value val) -> std::vector<uint8_t> {
-      if (working.count(val))
-        return working[val];
       const RuntimeView &v = views.at(val);
       int64_t total = 1;
       for (int64_t s : v.sizes)
@@ -2137,122 +2216,113 @@ private:
       return buf;
     };
 
-    for (Operation &inner : exec.getBody().front()) {
-      if (auto fill = dyn_cast<linalg::FillOp>(inner)) {
-        Value scalarIn = fill.getInputs()[0];
-        Value outVal = fill.getOutputs()[0];
-        const RuntimeView &v = views.at(outVal);
-        int64_t fillVal = 0;
-        if (auto c = getConstantIntValue(scalarIn))
-          fillVal = *c;
-        else if (scalars.count(scalarIn))
-          fillVal = scalars.lookup(scalarIn);
-        int64_t total = 1;
-        for (int64_t s : v.sizes)
-          total *= s;
-        std::vector<uint8_t> buf(static_cast<size_t>(total) * v.elementBytes);
-        for (int64_t i = 0; i < total; ++i)
-          writeScalarInt(buf.data() + static_cast<size_t>(i) * v.elementBytes,
-                         v.elementBytes, fillVal);
-        working[outVal] = std::move(buf);
-      } else if (auto dot = dyn_cast<linalg::MatmulOp>(inner)) {
-        Value aVal = dot.getInputs()[0], bVal = dot.getInputs()[1],
-              cVal = dot.getOutputs()[0];
-        const RuntimeView &va = views.at(aVal), &vb = views.at(bVal),
-                          &vc = views.at(cVal);
-        std::vector<uint8_t> aBuf = loadView(aVal);
-        std::vector<uint8_t> bBuf = loadView(bVal);
-        std::vector<uint8_t> cBuf = loadView(cVal);
-        bool isSigned = dot.getCast() == linalg::TypeFn::cast_signed;
-        int64_t M = vc.sizes[0], N = vc.sizes[1], K = va.sizes[1];
-        for (int64_t r = 0; r < M; ++r) {
-          for (int64_t c = 0; c < N; ++c) {
-            int64_t acc = readScalarInt(
-                cBuf.data() + static_cast<size_t>(r * N + c) * vc.elementBytes,
-                vc.elementBytes, true);
-            for (int64_t k = 0; k < K; ++k) {
-              int64_t lhs =
-                  readScalarInt(aBuf.data() + static_cast<size_t>(r * K + k) *
-                                                  va.elementBytes,
-                                va.elementBytes, isSigned);
-              int64_t rhs =
-                  readScalarInt(bBuf.data() + static_cast<size_t>(k * N + c) *
-                                                  vb.elementBytes,
-                                vb.elementBytes, isSigned);
-              // Wrapping modular i32 accumulation semantics.
-              acc = static_cast<int32_t>(
-                  static_cast<uint32_t>(acc) +
-                  static_cast<uint32_t>(static_cast<int32_t>(lhs * rhs)));
-            }
-            writeScalarInt(cBuf.data() +
-                               static_cast<size_t>(r * N + c) * vc.elementBytes,
-                           vc.elementBytes, acc);
+    if (auto fill = dyn_cast<linalg::FillOp>(op)) {
+      Value scalarIn = fill.getInputs()[0];
+      Value outVal = fill.getOutputs()[0];
+      const RuntimeView &v = views.at(outVal);
+      int64_t fillVal = 0;
+      if (auto c = getConstantIntValue(scalarIn))
+        fillVal = *c;
+      else if (scalars.count(scalarIn))
+        fillVal = scalars.lookup(scalarIn);
+      int64_t total = 1;
+      for (int64_t s : v.sizes)
+        total *= s;
+      std::vector<uint8_t> buf(static_cast<size_t>(total) * v.elementBytes);
+      for (int64_t i = 0; i < total; ++i)
+        writeScalarInt(buf.data() + static_cast<size_t>(i) * v.elementBytes,
+                       v.elementBytes, fillVal);
+      state.writes.push_back(StagedWrite{v, std::move(buf)});
+    } else if (auto dot = dyn_cast<linalg::MatmulOp>(op)) {
+      Value aVal = dot.getInputs()[0], bVal = dot.getInputs()[1],
+            cVal = dot.getOutputs()[0];
+      const RuntimeView &va = views.at(aVal), &vb = views.at(bVal),
+                        &vc = views.at(cVal);
+      std::vector<uint8_t> aBuf = loadView(aVal);
+      std::vector<uint8_t> bBuf = loadView(bVal);
+      std::vector<uint8_t> cBuf = loadView(cVal);
+      bool isSigned = dot.getCast() == linalg::TypeFn::cast_signed;
+      int64_t M = vc.sizes[0], N = vc.sizes[1], K = va.sizes[1];
+      for (int64_t r = 0; r < M; ++r) {
+        for (int64_t c = 0; c < N; ++c) {
+          int64_t acc = readScalarInt(
+              cBuf.data() + static_cast<size_t>(r * N + c) * vc.elementBytes,
+              vc.elementBytes, true);
+          for (int64_t k = 0; k < K; ++k) {
+            int64_t lhs = readScalarInt(
+                aBuf.data() + static_cast<size_t>(r * K + k) * va.elementBytes,
+                va.elementBytes, isSigned);
+            int64_t rhs = readScalarInt(
+                bBuf.data() + static_cast<size_t>(k * N + c) * vb.elementBytes,
+                vb.elementBytes, isSigned);
+            acc = static_cast<int32_t>(
+                static_cast<uint32_t>(acc) +
+                static_cast<uint32_t>(static_cast<int32_t>(lhs * rhs)));
           }
+          writeScalarInt(cBuf.data() +
+                             static_cast<size_t>(r * N + c) * vc.elementBytes,
+                         vc.elementBytes, acc);
         }
-        working[cVal] = std::move(cBuf);
-      } else if (auto gen = dyn_cast<linalg::GenericOp>(inner)) {
-        if (gen.getOutputs().size() != 1 ||
-            !llvm::all_of(gen.getIteratorTypesArray(),
-                          [](utils::IteratorType t) {
-                            return t == utils::IteratorType::parallel;
-                          }))
-          return gen.emitOpError("functional ARef simulator supports "
-                                 "elementwise parallel generics");
-        Value outVal = gen.getOutputs()[0];
-        const RuntimeView &vo = views.at(outVal);
-        int64_t total = 1;
-        for (int64_t s : vo.sizes)
-          total *= s;
-        SmallVector<std::vector<uint8_t>> opBufs;
-        SmallVector<unsigned> opBytes;
-        for (Value v : gen.getOperands()) {
-          if (isa<BaseMemRefType>(v.getType())) {
-            opBufs.push_back(loadView(v));
-            opBytes.push_back(views.at(v).elementBytes);
-          } else {
-            opBufs.emplace_back();
-            opBytes.push_back(0);
-          }
-        }
-        std::vector<uint8_t> outBuf = loadView(outVal);
-        Block &gBody = gen.getRegion().front();
-        for (int64_t linear = 0; linear < total; ++linear) {
-          DenseMap<Value, int64_t> elemEnv = scalars;
-          for (auto [argIdx, bArg] : llvm::enumerate(gBody.getArguments())) {
-            Value outer = gen.getOperand(argIdx);
-            if (isa<BaseMemRefType>(outer.getType())) {
-              elemEnv[bArg] = readScalarInt(opBufs[argIdx].data() +
-                                                static_cast<size_t>(linear) *
-                                                    opBytes[argIdx],
-                                            opBytes[argIdx], true);
-            } else if (auto c = getConstantIntValue(outer)) {
-              elemEnv[bArg] = *c;
-            } else {
-              elemEnv[bArg] = scalars.lookup(outer);
-            }
-          }
-          DenseMap<Value, RuntimeView> dummyViews;
-          for (Operation &sOp : gBody.without_terminator()) {
-            if (failed(evalPureOp(&sOp, elemEnv, dummyViews)))
-              return failure();
-          }
-          auto y = cast<linalg::YieldOp>(gBody.getTerminator());
-          int64_t res = 0;
-          if (auto c = getConstantIntValue(y.getOperand(0)))
-            res = *c;
-          else
-            res = elemEnv.lookup(y.getOperand(0));
-          writeScalarInt(outBuf.data() +
-                             static_cast<size_t>(linear) * vo.elementBytes,
-                         vo.elementBytes, res);
-        }
-        working[outVal] = std::move(outBuf);
       }
+      state.writes.push_back(StagedWrite{vc, std::move(cBuf)});
+    } else if (auto gen = dyn_cast<linalg::GenericOp>(op)) {
+      if (gen.getOutputs().size() != 1 ||
+          !llvm::all_of(gen.getIteratorTypesArray(), [](utils::IteratorType t) {
+            return t == utils::IteratorType::parallel;
+          }))
+        return gen.emitOpError(
+            "functional ARef simulator supports elementwise parallel generics");
+      Value outVal = gen.getOutputs()[0];
+      const RuntimeView &vo = views.at(outVal);
+      int64_t total = 1;
+      for (int64_t s : vo.sizes)
+        total *= s;
+      SmallVector<std::vector<uint8_t>> opBufs;
+      SmallVector<unsigned> opBytes;
+      for (Value v : gen.getOperands()) {
+        if (isa<BaseMemRefType>(v.getType())) {
+          opBufs.push_back(loadView(v));
+          opBytes.push_back(views.at(v).elementBytes);
+        } else {
+          opBufs.emplace_back();
+          opBytes.push_back(0);
+        }
+      }
+      std::vector<uint8_t> outBuf = loadView(outVal);
+      Block &gBody = gen.getRegion().front();
+      for (int64_t linear = 0; linear < total; ++linear) {
+        DenseMap<Value, int64_t> elemEnv = scalars;
+        for (auto [argIdx, bArg] : llvm::enumerate(gBody.getArguments())) {
+          Value outer = gen.getOperand(argIdx);
+          if (isa<BaseMemRefType>(outer.getType())) {
+            elemEnv[bArg] =
+                readScalarInt(opBufs[argIdx].data() +
+                                  static_cast<size_t>(linear) * opBytes[argIdx],
+                              opBytes[argIdx], true);
+          } else if (auto c = getConstantIntValue(outer)) {
+            elemEnv[bArg] = *c;
+          } else {
+            elemEnv[bArg] = scalars.lookup(outer);
+          }
+        }
+        DenseMap<Value, RuntimeView> dummyViews;
+        for (Operation &sOp : gBody.without_terminator()) {
+          if (failed(evalPureOp(&sOp, elemEnv, dummyViews)))
+            return failure();
+        }
+        auto y = cast<linalg::YieldOp>(gBody.getTerminator());
+        int64_t res = 0;
+        if (auto c = getConstantIntValue(y.getOperand(0)))
+          res = *c;
+        else
+          res = elemEnv.lookup(y.getOperand(0));
+        writeScalarInt(outBuf.data() +
+                           static_cast<size_t>(linear) * vo.elementBytes,
+                       vo.elementBytes, res);
+      }
+      state.writes.push_back(StagedWrite{vo, std::move(outBuf)});
     }
 
-    for (auto &[val, buf] : working) {
-      state.writes.push_back(StagedWrite{views.at(val), std::move(buf)});
-    }
     inFlightData[tid] = std::move(state);
     return success();
   }
@@ -2298,7 +2368,7 @@ private:
   }
 
   bool allDone() const {
-    if (!events.empty() || !pendingCallbacks.empty())
+    if (!events.empty() || !pendingArrivals.empty())
       return false;
     for (const auto &[resName, eng] : engines) {
       for (const StreamInterpreter &st : eng.issuers)
@@ -2316,65 +2386,27 @@ private:
     if (f.it == f.block->end())
       return true;
     Operation *op = const_cast<Operation *>(&*f.it);
-    if (isa<CopyOp, ExecuteOp>(op))
+    if (isHardwareWorkOp(op, st))
       return st.capacity(r) > 0;
-    if (auto waitOp = dyn_cast<WaitOp>(op)) {
-      return llvm::all_of(waitOp.getTokens(), [&](Value tok) {
-        Id tid = st.tokens.count(tok) ? st.tokens.lookup(tok) : -1;
-        return isTaskDone(tid);
-      });
-    }
-    auto evalConstOrScalar = [&](Value v, int64_t &out) -> bool {
-      if (auto c = getConstantIntValue(v)) {
-        out = *c;
-        return true;
-      }
-      auto it = st.scalars.find(v);
-      if (it == st.scalars.end())
-        return false;
-      out = it->second;
-      return true;
-    };
     if (auto put = dyn_cast<PutEnterOp>(op)) {
       if (!st.capacity(r))
         return false;
-      int64_t slot = 0;
-      if (!evalConstOrScalar(put.getSlot(), slot))
-        return true;
-      const RuntimeChannel &ch = channels[channelMap.lookup(put.getRef())];
-      if (slot < 0 || slot >= ch.depth)
-        return true; // let stepZeroCost emit the bounds error
-      return ch.slots[slot].state == RuntimeSlot::Empty;
-    }
-    if (auto mod = dyn_cast<ModifyEnterOp>(op)) {
-      if (!st.capacity(r))
-        return false;
-      int64_t slot = 0, fromGen = 0;
-      if (!evalConstOrScalar(mod.getSlot(), slot) ||
-          !evalConstOrScalar(mod.getFromGeneration(), fromGen))
-        return true;
-      const RuntimeChannel &ch = channels[channelMap.lookup(mod.getRef())];
-      if (slot < 0 || slot >= ch.depth)
-        return true;
-      const RuntimeSlot &s = ch.slots[slot];
-      return s.generation > fromGen ||
-             (s.generation == fromGen && s.state != RuntimeSlot::Empty &&
-              s.state != RuntimeSlot::Producing);
+      Id cid = channelMap.lookup(put.getRef());
+      const RuntimeChannel &ch = channels[cid];
+      RingCursor nextCur = st.putCursors.at(cid).next(ch.depth);
+      const RuntimeSlot &s = ch.slots[nextCur.stage];
+      return s.emptyPhase == nextCur.phase && s.state == RuntimeSlot::Empty;
     }
     if (auto get = dyn_cast<GetEnterOp>(op)) {
       if (!st.capacity(r))
         return false;
-      int64_t slot = 0, gen = 0;
-      if (!evalConstOrScalar(get.getSlot(), slot) ||
-          !evalConstOrScalar(get.getGeneration(), gen))
-        return true;
-      const RuntimeChannel &ch = channels[channelMap.lookup(get.getRef())];
-      if (slot < 0 || slot >= ch.depth)
-        return true;
-      const RuntimeSlot &s = ch.slots[slot];
-      return s.generation > gen ||
-             (s.generation == gen && s.state != RuntimeSlot::Empty &&
-              s.state != RuntimeSlot::Producing);
+      Id cid = channelMap.lookup(get.getRef());
+      const RuntimeChannel &ch = channels[cid];
+      RingCursor nextCur = st.getCursors.at(cid).next(ch.depth);
+      const RuntimeSlot &s = ch.slots[nextCur.stage];
+      return s.fullPhase == nextCur.phase &&
+             (s.state == RuntimeSlot::Full ||
+              s.state == RuntimeSlot::Consuming);
     }
     return true;
   }
@@ -2412,13 +2444,10 @@ private:
           if (f.it != f.block->end()) {
             Operation *op = const_cast<Operation *>(&*f.it);
             if (!st.capacity(eng.r) &&
-                isa<CopyOp, ExecuteOp, PutEnterOp, ModifyEnterOp, GetEnterOp>(
-                    op))
+                (isHardwareWorkOp(op, st) || isa<PutEnterOp, GetEnterOp>(op)))
               add(st.inflight == eng.r.maxInflight ? ".inflight" : ".fifo");
-            else if (isa<PutEnterOp, ModifyEnterOp, GetEnterOp>(op))
+            else if (isa<PutEnterOp, GetEnterOp>(op))
               add(".buffer");
-            else if (isa<WaitOp>(op))
-              add(".dependency");
           }
         }
         if (st.fifo.empty())
@@ -2460,7 +2489,6 @@ private:
 
   void finalizeMetrics() {
     schedule.makespan = now;
-    // Compute post-facto critical path & throughput bound on observed DAG.
     Id count = static_cast<Id>(graph.nodes.size());
     std::vector<Tick> cp(count, 0);
     std::map<std::string, Tick> serviceTicks;
@@ -2633,8 +2661,7 @@ struct SimulatePass : PassWrapper<SimulatePass, OperationPass<ModuleOp>> {
           }
         }
         if (gemmSpec && !tensors.empty()) {
-          size_t cIdx = gemmSpec->zero ? (tensors.size() - 1)
-                                       : (gemmSpec->inplace ? 2 : 2);
+          size_t cIdx = gemmSpec->zero ? (tensors.size() - 1) : 2;
           initOutSnapshot = tensors[cIdx].bytes;
         }
       }
@@ -2756,7 +2783,6 @@ LogicalResult simulateARefProgram(func::FuncOp fn, SimulationResult &result,
 
   auto programs = fn.getOps<ProgramOp>();
   if (programs.empty()) {
-    // Empty output GEMMs have no memory effects or program block.
     Machine m = machineOverride ? *machineOverride : defaultMachine();
     Schedule s;
     for (const auto &[name, r] : m.resources) {
@@ -2783,7 +2809,7 @@ LogicalResult simulateARefProgram(func::FuncOp fn, SimulationResult &result,
 
   ProgramOp program = *programs.begin();
   Machine embedded;
-  if (failed(parseMachineAttr(program, program.getMachine(), embedded)))
+  if (failed(parseProgramMachine(program, embedded)))
     return failure();
 
   Machine active = embedded;

@@ -1,9 +1,12 @@
 add_mlir_library(ConvertContractToARefPass
+  ARefLower.cpp
   ConvertContractToARef.cpp
   ARefVerify.cpp
   ARefMachine.cpp
   ARefSimulator.cpp
-  DEPENDS MLIRARefIncGen
+  DEPENDS
+  MLIRARefIncGen
+  BuddyARefAttributesIncGen
   LINK_LIBS PUBLIC
   BuddyARef
   BuddyARefGemm

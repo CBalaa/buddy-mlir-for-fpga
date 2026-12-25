@@ -6,9 +6,10 @@
 // Shared scratch detection preserves depth = 1 channels while lowering cleanly.
 // CHECK-LABEL: func.func @unrolled
 // CHECK: aref.program machine
-// CHECK: aref.create {aref.role = "A"} : <1 x memref<4x4xi8>>
-// CHECK: aref.create {aref.role = "B"} : <1 x memref<4x4xi8>>
-// CHECK: aref.create {aref.role = "ACC"} : <1 x memref<4x4xi32>>
+// CHECK: aref.create %{{.*}} {aref.role = "C"} : <memref<1x4x4xi32>>
+// CHECK: aref.create %{{.*}} {aref.role = "A"} : <memref<1x4x4xi8>>
+// CHECK: aref.create %{{.*}} {aref.role = "B"} : <memref<1x4x4xi8>>
+// CHECK: aref.create %{{.*}} {aref.role = "ACC"} : <memref<1x4x4xi32>>
 // CHECK: aref.with @dma
 // CHECK: aref.with @rvm
 // CHECK-COUNT-2: linalg.matmul

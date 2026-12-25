@@ -92,28 +92,36 @@ def reject(kind, reason, **fields):
 reject("matmul", "unknown or retired operand", input_a=-1)
 reject("matmul", "out-of-order K panel", k=-1)
 reject("publish", "publication without completed writes", deps=[])
-reject(
-    "modify_enter",
-    "modify_enter requires exclusive Full slot",
-    from_generation=-1,
-)
+reject("publish", "wrong generation", generation=-1)
 reject("acquire", "wrong generation", generation=-1)
 reject("release", "return without a completed read", deps=[])
 reject("reserve", "missing readers", readers=0)
 reject("store", "invalid output slice", cols=999)
 reject("store", "unmet dependency", deps=[-1])
 
-# The first shared return cannot release the slot, even if no other
-# reader has acquired it yet.
-returned = next(
-    event
-    for event in report["states"]
-    if event["kind"] == "release" and event["remaining"] > 0
+# A multi-consumer channel cannot release its slot on the first consumer's
+# return while remaining consumers still hold or await the generation.
+multi_report = copy.deepcopy(report)
+pub_event = next(e for e in multi_report["states"] if e["kind"] == "publish")
+target_buf = pub_event["buffer"]
+target_gen = pub_event["generation"]
+for item in multi_report["tasks"] + multi_report["states"]:
+    if (
+        item.get("buffer") == target_buf
+        and item.get("generation") == target_gen
+    ):
+        item["readers"] = 2
+rel_event = next(
+    e
+    for e in multi_report["states"]
+    if e["kind"] == "release"
+    and e["buffer"] == target_buf
+    and e["generation"] == target_gen
 )
-assert returned["state"] == "Consuming"
-returned["state"] = "Empty"
+rel_event["remaining"] = 1
+rel_event["state"] = "Empty"
 try:
-    aref_replay.validate(report, plan, data, expected)
+    aref_replay.validate(multi_report, plan, data, expected)
 except ValueError as error:
     assert "inconsistent buffer timeline" in str(error), error
 else:

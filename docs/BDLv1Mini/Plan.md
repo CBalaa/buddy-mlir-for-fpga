@@ -29,7 +29,7 @@ diff "$out/plan.json" "$out/emitted.json"
 build/bin/buddy-translate "$out/kernel.bdl.mlir" --bdl-to-c -o "$out/kernel.c"
 ```
 
-两种入口都校验 ARef 多流协议，通过时间无关模拟从 `aref.program` 重建单个 GEMM 的形状、B 布局、初值、原地语义和 ReLU。它们检查完整的任务依赖，若遇到计算中途的显式 `aref.wait`，或模板无法保留的跨搬运令牌依赖，就会报告诊断。通用图仍可在 ARef 层验证和仿真。`--bdl-map` 还要求输入带有调度策略元数据的 `aref.program`。
+两种入口都校验 ARef 多流协议，通过时间无关模拟从 `aref.program` 重建单个 GEMM 的形状、B 布局、初值、原地语义和 ReLU。它们检查完整的任务依赖，若遇到 `#aref.async_op<none>` 立即发布、流内私有暂存区或模板无法保留的非 GEMM 同步通道依赖，就会报告诊断。通用图仍可在 ARef 层验证、仿真和降级。`--bdl-map` 还要求输入带有调度策略元数据的 `aref.program`。
 
 计划以模块属性 `bdl.plan` 保存，保留源函数。v2 另用 `bdl.mapped_from` 记录完整 `aref.program`（含内嵌机器与各流指令）和 `bdl.plan` 的 SHA-256 联合摘要。`--bdl-plan-verify` 和 `--bdl-emit` 都检查指令流，核对源函数的计算语义，并拒绝摘要缺失或不匹配的 v2 计划。修改源程序、机器配置或计划后应重新规划。
 

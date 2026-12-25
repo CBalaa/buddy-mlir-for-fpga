@@ -126,48 +126,19 @@ for name in ("shared", "unrolled"):
     if name == "shared":
         assert plan["resources"]["k_panels"] == 2
 
-# The same kernel also admits stricter, explicit completion constraints.
+# The same kernel also admits stricter synchronous fence / staging constraints.
 # Verify that these are legal on the ideal machine before asking the mapper
 # to reject constraints that its hardware template cannot preserve.
-copies = [
-    line
-    for line in both.splitlines()
-    if "aref.copy" in line and "!aref.lease<write>" in line
-]
-first_cp, second_cp, third_cp = copies[0], copies[1], copies[2]
-first_tok = first_cp.strip().split()[0]
-relu_lines = [
-    line
-    for line in both.splitlines()
-    if "aref.execute" in line and " : !aref.lease<modify>)" in line
-]
-relu_exec, next_relu_exec = relu_lines[0], relu_lines[1]
-relu_tok = relu_exec.strip().split()[0]
+sync_load = both.replace(
+    "[#aref.async_op<dma_load>]", "[#aref.async_op<none>]", 1
+)
+sync_mma = both.replace(
+    "[#aref.async_op<rvm_mma>]", "[#aref.async_op<none>]", 1
+)
+sync_rvv = both.replace("[#aref.async_op<rvv>]", "[#aref.async_op<none>]", 1)
+assert len({both, sync_load, sync_mma, sync_rvv}) == 4
 
-
-def depend_copy(ir_text, copy_line, token):
-    changed = copy_line.replace(
-        " : !aref.lease<write>)",
-        f", {token} : !aref.lease<write>, !aref.token)",
-    )
-    assert changed != copy_line
-    return ir_text.replace(copy_line, changed, 1)
-
-
-def depend_exec(ir_text, exec_line, token):
-    changed = exec_line.replace(
-        " : !aref.lease<modify>)",
-        f", {token} : !aref.lease<modify>, !aref.token)",
-    )
-    assert changed != exec_line
-    return ir_text.replace(exec_line, changed, 1)
-
-
-for modified in (
-    both.replace(second_cp, f"      aref.wait[{first_tok}]\n{second_cp}", 1),
-    depend_copy(both, third_cp, first_tok),
-    depend_exec(both, next_relu_exec, relu_tok),
-):
+for modified in (sync_load, sync_mma, sync_rvv):
     run(modified, "--aref-verify", "--aref-simulate")
     run(modified, "--bdl-map", error="cannot preserve")
 

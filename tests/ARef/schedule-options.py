@@ -29,11 +29,10 @@ func.func @queue(%src: memref<8xi8>) {
       %b = memref.alloca() : memref<8xi8>
       %c = memref.alloca() : memref<8xi8>
       %d = memref.alloca() : memref<8xi8>
-      %first = aref.copy %src to %a : memref<8xi8> to memref<8xi8>
-      %blocked = aref.copy %a to %b after(%first : !aref.token) : memref<8xi8> to memref<8xi8>
-      %free0 = aref.copy %src to %c : memref<8xi8> to memref<8xi8>
-      %free1 = aref.copy %src to %d : memref<8xi8> to memref<8xi8>
-      aref.wait[%blocked, %free0, %free1]
+      memref.copy %src, %a : memref<8xi8> to memref<8xi8>
+      memref.copy %a, %b : memref<8xi8> to memref<8xi8>
+      memref.copy %src, %c : memref<8xi8> to memref<8xi8>
+      memref.copy %src, %d : memref<8xi8> to memref<8xi8>
     }
   }
   return
@@ -77,8 +76,8 @@ def simulate_with(ir_text, machine_obj=None, error=None):
         return None if error else json.loads(res.stderr)
 
 
-# 1. Strict in-order head-of-line blocking: %blocked sits at the FIFO head until
-# tick 8, preventing %free0 and %free1 from bypassing it.
+# 1. Strict in-order head-of-line blocking: copy(%a -> %b) sits at the FIFO head
+# until tick 8, preventing independent copies to %c and %d from bypassing it.
 ordered = simulate_with(QUEUE_IR)
 assert [t["issue"] for t in ordered["tasks"] if t["kind"] == "copy"] == [
     0,
@@ -92,12 +91,12 @@ assert ordered["metrics"]["critical_path"] == 16
 # 2. Changing stream instruction order changes execution timing without any
 # dynamic reordering in --aref-simulate / --aref-print-schedule.
 reordered_ir = QUEUE_IR.replace(
-    "%blocked = aref.copy %a to %b after(%first : !aref.token) : memref<8xi8> to memref<8xi8>\n"
-    "      %free0 = aref.copy %src to %c : memref<8xi8> to memref<8xi8>\n"
-    "      %free1 = aref.copy %src to %d : memref<8xi8> to memref<8xi8>",
-    "%free0 = aref.copy %src to %c : memref<8xi8> to memref<8xi8>\n"
-    "      %free1 = aref.copy %src to %d : memref<8xi8> to memref<8xi8>\n"
-    "      %blocked = aref.copy %a to %b after(%first : !aref.token) : memref<8xi8> to memref<8xi8>",
+    "      memref.copy %a, %b : memref<8xi8> to memref<8xi8>\n"
+    "      memref.copy %src, %c : memref<8xi8> to memref<8xi8>\n"
+    "      memref.copy %src, %d : memref<8xi8> to memref<8xi8>",
+    "      memref.copy %src, %c : memref<8xi8> to memref<8xi8>\n"
+    "      memref.copy %src, %d : memref<8xi8> to memref<8xi8>\n"
+    "      memref.copy %a, %b : memref<8xi8> to memref<8xi8>",
 )
 faster = simulate_with(reordered_ir)
 assert [t["issue"] for t in faster["tasks"] if t["kind"] == "copy"] == [
@@ -124,7 +123,7 @@ limited = simulate_with(
 assert limited["metrics"]["stalls"]["copy.inflight"] > 0
 assert limited["metrics"]["makespan"] == 32
 
-# 4. Double-width issuer issues %free0 and %free1 together once %blocked issues.
+# 4. Double-width issuer issues independent copies together.
 wide = simulate_with(
     reordered_ir,
     {

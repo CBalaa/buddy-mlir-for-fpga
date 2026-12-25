@@ -7,9 +7,9 @@
 | 问题 | 入口 | 建议先看的测试 |
 | --- | --- | --- |
 | 如何识别静态矩阵、布局和尾块 | `midend/lib/Analysis/ARefGemm.cpp`、`ARefGrid.cpp`、`ARefGridHost.cpp` | `tests/BDL/entry.mlir`、`grid.mlir` |
-| 如何描述通道和发放读写权限 | `midend/include/Dialect/ARef/ARef.td`、`midend/lib/Dialect/ARef/ARef.cpp` | `tests/ARef/readers.mlir` |
+| 如何描述多缓冲通道、完成属性与降级屏障 | `midend/include/Dialect/ARef/ARef.td`、`midend/lib/Dialect/ARef/ARef.cpp`、`midend/lib/Conversion/ConvertContractToARef/ARefLower.cpp` | `tests/ARef/readers.mlir`、`tests/ARef/lower-aref.mlir` |
 | 哪些操作成为任务、怎样生成多发射口顺序流 | `midend/lib/Conversion/ConvertContractToARef/ConvertContractToARef.cpp` | `tests/ARef/gemm.mlir`、`shared.mlir`、`dealloc.mlir` |
-| 如何校验单流租约与跨流协议/别名安全 | 同目录的 `ARefVerify.cpp`、`ARefSimulator.cpp` | `tests/ARef/invalid.mlir`、`pipeline.mlir`、`unrolled.mlir` |
+| 如何校验单流 token 配对与跨流环形屏障安全 | 同目录的 `ARefVerify.cpp`、`ARefSimulator.cpp` | `tests/ARef/invalid.mlir`、`pipeline.mlir`、`unrolled.mlir` |
 | 如何修改严格顺序机器、列表调度和时序报告 | 同目录的 `ARefMachine.cpp`、`ARefSimulator.cpp`、`ARefReport.h` | `tests/ARef/machine.cpp`、`graph.py`、`schedule-options.py`、`tests/BDL/aref-replay.py` |
 | 如何映射到目标资源与发射流 | `midend/include/Dialect/BDL/BDL.h`、`BDLPlan.h`、`midend/lib/Conversion/LowerARefToBDL/LowerARefToBDL.cpp` | `tests/BDL/default-schedule.mlir`、`resources.mlir` |
 | 如何生成及证明发射顺序 | 同一转换目录的 `BDLPlan.cpp` 和独立的 `midend/lib/Dialect/BDL/BDLVerify.cpp` | `tests/BDL/plan.mlir`、`invalid.mlir`、`resident.mlir`、`readers.mlir` |

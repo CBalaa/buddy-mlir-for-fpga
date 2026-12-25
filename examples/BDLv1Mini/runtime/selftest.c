@@ -146,6 +146,13 @@ void boot_main(void) {
 #ifdef BDL_PATCH15
   uart_puts("verify\n");
   uart_flush();
+#ifdef __riscv
+  // Slot 7 was uncached throughout DMA execution and guard inspection; enable
+  // D-cache line fills for read-only scalar reference verification so 256^3
+  // self-tests complete well within the board's 30s UART capture window.
+  __asm__ volatile("csrs 0xbc0, %0" ::"r"(UINT64_C(3) << 56) : "memory");
+  bdl_fence();
+#endif
 #endif
   if (!empty)
     verify(a, b, d);

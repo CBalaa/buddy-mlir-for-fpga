@@ -1,4 +1,5 @@
-//===- ConvertContractToARef.cpp - Static scheduler to multi-issuer ARef --===//
+//===- ConvertContractToARef.cpp - Schedule Contract into Triton-style ARef
+//===//
 //
 // Licensed under the Apache License, Version 2.0. See LICENSE for details.
 //
@@ -30,6 +31,9 @@
 using namespace mlir;
 
 namespace buddy::aref {
+
+void registerARefLoweringPasses();
+
 namespace {
 
 using Id = int64_t;
@@ -50,7 +54,7 @@ struct PanelSegment {
   bool isLoop = false;
   int64_t kBegin = 0;
   int64_t width = 0;
-  int64_t count = 1; // number of panels of size `width`
+  int64_t count = 1;
 };
 
 struct ExtractedGemm {
@@ -149,45 +153,29 @@ Value makeMixedSubview2D(OpBuilder &b, Location loc, Value base,
       ArrayRef<OpFoldResult>{b.getIndexAttr(1), b.getIndexAttr(1)});
 }
 
-PutEnterOp emitPutEnter(OpBuilder &b, Location loc, Value ref, Value slot,
-                        Value generation, Value readers = Value()) {
-  auto refTy = cast<buddy::aref::RefType>(ref.getType());
-  auto leaseTy = buddy::aref::LeaseType::get(b.getContext(),
-                                             buddy::aref::LeaseKind::Write);
-  return PutEnterOp::create(b, loc, leaseTy, refTy.getElementType(), ref, slot,
-                            generation, readers);
+Value createMultiBufferChannel(OpBuilder &b, Location loc, int64_t depth,
+                               int64_t rows, int64_t cols, Type elemTy,
+                               StringRef role) {
+  auto bufTy = MemRefType::get({depth, rows, cols}, elemTy);
+  Value alloc = memref::AllocOp::create(b, loc, bufTy, b.getI64IntegerAttr(64));
+  auto create = CreateOp::create(b, loc, ValueRange{alloc});
+  if (!role.empty())
+    create->setAttr("aref.role", b.getStringAttr(role));
+  return create.getRef();
 }
 
-ModifyEnterOp emitModifyEnter(OpBuilder &b, Location loc, Value ref, Value slot,
-                              Value fromGeneration, Value toGeneration,
-                              Value readers = Value()) {
-  auto refTy = cast<buddy::aref::RefType>(ref.getType());
-  auto leaseTy = buddy::aref::LeaseType::get(b.getContext(),
-                                             buddy::aref::LeaseKind::Modify);
-  return ModifyEnterOp::create(b, loc, leaseTy, refTy.getElementType(), ref,
-                               slot, fromGeneration, toGeneration, readers);
-}
-
-GetEnterOp emitGetEnter(OpBuilder &b, Location loc, Value ref, Value slot,
-                        Value generation) {
-  auto refTy = cast<buddy::aref::RefType>(ref.getType());
-  auto leaseTy =
-      buddy::aref::LeaseType::get(b.getContext(), buddy::aref::LeaseKind::Read);
-  return GetEnterOp::create(b, loc, leaseTy, refTy.getElementType(), ref, slot,
-                            generation);
-}
-
-void buildSignedMatmulBody(OpBuilder &b, Location loc, Value lhs, Value rhs,
-                           Value acc) {
+linalg::MatmulOp emitSignedMatmul(OpBuilder &b, Location loc, Value lhs,
+                                  Value rhs, Value acc) {
   auto dot =
       linalg::MatmulOp::create(b, loc, ValueRange{lhs, rhs}, ValueRange{acc});
   dot.setCast(linalg::TypeFn::cast_signed);
-  // Ensure the region performs signed i8 -> i32 wrapping multiply-accumulate.
   Region &reg = dot.getRegion();
   reg.getBlocks().clear();
+  OpBuilder::InsertionGuard g(b);
   Block *body = b.createBlock(&reg, reg.end(),
                               {b.getI8Type(), b.getI8Type(), b.getI32Type()},
                               {loc, loc, loc});
+  b.setInsertionPointToStart(body);
   Value aExt =
       arith::ExtSIOp::create(b, loc, b.getI32Type(), body->getArgument(0));
   Value bExt =
@@ -195,27 +183,30 @@ void buildSignedMatmulBody(OpBuilder &b, Location loc, Value lhs, Value rhs,
   Value prod = arith::MulIOp::create(b, loc, aExt, bExt);
   Value sum = arith::AddIOp::create(b, loc, body->getArgument(2), prod);
   linalg::YieldOp::create(b, loc, sum);
+  return dot;
 }
 
-void buildZeroFillBody(OpBuilder &b, Location loc, Value zeroI32, Value acc) {
-  linalg::FillOp::create(b, loc, ValueRange{zeroI32}, ValueRange{acc});
+linalg::FillOp emitZeroFill(OpBuilder &b, Location loc, Value zeroI32,
+                            Value acc) {
+  return linalg::FillOp::create(b, loc, ValueRange{zeroI32}, ValueRange{acc});
 }
 
-void buildSignedReluBody(OpBuilder &b, Location loc, Value zeroI32, Value acc) {
+linalg::GenericOp emitSignedRelu(OpBuilder &b, Location loc, Value zeroI32,
+                                 Value srcAcc, Value dstD) {
   AffineMap idMap = b.getMultiDimIdentityMap(2);
-  SmallVector<AffineMap> maps{idMap};
+  SmallVector<AffineMap> maps{idMap, idMap};
   SmallVector<utils::IteratorType> iters{utils::IteratorType::parallel,
                                          utils::IteratorType::parallel};
-  linalg::GenericOp::create(
-      b, loc, TypeRange{}, ValueRange{}, ValueRange{acc}, maps, iters,
+  return linalg::GenericOp::create(
+      b, loc, TypeRange{}, ValueRange{srcAcc}, ValueRange{dstD}, maps, iters,
       [&](OpBuilder &nb, Location nloc, ValueRange args) {
         Value clamped = arith::MaxSIOp::create(nb, nloc, args[0], zeroI32);
         linalg::YieldOp::create(nb, nloc, clamped);
       });
 }
 
-// Structured loop materializer for ultra-long K reductions (e.g. K = 131073),
-// keeping static IR size O(tiles * segments) instead of O(tiles * panels).
+// Structured loop materializer for large tile grids or ultra-long K reductions,
+// emitting pure Triton-style ARef channels without stage/generation arithmetic.
 LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
                                              const ExtractedGemm &gemm,
                                              const SchedulerConfig &cfg) {
@@ -239,7 +230,6 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
   Value argOut = fn.getArguments().back();
   Value argC = !spec.zero ? fn.getArgument(2) : Value();
 
-  // Clear synchronous body and rebuild with `aref.program`.
   fn.front().clear();
   b.setInsertionPointToStart(&fn.front());
   Value logicalB = argB;
@@ -264,25 +254,24 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
   Block *pBlock = b.createBlock(&prog.getBody());
   b.setInsertionPointToStart(pBlock);
 
-  Value chA, chB;
+  Value chA, chB, chC, chAcc, chD;
+  if (!spec.zero)
+    chC = createMultiBufferChannel(b, loc, 1, maxRows, maxCols, b.getI32Type(),
+                                   "C");
   if (spec.k > 0) {
-    auto aRefTy = buddy::aref::RefType::get(
-        ctx, effDepth, MemRefType::get({maxRows, maxK}, b.getI8Type()));
-    auto bRefTy = buddy::aref::RefType::get(
-        ctx, effDepth, MemRefType::get({maxK, maxCols}, b.getI8Type()));
-    auto ca = CreateOp::create(b, loc, aRefTy);
-    ca->setAttr("aref.role", b.getStringAttr("A"));
-    chA = ca.getRef();
-    auto cb = CreateOp::create(b, loc, bRefTy);
-    cb->setAttr("aref.role", b.getStringAttr("B"));
-    chB = cb.getRef();
+    chA = createMultiBufferChannel(b, loc, effDepth, maxRows, maxK,
+                                   b.getI8Type(), "A");
+    chB = createMultiBufferChannel(b, loc, effDepth, maxK, maxCols,
+                                   b.getI8Type(), "B");
   }
-  auto accRefTy = buddy::aref::RefType::get(
-      ctx, 1, MemRefType::get({maxRows, maxCols}, b.getI32Type()));
-  auto cAcc = CreateOp::create(b, loc, accRefTy);
-  cAcc->setAttr("aref.role", b.getStringAttr("ACC"));
-  Value chAcc = cAcc.getRef();
+  chAcc = createMultiBufferChannel(b, loc, 1, maxRows, maxCols, b.getI32Type(),
+                                   "ACC");
+  if (spec.relu)
+    chD = createMultiBufferChannel(b, loc, 1, maxRows, maxCols, b.getI32Type(),
+                                   "D");
+  Value outCh = spec.relu ? chD : chAcc;
 
+  b.setInsertionPointToEnd(pBlock);
   auto dmaOp = WithOp::create(
       b, loc, FlatSymbolRefAttr::get(ctx, cfg.machine.defaultEngineFor("copy")),
       b.getI64IntegerAttr(0));
@@ -304,13 +293,6 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
         b.getI64IntegerAttr(0));
     rvvBlock = b.createBlock(&rvvOp.getBody());
   }
-
-  b.setInsertionPointToEnd(pBlock);
-  if (chA)
-    DestroyOp::create(b, loc, chA);
-  if (chB)
-    DestroyOp::create(b, loc, chB);
-  DestroyOp::create(b, loc, chAcc);
 
   auto constIdx = [&](OpBuilder &sb, int64_t v) -> Value {
     return arith::ConstantIndexOp::create(sb, loc, v);
@@ -334,10 +316,6 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
 
   const auto &outerSegs = nm ? nSegs : mSegs;
   const auto &innerSegs = nm ? mSegs : nSegs;
-  int64_t gensPerAccTile =
-      1 + ((!spec.zero && spec.k > 0) ? 1 : 0) + (spec.relu ? 1 : 0);
-  auto tokTy = buddy::aref::TokenType::get(ctx);
-  int64_t tileCursor = 0;
 
   for (const AxisSegment &oSeg : outerSegs) {
     for (const AxisSegment &iSeg : innerSegs) {
@@ -345,8 +323,6 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
       const AxisSegment &nSeg = nm ? oSeg : iSeg;
       int64_t rows = mSeg.extent;
       int64_t cols = nSeg.extent;
-      int64_t quadBaseTile = tileCursor;
-      tileCursor += oSeg.count * iSeg.count;
 
       auto emitInTileLoops = [&](Block *rootBlock, auto bodyBuilder) {
         b.setInsertionPointToEnd(rootBlock);
@@ -396,50 +372,23 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
         Value r0Val = arith::MulIOp::create(b, loc, mTile, constIdx(b, cfg.tm));
         Value c0Val = arith::MulIOp::create(b, loc, nTile, constIdx(b, cfg.tn));
 
-        Value oScaled =
-            arith::MulIOp::create(b, loc, oIv, constIdx(b, iSeg.count));
-        Value qOrd = arith::AddIOp::create(b, loc, oScaled, iIv);
-        Value tVal =
-            arith::AddIOp::create(b, loc, constIdx(b, quadBaseTile), qOrd);
-
-        Value gSeedVal =
-            arith::MulIOp::create(b, loc, tVal, constIdx(b, gensPerAccTile));
-        Value gDotVal =
-            (!spec.zero && spec.k > 0)
-                ? arith::AddIOp::create(b, loc, gSeedVal, constIdx(b, 1))
-                : gSeedVal;
-        Value gFinalVal =
-            spec.relu ? arith::AddIOp::create(b, loc, gDotVal, constIdx(b, 1))
-                      : gDotVal;
-        Value basePanelVal =
-            arith::MulIOp::create(b, loc, tVal, constIdx(b, gemm.totalPanels));
-
-        bodyBuilder(setBodyEnd, r0Val, c0Val, gSeedVal, gDotVal, gFinalVal,
-                    basePanelVal);
+        bodyBuilder(setBodyEnd, r0Val, c0Val);
       };
 
       // 1. DMA stream for quadrant `(mSeg, nSeg)`.
-      emitInTileLoops(dmaBlock, [&](auto setBodyEnd, Value r0Val, Value c0Val,
-                                    Value gSeedVal, Value /*gDotVal*/,
-                                    Value gFinalVal, Value basePanelVal) {
-        Value c0Dma = constIdx(b, 0);
-        Value depthVal = constIdx(b, effDepth);
+      emitInTileLoops(dmaBlock, [&](auto setBodyEnd, Value r0Val, Value c0Val) {
         if (!spec.zero) {
-          auto enterC = emitPutEnter(b, loc, chAcc, c0Dma, gSeedVal);
+          auto enterC = PutEnterOp::create(b, loc, chC);
           Value srcC =
               makeMixedSubview2D(b, loc, argC, r0Val, c0Val, rows, cols);
-          Value dstC =
-              makeStaticSubview2D(b, loc, enterC.getBuffer(), 0, 0, rows, cols);
-          auto loadC = CopyOp::create(b, loc, tokTy, srcC, dstC,
-                                      ValueRange{enterC.getLease()});
-          PutExitOp::create(b, loc, enterC.getLease(),
-                            ValueRange{loadC.getDone()});
+          Value dstC = makeStaticSubview2D(b, loc, enterC.getBuffers()[0], 0, 0,
+                                           rows, cols);
+          memref::CopyOp::create(b, loc, srcC, dstC);
+          PutExitOp::create(b, loc, chC, enterC.getToken(),
+                            {AsyncOpKind::DMALoad});
         }
 
-        int64_t localPanelCursor = 0;
         for (const PanelSegment &seg : gemm.segments) {
-          Value segBaseGen = arith::AddIOp::create(
-              b, loc, basePanelVal, constIdx(b, localPanelCursor));
           if (seg.isLoop && seg.count > 1) {
             Value lb = constIdx(b, 0);
             Value ub = constIdx(b, seg.count);
@@ -450,223 +399,146 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
             auto kLoop = scf::ForOp::create(b, loc, lb, ub, stepOne);
             b.setInsertionPointToStart(kLoop.getBody());
             Value pIv = kLoop.getInductionVar();
-            Value genVal = arith::AddIOp::create(b, loc, segBaseGen, pIv);
-            Value slotVal = arith::RemUIOp::create(b, loc, genVal, depthVal);
             Value kStep = arith::MulIOp::create(b, loc, pIv, widthVal);
             Value kOff = arith::AddIOp::create(b, loc, kStartVal, kStep);
 
-            auto enterA = emitPutEnter(b, loc, chA, slotVal, genVal);
+            auto enterA = PutEnterOp::create(b, loc, chA);
             Value srcA =
                 makeMixedSubview2D(b, loc, argA, r0Val, kOff, rows, seg.width);
-            Value dstA = makeStaticSubview2D(b, loc, enterA.getBuffer(), 0, 0,
-                                             rows, seg.width);
-            auto cpA = CopyOp::create(b, loc, tokTy, srcA, dstA,
-                                      ValueRange{enterA.getLease()});
-            PutExitOp::create(b, loc, enterA.getLease(),
-                              ValueRange{cpA.getDone()});
+            Value dstA = makeStaticSubview2D(b, loc, enterA.getBuffers()[0], 0,
+                                             0, rows, seg.width);
+            memref::CopyOp::create(b, loc, srcA, dstA);
+            PutExitOp::create(b, loc, chA, enterA.getToken(),
+                              {AsyncOpKind::DMALoad});
 
-            auto enterB = emitPutEnter(b, loc, chB, slotVal, genVal);
+            auto enterB = PutEnterOp::create(b, loc, chB);
             Value srcB = makeMixedSubview2D(b, loc, logicalB, kOff, c0Val,
                                             seg.width, cols);
-            Value dstB = makeStaticSubview2D(b, loc, enterB.getBuffer(), 0, 0,
-                                             seg.width, cols);
-            auto cpB = CopyOp::create(b, loc, tokTy, srcB, dstB,
-                                      ValueRange{enterB.getLease()});
-            PutExitOp::create(b, loc, enterB.getLease(),
-                              ValueRange{cpB.getDone()});
+            Value dstB = makeStaticSubview2D(b, loc, enterB.getBuffers()[0], 0,
+                                             0, seg.width, cols);
+            memref::CopyOp::create(b, loc, srcB, dstB);
+            PutExitOp::create(b, loc, chB, enterB.getToken(),
+                              {AsyncOpKind::DMALoad});
 
             setBodyEnd();
           } else {
             for (int64_t j = 0; j < seg.count; ++j) {
-              Value genVal =
-                  arith::AddIOp::create(b, loc, segBaseGen, constIdx(b, j));
-              Value slotVal = arith::RemUIOp::create(b, loc, genVal, depthVal);
               int64_t kOff = seg.kBegin + j * seg.width;
-
-              auto enterA = emitPutEnter(b, loc, chA, slotVal, genVal);
+              auto enterA = PutEnterOp::create(b, loc, chA);
               Value srcA = makeMixedSubview2D(
                   b, loc, argA, r0Val, b.getIndexAttr(kOff), rows, seg.width);
-              Value dstA = makeStaticSubview2D(b, loc, enterA.getBuffer(), 0, 0,
-                                               rows, seg.width);
-              auto cpA = CopyOp::create(b, loc, tokTy, srcA, dstA,
-                                        ValueRange{enterA.getLease()});
-              PutExitOp::create(b, loc, enterA.getLease(),
-                                ValueRange{cpA.getDone()});
+              Value dstA = makeStaticSubview2D(b, loc, enterA.getBuffers()[0],
+                                               0, 0, rows, seg.width);
+              memref::CopyOp::create(b, loc, srcA, dstA);
+              PutExitOp::create(b, loc, chA, enterA.getToken(),
+                                {AsyncOpKind::DMALoad});
 
-              auto enterB = emitPutEnter(b, loc, chB, slotVal, genVal);
+              auto enterB = PutEnterOp::create(b, loc, chB);
               Value srcB =
                   makeMixedSubview2D(b, loc, logicalB, b.getIndexAttr(kOff),
                                      c0Val, seg.width, cols);
-              Value dstB = makeStaticSubview2D(b, loc, enterB.getBuffer(), 0, 0,
-                                               seg.width, cols);
-              auto cpB = CopyOp::create(b, loc, tokTy, srcB, dstB,
-                                        ValueRange{enterB.getLease()});
-              PutExitOp::create(b, loc, enterB.getLease(),
-                                ValueRange{cpB.getDone()});
+              Value dstB = makeStaticSubview2D(b, loc, enterB.getBuffers()[0],
+                                               0, 0, seg.width, cols);
+              memref::CopyOp::create(b, loc, srcB, dstB);
+              PutExitOp::create(b, loc, chB, enterB.getToken(),
+                                {AsyncOpKind::DMALoad});
             }
           }
-          localPanelCursor += seg.count;
         }
 
-        auto getD = emitGetEnter(b, loc, chAcc, c0Dma, gFinalVal);
-        Value srcD =
-            makeStaticSubview2D(b, loc, getD.getBuffer(), 0, 0, rows, cols);
-        Value dstD =
+        auto getOut = GetEnterOp::create(b, loc, outCh);
+        Value srcOut = makeStaticSubview2D(b, loc, getOut.getBuffers()[0], 0, 0,
+                                           rows, cols);
+        Value dstOut =
             makeMixedSubview2D(b, loc, argOut, r0Val, c0Val, rows, cols);
-        auto stD = CopyOp::create(b, loc, tokTy, srcD, dstD,
-                                  ValueRange{getD.getLease()});
-        GetExitOp::create(b, loc, getD.getLease(), ValueRange{stD.getDone()});
-        WaitOp::create(b, loc, ValueRange{stD.getDone()});
+        memref::CopyOp::create(b, loc, srcOut, dstOut);
+        GetExitOp::create(b, loc, outCh, getOut.getToken(),
+                          {AsyncOpKind::DMAStore});
       });
 
-      // 2. RVM stream for quadrant `(mSeg, nSeg)`.
+      // 2. RVM stream for quadrant `(mSeg, nSeg)` (Blackwell TMEM-style ARef!).
       emitInTileLoops(rvmBlock, [&](auto setBodyEnd, Value /*r0Val*/,
-                                    Value /*c0Val*/, Value gSeedVal,
-                                    Value gDotVal, Value /*gFinalVal*/,
-                                    Value basePanelVal) {
-        Value c0Rvm = constIdx(b, 0);
-        Value depthVal = constIdx(b, effDepth);
-        Value accLease, accBuf, prevRvmTok;
-        bool isWriteAcc = false;
+                                    Value /*c0Val*/) {
+        auto putAcc = PutEnterOp::create(b, loc, chAcc);
+        Value accTok = putAcc.getToken();
+        Value accInit = makeStaticSubview2D(b, loc, putAcc.getBuffers()[0], 0,
+                                            0, rows, cols);
         if (spec.zero) {
-          isWriteAcc = true;
-          auto wAcc = emitPutEnter(b, loc, chAcc, c0Rvm, gSeedVal);
-          accLease = wAcc.getLease();
-          accBuf =
-              makeStaticSubview2D(b, loc, wAcc.getBuffer(), 0, 0, rows, cols);
           Value z32 = arith::ConstantIntOp::create(b, loc, 0, 32);
-          auto fillExec =
-              ExecuteOp::create(b, loc, tokTy, ValueRange{accLease});
-          Block *fb = b.createBlock(&fillExec.getBody());
-          b.setInsertionPointToStart(fb);
-          buildZeroFillBody(b, loc, z32, accBuf);
-          setBodyEnd();
-          prevRvmTok = fillExec.getDone();
-        } else if (spec.k > 0) {
-          auto mAcc = emitModifyEnter(b, loc, chAcc, c0Rvm, gSeedVal, gDotVal);
-          accLease = mAcc.getLease();
-          accBuf =
-              makeStaticSubview2D(b, loc, mAcc.getBuffer(), 0, 0, rows, cols);
+          emitZeroFill(b, loc, z32, accInit);
+        } else {
+          auto getC = GetEnterOp::create(b, loc, chC);
+          Value cView = makeStaticSubview2D(b, loc, getC.getBuffers()[0], 0, 0,
+                                            rows, cols);
+          memref::CopyOp::create(b, loc, cView, accInit);
+          GetExitOp::create(b, loc, chC, getC.getToken(),
+                            {AsyncOpKind::RVMMMA});
         }
 
-        int64_t localPanelCursor = 0;
         for (const PanelSegment &seg : gemm.segments) {
-          Value segBaseGen = arith::AddIOp::create(
-              b, loc, basePanelVal, constIdx(b, localPanelCursor));
           if (seg.isLoop && seg.count > 1) {
-            int64_t loopStart = 0;
-            if (!prevRvmTok) {
-              Value sl0 = arith::RemUIOp::create(b, loc, segBaseGen, depthVal);
-              auto ga = emitGetEnter(b, loc, chA, sl0, segBaseGen);
-              auto gb = emitGetEnter(b, loc, chB, sl0, segBaseGen);
-              Value va = makeStaticSubview2D(b, loc, ga.getBuffer(), 0, 0, rows,
-                                             seg.width);
-              Value vb = makeStaticSubview2D(b, loc, gb.getBuffer(), 0, 0,
-                                             seg.width, cols);
-              auto dotExec = ExecuteOp::create(
-                  b, loc, tokTy,
-                  ValueRange{ga.getLease(), gb.getLease(), accLease});
-              Block *db = b.createBlock(&dotExec.getBody());
-              b.setInsertionPointToStart(db);
-              buildSignedMatmulBody(b, loc, va, vb, accBuf);
-              setBodyEnd();
-              GetExitOp::create(b, loc, ga.getLease(),
-                                ValueRange{dotExec.getDone()});
-              GetExitOp::create(b, loc, gb.getLease(),
-                                ValueRange{dotExec.getDone()});
-              prevRvmTok = dotExec.getDone();
-              loopStart = 1;
-            }
-            if (loopStart < seg.count) {
-              Value lb = constIdx(b, loopStart);
-              Value ub = constIdx(b, seg.count);
-              Value stepOne = constIdx(b, 1);
-              auto kLoop = scf::ForOp::create(b, loc, lb, ub, stepOne,
-                                              ValueRange{prevRvmTok});
-              b.setInsertionPointToStart(kLoop.getBody());
-              Value pIv = kLoop.getInductionVar();
-              Value carried = kLoop.getRegionIterArg(0);
-              Value genVal = arith::AddIOp::create(b, loc, segBaseGen, pIv);
-              Value slotVal = arith::RemUIOp::create(b, loc, genVal, depthVal);
+            Value lb = constIdx(b, 0);
+            Value ub = constIdx(b, seg.count);
+            Value stepOne = constIdx(b, 1);
+            auto kLoop =
+                scf::ForOp::create(b, loc, lb, ub, stepOne, ValueRange{accTok});
+            b.setInsertionPointToStart(kLoop.getBody());
+            Value iterTok = kLoop.getRegionIterArg(0);
 
-              auto ga = emitGetEnter(b, loc, chA, slotVal, genVal);
-              auto gb = emitGetEnter(b, loc, chB, slotVal, genVal);
-              Value va = makeStaticSubview2D(b, loc, ga.getBuffer(), 0, 0, rows,
-                                             seg.width);
-              Value vb = makeStaticSubview2D(b, loc, gb.getBuffer(), 0, 0,
-                                             seg.width, cols);
-              auto dotExec = ExecuteOp::create(
-                  b, loc, tokTy,
-                  ValueRange{ga.getLease(), gb.getLease(), accLease, carried});
-              Block *db = b.createBlock(&dotExec.getBody());
-              b.setInsertionPointToStart(db);
-              buildSignedMatmulBody(b, loc, va, vb, accBuf);
-              b.setInsertionPointAfter(dotExec);
-              GetExitOp::create(b, loc, ga.getLease(),
-                                ValueRange{dotExec.getDone()});
-              GetExitOp::create(b, loc, gb.getLease(),
-                                ValueRange{dotExec.getDone()});
-              scf::YieldOp::create(b, loc, ValueRange{dotExec.getDone()});
-              setBodyEnd();
-              prevRvmTok = kLoop.getResult(0);
-            }
+            auto ga = GetEnterOp::create(b, loc, chA);
+            auto gb = GetEnterOp::create(b, loc, chB);
+            auto accBuf = BufferOp::create(b, loc, chAcc, iterTok);
+            Value va = makeStaticSubview2D(b, loc, ga.getBuffers()[0], 0, 0,
+                                           rows, seg.width);
+            Value vb = makeStaticSubview2D(b, loc, gb.getBuffers()[0], 0, 0,
+                                           seg.width, cols);
+            Value vc = makeStaticSubview2D(b, loc, accBuf.getBuffers()[0], 0, 0,
+                                           rows, cols);
+            emitSignedMatmul(b, loc, va, vb, vc);
+            GetExitOp::create(b, loc, chA, ga.getToken(),
+                              {AsyncOpKind::RVMMMA});
+            GetExitOp::create(b, loc, chB, gb.getToken(),
+                              {AsyncOpKind::RVMMMA});
+            scf::YieldOp::create(b, loc, ValueRange{iterTok});
+            setBodyEnd();
+            accTok = kLoop.getResult(0);
           } else {
             for (int64_t j = 0; j < seg.count; ++j) {
-              Value genVal =
-                  arith::AddIOp::create(b, loc, segBaseGen, constIdx(b, j));
-              Value slotVal = arith::RemUIOp::create(b, loc, genVal, depthVal);
-              auto ga = emitGetEnter(b, loc, chA, slotVal, genVal);
-              auto gb = emitGetEnter(b, loc, chB, slotVal, genVal);
-              Value va = makeStaticSubview2D(b, loc, ga.getBuffer(), 0, 0, rows,
-                                             seg.width);
-              Value vb = makeStaticSubview2D(b, loc, gb.getBuffer(), 0, 0,
+              auto ga = GetEnterOp::create(b, loc, chA);
+              auto gb = GetEnterOp::create(b, loc, chB);
+              auto accBuf = BufferOp::create(b, loc, chAcc, accTok);
+              Value va = makeStaticSubview2D(b, loc, ga.getBuffers()[0], 0, 0,
+                                             rows, seg.width);
+              Value vb = makeStaticSubview2D(b, loc, gb.getBuffers()[0], 0, 0,
                                              seg.width, cols);
-              SmallVector<Value> deps{ga.getLease(), gb.getLease(), accLease};
-              if (prevRvmTok)
-                deps.push_back(prevRvmTok);
-              auto dotExec = ExecuteOp::create(b, loc, tokTy, deps);
-              Block *db = b.createBlock(&dotExec.getBody());
-              b.setInsertionPointToStart(db);
-              buildSignedMatmulBody(b, loc, va, vb, accBuf);
-              setBodyEnd();
-              GetExitOp::create(b, loc, ga.getLease(),
-                                ValueRange{dotExec.getDone()});
-              GetExitOp::create(b, loc, gb.getLease(),
-                                ValueRange{dotExec.getDone()});
-              prevRvmTok = dotExec.getDone();
+              Value vc = makeStaticSubview2D(b, loc, accBuf.getBuffers()[0], 0,
+                                             0, rows, cols);
+              emitSignedMatmul(b, loc, va, vb, vc);
+              GetExitOp::create(b, loc, chA, ga.getToken(),
+                                {AsyncOpKind::RVMMMA});
+              GetExitOp::create(b, loc, chB, gb.getToken(),
+                                {AsyncOpKind::RVMMMA});
             }
           }
-          localPanelCursor += seg.count;
         }
-
-        if (accLease) {
-          if (isWriteAcc)
-            PutExitOp::create(b, loc, accLease, ValueRange{prevRvmTok});
-          else
-            ModifyExitOp::create(b, loc, accLease, ValueRange{prevRvmTok});
-        }
+        PutExitOp::create(b, loc, chAcc, accTok, {AsyncOpKind::RVMMMA});
       });
 
-      // 3. Optional RVV ReLU stream for quadrant `(mSeg, nSeg)`.
+      // 3. Optional RVV epilogue stream for quadrant `(mSeg, nSeg)`.
       if (spec.relu) {
-        emitInTileLoops(rvvBlock, [&](auto setBodyEnd, Value /*r0Val*/,
-                                      Value /*c0Val*/, Value /*gSeedVal*/,
-                                      Value gDotVal, Value gFinalVal,
-                                      Value /*basePanelVal*/) {
-          Value c0Rvv = constIdx(b, 0);
-          auto mRelu =
-              emitModifyEnter(b, loc, chAcc, c0Rvv, gDotVal, gFinalVal);
-          Value vBuf =
-              makeStaticSubview2D(b, loc, mRelu.getBuffer(), 0, 0, rows, cols);
+        emitInTileLoops(rvvBlock, [&](auto /*setBodyEnd*/, Value /*r0Val*/,
+                                      Value /*c0Val*/) {
           Value z32 = arith::ConstantIntOp::create(b, loc, 0, 32);
-          auto reluExec =
-              ExecuteOp::create(b, loc, tokTy, ValueRange{mRelu.getLease()});
-          Block *rb = b.createBlock(&reluExec.getBody());
-          b.setInsertionPointToStart(rb);
-          buildSignedReluBody(b, loc, z32, vBuf);
-          setBodyEnd();
-          ModifyExitOp::create(b, loc, mRelu.getLease(),
-                               ValueRange{reluExec.getDone()});
+          auto getAcc = GetEnterOp::create(b, loc, chAcc);
+          auto putD = PutEnterOp::create(b, loc, chD);
+          Value srcAcc = makeStaticSubview2D(b, loc, getAcc.getBuffers()[0], 0,
+                                             0, rows, cols);
+          Value dstD = makeStaticSubview2D(b, loc, putD.getBuffers()[0], 0, 0,
+                                           rows, cols);
+          emitSignedRelu(b, loc, z32, srcAcc, dstD);
+          GetExitOp::create(b, loc, chAcc, getAcc.getToken(),
+                            {AsyncOpKind::RVV});
+          PutExitOp::create(b, loc, chD, putD.getToken(), {AsyncOpKind::RVV});
         });
       }
     }
@@ -674,73 +546,125 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
   return success();
 }
 
-// Full static list-scheduled multi-issuer GEMM lowering.
+struct PanelSpec {
+  int64_t kOffset = 0;
+  int64_t width = 0;
+};
+
+struct TaskDescriptor {
+  std::string kind;
+  int64_t tile = 0, lane = 0, groupId = -1;
+  int64_t m = 0, n = 0, rows = 0, cols = 0;
+  int64_t panel = -1, k = 0, width = 0;
+  int64_t aReaders = 1, bReaders = 1;
+  bool sharedA = false, sharedB = false;
+  int64_t sharedChannelKey = -1;
+  bool isFirstDotOfTile = false;
+  bool isLastDotOfTile = false;
+};
+
+struct SimSlotPlan {
+  int64_t nextGen = 0;
+  Id lastPublish = -1;
+  std::vector<Id> lastReleases;
+};
+
 LogicalResult materializeListScheduledGemm(func::FuncOp fn,
                                            const ExtractedGemm &gemm,
                                            const SchedulerConfig &cfg) {
   const GemmSpec &spec = gemm.spec;
   MLIRContext *ctx = fn.getContext();
 
-  bool nm = cfg.order == "nm";
   int64_t mt = llvm::divideCeil(spec.m, cfg.tm);
   int64_t nt = llvm::divideCeil(spec.n, cfg.tn);
   int64_t tileCount = mt * nt;
-  int64_t inner = nm ? mt : nt;
-
-  // Expand concrete panel widths & offsets.
-  struct PanelSpec {
-    int64_t ordinal = 0;
-    int64_t kOffset = 0;
-    int64_t width = 0;
-  };
-  SmallVector<PanelSpec> panels;
-  for (const PanelSegment &seg : gemm.segments) {
-    for (int64_t j = 0; j < seg.count; ++j) {
-      panels.push_back({static_cast<int64_t>(panels.size()),
-                        seg.kBegin + j * seg.width, seg.width});
-    }
-  }
-  int64_t panelCount = static_cast<int64_t>(panels.size());
-
-  // For ultra-long K reductions (e.g. K = 131073 -> 513 panels), emit compact
-  // structured `scf.for` K loops instead of unrolling thousands of panel ops.
-  if (tileCount * std::max<int64_t>(1, panelCount) > 2048)
+  if (tileCount * std::max<int64_t>(1, gemm.totalPanels) > 2048)
     return materializeStructuredLongKGemm(fn, gemm, cfg);
 
-  int64_t effWindow = (cfg.pipeline == "serial" || cfg.pipeline == "intra")
-                          ? 1
-                          : std::min(cfg.window, tileCount);
+  bool nm = cfg.order == "nm";
+  int64_t inner = nm ? mt : nt;
   int64_t effDepth = (cfg.pipeline == "serial" || cfg.pipeline == "inter" ||
                       gemm.sharedScratch)
                          ? 1
                          : cfg.depth;
-  int64_t numLanes = std::max<int64_t>(1, effWindow);
+  int64_t effWindow =
+      (cfg.pipeline == "serial" || cfg.pipeline == "intra") ? 1 : cfg.window;
+  int64_t numLanes = std::min<int64_t>(tileCount, effWindow);
 
-  // Build internal C++ task + 4-state buffer Graph for `scheduleGraphStatic`.
+  SmallVector<PanelSpec> panels;
+  for (const PanelSegment &seg : gemm.segments) {
+    for (int64_t j = 0; j < seg.count; ++j)
+      panels.push_back({seg.kBegin + j * seg.width, seg.width});
+  }
+  int64_t panelCount = panels.size();
+
   Graph graph;
   graph.tileCount = tileCount;
   graph.panelCount = panelCount;
-
-  struct TaskDescriptor {
-    std::string kind; // load_a, load_b, load_c, zero, matmul, relu, store
-    int64_t tile = -1;
-    int64_t m = 0, n = 0, rows = 0, cols = 0;
-    int64_t panel = -1, k = 0, width = 0;
-    int64_t aSlot = -1, aGen = -1, aReaders = 1;
-    int64_t bSlot = -1, bGen = -1, bReaders = 1;
-    int64_t accSlot = -1, accFromGen = -1, accGen = -1;
-    bool isFirstDotOfTile = false;
-    bool isLastDotOfTile = false;
-  };
   DenseMap<Id, TaskDescriptor> taskMeta;
 
-  struct SimSlotPlan {
-    int64_t nextGen = 0;
-    Id lastPublish = -1;
-    std::vector<Id> lastReleases;
+  int64_t preNumMatIssuers = cfg.machine.resources.count("matrix")
+                                 ? cfg.machine.resources.at("matrix").numIssuers
+                                 : 1;
+  int64_t preNumCopyIssuers = cfg.machine.resources.count("copy")
+                                  ? cfg.machine.resources.at("copy").numIssuers
+                                  : 1;
+
+  struct RingSharedKey {
+    bool isA = false;
+    int64_t ownerLane = 0;
+    int64_t copyIss = 0;
+    std::vector<int64_t> matIssuers;
+    bool operator<(const RingSharedKey &o) const {
+      return std::tie(isA, ownerLane, copyIss, matIssuers) <
+             std::tie(o.isA, o.ownerLane, o.copyIss, o.matIssuers);
+    }
   };
-  std::vector<SimSlotPlan> aSlots(numLanes * effDepth);
-  std::vector<SimSlotPlan> bSlots(numLanes * effDepth);
+  struct RingChannelPlan {
+    int64_t baseSlot = 0;
+    int64_t nextStep = 0;
+    Id lastRes = -1;
+    Id lastLoad = -1;
+    int64_t lastGroupId = -1;
+    SmallVector<Id> prevGroupDots;
+  };
+
+  std::vector<SimSlotPlan> aSlots;
+  std::vector<SimSlotPlan> bSlots;
+  auto allocARing = [&]() -> RingChannelPlan {
+    RingChannelPlan ch;
+    ch.baseSlot = static_cast<int64_t>(aSlots.size());
+    aSlots.resize(aSlots.size() + effDepth);
+    return ch;
+  };
+  auto allocBRing = [&]() -> RingChannelPlan {
+    RingChannelPlan ch;
+    ch.baseSlot = static_cast<int64_t>(bSlots.size());
+    bSlots.resize(bSlots.size() + effDepth);
+    return ch;
+  };
+
+  std::vector<RingChannelPlan> privACh(numLanes), privBCh(numLanes);
+  for (int64_t l = 0; l < numLanes; ++l) {
+    privACh[l] = allocARing();
+    privBCh[l] = allocBRing();
+  }
+  std::map<RingSharedKey, RingChannelPlan> sharedRingCh;
+  auto getSharedRing = [&](bool isA, int64_t ownerLane,
+                           ArrayRef<int64_t> lanes) -> RingChannelPlan & {
+    std::set<int64_t> mSet;
+    for (int64_t ln : lanes)
+      mSet.insert(preNumMatIssuers > 1 ? (ln % preNumMatIssuers) : 0);
+    int64_t cIss =
+        preNumCopyIssuers > 1 ? ((ownerLane * 3 + 2) % preNumCopyIssuers) : 0;
+    RingSharedKey key{isA, ownerLane, cIss,
+                      std::vector<int64_t>(mSet.begin(), mSet.end())};
+    auto it = sharedRingCh.find(key);
+    if (it == sharedRingCh.end())
+      it = sharedRingCh.emplace(key, isA ? allocARing() : allocBRing()).first;
+    return it->second;
+  };
+
   std::vector<SimSlotPlan> accSlots(numLanes);
   std::vector<Id> prevLaneStore(numLanes, -1);
   Id serialBarrier = -1;
@@ -763,6 +687,7 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
   };
 
   int64_t nextReaderSource = 1;
+  int64_t nextGroupId = 0;
 
   for (int64_t base = 0; base < tileCount;) {
     int64_t groupLanes = std::min(numLanes, tileCount - base);
@@ -771,6 +696,7 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
 
     bool shareB = cfg.reuse && inner > 1 && groupLanes > 1 && nm;
     bool shareA = cfg.reuse && inner > 1 && groupLanes > 1 && !nm;
+    int64_t curGroupId = nextGroupId++;
 
     struct TileInfo {
       int64_t t, lane, m, n, rows, cols, accSlot;
@@ -823,22 +749,18 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
       TaskDescriptor td;
       td.kind = spec.zero ? "zero" : "load_c";
       td.tile = ti.t;
+      td.lane = ti.lane;
+      td.groupId = curGroupId;
       td.m = ti.m;
       td.n = ti.n;
       td.rows = ti.rows;
       td.cols = ti.cols;
-      td.accSlot = ti.accSlot;
-      td.accGen = g0;
-      td.isLastDotOfTile = (spec.zero && panelCount == 0);
+      td.isLastDotOfTile = (panelCount == 0);
       taskMeta[seedId] = td;
 
       ti.accCurGen = g0;
       ti.prevAccHwNode = seedId;
 
-      // When !spec.zero (load_c on @dma), publish ACC immediately after load_c
-      // so @rvm can `modify.enter` it. When spec.zero and panelCount > 0, @rvm
-      // keeps the write lease across its matmul panels and publishes at the
-      // end.
       if (!spec.zero || panelCount == 0) {
         Node pub;
         pub.kind = "publish";
@@ -854,16 +776,22 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
     }
 
     // 2. K-panel loads (`load_a`, `load_b`) and `matmul` contractions.
+    SmallVector<int64_t> groupLaneIds;
+    for (const TileInfo &ti : group)
+      groupLaneIds.push_back(ti.lane);
+
     for (int64_t pIdx = 0; pIdx < panelCount; ++pIdx) {
       const PanelSpec &ps = panels[pIdx];
 
       SmallVector<Id> pubANodes(groupLanes, -1), loadANodes(groupLanes, -1);
       SmallVector<int64_t> panelASlot(groupLanes, -1),
           panelAGen(groupLanes, -1);
+      SmallVector<RingChannelPlan *> aChForLane(groupLanes, nullptr);
 
       if (shareA) {
         const TileInfo &first = group.front();
-        int64_t sl = first.lane * effDepth + (pIdx % effDepth);
+        RingChannelPlan &ch = getSharedRing(true, first.lane, groupLaneIds);
+        int64_t sl = ch.baseSlot + ((ch.nextStep++) % effDepth);
         SimSlotPlan &sp = aSlots[sl];
         int64_t gen = sp.nextGen++;
         Node res;
@@ -879,6 +807,8 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
         res.deps = sp.lastReleases;
         if (prevLaneStore[first.lane] >= 0)
           res.deps.push_back(prevLaneStore[first.lane]);
+        if (ch.lastRes >= 0)
+          res.deps.push_back(ch.lastRes);
         sp.lastReleases.clear();
         Id resId = addNode(std::move(res));
 
@@ -893,20 +823,25 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
         ld.width = ps.width;
         ld.work = first.rows * ps.width;
         ld.deps = {resId};
+        if (ch.lastLoad >= 0)
+          ld.deps.push_back(ch.lastLoad);
         Id ldId = addNode(std::move(ld));
+        ch.lastRes = resId;
+        ch.lastLoad = ldId;
 
         TaskDescriptor td;
         td.kind = "load_a";
         td.tile = first.t;
+        td.lane = first.lane;
+        td.groupId = curGroupId;
         td.m = first.m;
         td.n = first.n;
         td.rows = first.rows;
         td.panel = pIdx;
         td.k = ps.kOffset;
         td.width = ps.width;
-        td.aSlot = sl;
-        td.aGen = gen;
         td.aReaders = groupLanes;
+        td.sharedA = true;
         taskMeta[ldId] = td;
 
         Node pub;
@@ -927,11 +862,13 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
           loadANodes[l] = ldId;
           panelASlot[l] = sl;
           panelAGen[l] = gen;
+          aChForLane[l] = &ch;
         }
       } else {
         for (int64_t l = 0; l < groupLanes; ++l) {
           const TileInfo &ti = group[l];
-          int64_t sl = ti.lane * effDepth + (pIdx % effDepth);
+          RingChannelPlan &ch = privACh[ti.lane];
+          int64_t sl = ch.baseSlot + ((ch.nextStep++) % effDepth);
           SimSlotPlan &sp = aSlots[sl];
           int64_t gen = sp.nextGen++;
           Node res;
@@ -947,6 +884,8 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
           res.deps = sp.lastReleases;
           if (prevLaneStore[ti.lane] >= 0)
             res.deps.push_back(prevLaneStore[ti.lane]);
+          if (ch.lastRes >= 0)
+            res.deps.push_back(ch.lastRes);
           sp.lastReleases.clear();
           Id resId = addNode(std::move(res));
 
@@ -961,19 +900,23 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
           ld.width = ps.width;
           ld.work = ti.rows * ps.width;
           ld.deps = {resId};
+          if (ch.lastLoad >= 0)
+            ld.deps.push_back(ch.lastLoad);
           Id ldId = addNode(std::move(ld));
+          ch.lastRes = resId;
+          ch.lastLoad = ldId;
 
           TaskDescriptor td;
           td.kind = "load_a";
           td.tile = ti.t;
+          td.lane = ti.lane;
+          td.groupId = curGroupId;
           td.m = ti.m;
           td.n = ti.n;
           td.rows = ti.rows;
           td.panel = pIdx;
           td.k = ps.kOffset;
           td.width = ps.width;
-          td.aSlot = sl;
-          td.aGen = gen;
           td.aReaders = 1;
           taskMeta[ldId] = td;
 
@@ -994,16 +937,19 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
           loadANodes[l] = ldId;
           panelASlot[l] = sl;
           panelAGen[l] = gen;
+          aChForLane[l] = &ch;
         }
       }
 
       SmallVector<Id> pubBNodes(groupLanes, -1), loadBNodes(groupLanes, -1);
       SmallVector<int64_t> panelBSlot(groupLanes, -1),
           panelBGen(groupLanes, -1);
+      SmallVector<RingChannelPlan *> bChForLane(groupLanes, nullptr);
 
       if (shareB) {
         const TileInfo &first = group.front();
-        int64_t sl = first.lane * effDepth + (pIdx % effDepth);
+        RingChannelPlan &ch = getSharedRing(false, first.lane, groupLaneIds);
+        int64_t sl = ch.baseSlot + ((ch.nextStep++) % effDepth);
         SimSlotPlan &sp = bSlots[sl];
         int64_t gen = sp.nextGen++;
         Node res;
@@ -1019,6 +965,8 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
         res.deps = sp.lastReleases;
         if (prevLaneStore[first.lane] >= 0)
           res.deps.push_back(prevLaneStore[first.lane]);
+        if (ch.lastRes >= 0)
+          res.deps.push_back(ch.lastRes);
         sp.lastReleases.clear();
         Id resId = addNode(std::move(res));
 
@@ -1033,20 +981,25 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
         ld.width = ps.width;
         ld.work = first.cols * ps.width;
         ld.deps = {resId};
+        if (ch.lastLoad >= 0)
+          ld.deps.push_back(ch.lastLoad);
         Id ldId = addNode(std::move(ld));
+        ch.lastRes = resId;
+        ch.lastLoad = ldId;
 
         TaskDescriptor td;
         td.kind = "load_b";
         td.tile = first.t;
+        td.lane = first.lane;
+        td.groupId = curGroupId;
         td.m = first.m;
         td.n = first.n;
         td.cols = first.cols;
         td.panel = pIdx;
         td.k = ps.kOffset;
         td.width = ps.width;
-        td.bSlot = sl;
-        td.bGen = gen;
         td.bReaders = groupLanes;
+        td.sharedB = true;
         taskMeta[ldId] = td;
 
         Node pub;
@@ -1067,11 +1020,13 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
           loadBNodes[l] = ldId;
           panelBSlot[l] = sl;
           panelBGen[l] = gen;
+          bChForLane[l] = &ch;
         }
       } else {
         for (int64_t l = 0; l < groupLanes; ++l) {
           const TileInfo &ti = group[l];
-          int64_t sl = ti.lane * effDepth + (pIdx % effDepth);
+          RingChannelPlan &ch = privBCh[ti.lane];
+          int64_t sl = ch.baseSlot + ((ch.nextStep++) % effDepth);
           SimSlotPlan &sp = bSlots[sl];
           int64_t gen = sp.nextGen++;
           Node res;
@@ -1087,6 +1042,8 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
           res.deps = sp.lastReleases;
           if (prevLaneStore[ti.lane] >= 0)
             res.deps.push_back(prevLaneStore[ti.lane]);
+          if (ch.lastRes >= 0)
+            res.deps.push_back(ch.lastRes);
           sp.lastReleases.clear();
           Id resId = addNode(std::move(res));
 
@@ -1101,19 +1058,23 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
           ld.width = ps.width;
           ld.work = ti.cols * ps.width;
           ld.deps = {resId};
+          if (ch.lastLoad >= 0)
+            ld.deps.push_back(ch.lastLoad);
           Id ldId = addNode(std::move(ld));
+          ch.lastRes = resId;
+          ch.lastLoad = ldId;
 
           TaskDescriptor td;
           td.kind = "load_b";
           td.tile = ti.t;
+          td.lane = ti.lane;
+          td.groupId = curGroupId;
           td.m = ti.m;
           td.n = ti.n;
           td.cols = ti.cols;
           td.panel = pIdx;
           td.k = ps.kOffset;
           td.width = ps.width;
-          td.bSlot = sl;
-          td.bGen = gen;
           td.bReaders = 1;
           taskMeta[ldId] = td;
 
@@ -1134,13 +1095,17 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
           loadBNodes[l] = ldId;
           panelBSlot[l] = sl;
           panelBGen[l] = gen;
+          bChForLane[l] = &ch;
         }
       }
 
       // Matmul contractions for each tile in `group`.
+      SmallVector<Id> curGroupPanelDots;
       for (int64_t l = 0; l < groupLanes; ++l) {
         TileInfo &ti = group[l];
         SimSlotPlan &accSp = accSlots[ti.accSlot];
+        RingChannelPlan *chAPlan = aChForLane[l];
+        RingChannelPlan *chBPlan = bChForLane[l];
 
         int64_t rdrA = nextReaderSource++;
         Node acqA;
@@ -1154,6 +1119,8 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
         acqA.n = ti.n;
         acqA.panel = pIdx;
         acqA.deps = {pubANodes[l]};
+        if (chAPlan->lastGroupId >= 0 && chAPlan->lastGroupId != curGroupId)
+          llvm::append_range(acqA.deps, chAPlan->prevGroupDots);
         Id acqAId = addNode(std::move(acqA));
 
         int64_t rdrB = nextReaderSource++;
@@ -1168,6 +1135,8 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
         acqB.n = ti.n;
         acqB.panel = pIdx;
         acqB.deps = {pubBNodes[l]};
+        if (chBPlan->lastGroupId >= 0 && chBPlan->lastGroupId != curGroupId)
+          llvm::append_range(acqB.deps, chBPlan->prevGroupDots);
         Id acqBId = addNode(std::move(acqB));
 
         Id modAccId = -1;
@@ -1209,10 +1178,23 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
           dot.deps.push_back(ti.prevAccHwNode);
         Id dotId = addNode(std::move(dot));
         ti.prevAccHwNode = dotId;
+        curGroupPanelDots.push_back(dotId);
+        if (pIdx + 1 == panelCount) {
+          if (!shareA) {
+            chAPlan->lastGroupId = curGroupId;
+            chAPlan->prevGroupDots = {dotId};
+          }
+          if (!shareB) {
+            chBPlan->lastGroupId = curGroupId;
+            chBPlan->prevGroupDots = {dotId};
+          }
+        }
 
         TaskDescriptor td;
         td.kind = "matmul";
         td.tile = ti.t;
+        td.lane = ti.lane;
+        td.groupId = curGroupId;
         td.m = ti.m;
         td.n = ti.n;
         td.rows = ti.rows;
@@ -1220,13 +1202,10 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
         td.panel = pIdx;
         td.k = ps.kOffset;
         td.width = ps.width;
-        td.aSlot = panelASlot[l];
-        td.aGen = panelAGen[l];
-        td.bSlot = panelBSlot[l];
-        td.bGen = panelBGen[l];
-        td.accSlot = ti.accSlot;
-        td.accFromGen = fromAccGen;
-        td.accGen = ti.accCurGen;
+        td.aReaders = shareA ? groupLanes : 1;
+        td.bReaders = shareB ? groupLanes : 1;
+        td.sharedA = shareA;
+        td.sharedB = shareB;
         td.isFirstDotOfTile = (pIdx == 0);
         td.isLastDotOfTile = (pIdx + 1 == panelCount);
         taskMeta[dotId] = td;
@@ -1271,6 +1250,16 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
           accSp.lastPublish = addNode(std::move(pubAcc));
         }
       }
+      if (pIdx + 1 == panelCount) {
+        if (shareA && aChForLane[0]) {
+          aChForLane[0]->lastGroupId = curGroupId;
+          aChForLane[0]->prevGroupDots = curGroupPanelDots;
+        }
+        if (shareB && bChForLane[0]) {
+          bChForLane[0]->lastGroupId = curGroupId;
+          bChForLane[0]->prevGroupDots = curGroupPanelDots;
+        }
+      }
     }
 
     // 3. Optional ReLU on `vector` and output writeback `store` on `copy`.
@@ -1305,13 +1294,12 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
         TaskDescriptor td;
         td.kind = "relu";
         td.tile = ti.t;
+        td.lane = ti.lane;
+        td.groupId = curGroupId;
         td.m = ti.m;
         td.n = ti.n;
         td.rows = ti.rows;
         td.cols = ti.cols;
-        td.accSlot = ti.accSlot;
-        td.accFromGen = fromGen;
-        td.accGen = reluGen;
         taskMeta[reluId] = td;
 
         Node pub;
@@ -1355,12 +1343,12 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
       TaskDescriptor td;
       td.kind = "store";
       td.tile = ti.t;
+      td.lane = ti.lane;
+      td.groupId = curGroupId;
       td.m = ti.m;
       td.n = ti.n;
       td.rows = ti.rows;
       td.cols = ti.cols;
-      td.accSlot = ti.accSlot;
-      td.accGen = ti.accCurGen;
       taskMeta[stId] = td;
 
       Node relD;
@@ -1386,9 +1374,6 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
       !err.empty())
     return fn.emitError("cannot statically schedule ARef program: ") << err;
 
-  // Ensure all matrix tasks belonging to the same output tile run on the same
-  // matrix issuer `tile % matrix.numIssuers` so one live write/modify lease on
-  // `%ch_acc[slot]` covers all K panels of that tile cleanly!
   int64_t numMatIssuers = cfg.machine.resources.count("matrix")
                               ? cfg.machine.resources.at("matrix").numIssuers
                               : 1;
@@ -1405,16 +1390,32 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
       return sched.placements[a].sequence < sched.placements[b].sequence;
     });
     for (Id id : allMat) {
-      int64_t targetIss = taskMeta[id].tile % numMatIssuers;
+      int64_t targetIss = taskMeta[id].lane % numMatIssuers;
       sched.streams[{"matrix", targetIss}].push_back(id);
     }
   }
 
-  // When multiple copy issuers exist, partition each rolling-window lane across
-  // dedicated copy issuers (`load_c` on `lane*3`, `store` + private inputs on
-  // `lane*3+1`, shared multi-reader inputs on `lane*3+2`) so `load_c`, `load_a`
-  // and `load_b` dispatch concurrently while private inputs of tile `t` await
-  // `store(t - numLanes)` on their lane's store issuer.
+  int64_t numVecIssuers = cfg.machine.resources.count("vector")
+                              ? cfg.machine.resources.at("vector").numIssuers
+                              : 1;
+  if (numVecIssuers > 1) {
+    std::vector<Id> allVec;
+    for (int64_t iss = 0; iss < numVecIssuers; ++iss) {
+      auto it = sched.streams.find({"vector", iss});
+      if (it != sched.streams.end()) {
+        llvm::append_range(allVec, it->second);
+        sched.streams.erase(it);
+      }
+    }
+    llvm::sort(allVec, [&](Id a, Id b) {
+      return sched.placements[a].sequence < sched.placements[b].sequence;
+    });
+    for (Id id : allVec) {
+      int64_t targetIss = taskMeta[id].lane % numVecIssuers;
+      sched.streams[{"vector", targetIss}].push_back(id);
+    }
+  }
+
   int64_t numCopyIssuers = cfg.machine.resources.count("copy")
                                ? cfg.machine.resources.at("copy").numIssuers
                                : 1;
@@ -1432,16 +1433,76 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
     });
     for (Id id : allCopy) {
       const TaskDescriptor &td = taskMeta[id];
-      int64_t lane = td.tile % numLanes;
+      int64_t lane = td.lane;
       int64_t sub = 1;
       if (td.kind == "load_c")
         sub = 0;
-      else if ((td.kind == "load_a" && td.aReaders > 1) ||
-               (td.kind == "load_b" && td.bReaders > 1))
+      else if (td.sharedA || td.sharedB)
         sub = 2;
       int64_t targetIss = (lane * 3 + sub) % numCopyIssuers;
       sched.streams[{"copy", targetIss}].push_back(id);
     }
+  }
+
+  // Group shared A/B transfers by
+  // `(isA, ownerLane, producerCopyIssuer, consumerMatIssuerSet)` so every
+  // consumer stream attached to a shared ARef channel consumes every produced
+  // panel in strict FIFO ring order while preserving per-lane cross-group
+  // overlap.
+  struct SharedSig {
+    bool isA = false;
+    int64_t ownerLane = 0;
+    int64_t copyIss = 0;
+    std::vector<int64_t> matIssuers;
+    bool operator<(const SharedSig &o) const {
+      return std::tie(isA, ownerLane, copyIss, matIssuers) <
+             std::tie(o.isA, o.ownerLane, o.copyIss, o.matIssuers);
+    }
+  };
+  std::map<int64_t, std::set<int64_t>> groupMatIssuers;
+  std::map<int64_t, int64_t> groupCopyIssuer, groupOwnerLane;
+  std::map<int64_t, bool> groupIsSharedA, groupIsSharedB;
+  for (auto &[id, td] : taskMeta) {
+    if (td.kind == "matmul" && (td.sharedA || td.sharedB)) {
+      int64_t mIss = numMatIssuers > 1 ? (td.lane % numMatIssuers) : 0;
+      groupMatIssuers[td.groupId].insert(mIss);
+    }
+    if (td.kind == "load_a" && td.sharedA) {
+      groupIsSharedA[td.groupId] = true;
+      groupOwnerLane[td.groupId] = td.lane;
+      groupCopyIssuer[td.groupId] =
+          numCopyIssuers > 1 ? ((td.lane * 3 + 2) % numCopyIssuers) : 0;
+    }
+    if (td.kind == "load_b" && td.sharedB) {
+      groupIsSharedB[td.groupId] = true;
+      groupOwnerLane[td.groupId] = td.lane;
+      groupCopyIssuer[td.groupId] =
+          numCopyIssuers > 1 ? ((td.lane * 3 + 2) % numCopyIssuers) : 0;
+    }
+  }
+
+  std::map<SharedSig, int64_t> sharedSigToIdx;
+  std::vector<SharedSig> sharedChannelSigs;
+  std::map<int64_t, int64_t> groupToSharedCh;
+  for (const auto &[gid, mSet] : groupMatIssuers) {
+    bool isA = groupIsSharedA[gid];
+    SharedSig sig{isA, groupOwnerLane[gid], groupCopyIssuer[gid],
+                  std::vector<int64_t>(mSet.begin(), mSet.end())};
+    auto [it, inserted] = sharedSigToIdx.emplace(
+        sig, static_cast<int64_t>(sharedChannelSigs.size()));
+    if (inserted)
+      sharedChannelSigs.push_back(sig);
+    groupToSharedCh[gid] = it->second;
+  }
+
+  // Count which lanes actually perform private A / private B loads.
+  std::vector<bool> laneHasPrivA(numLanes, false),
+      laneHasPrivB(numLanes, false);
+  for (const auto &[id, td] : taskMeta) {
+    if (td.kind == "load_a" && !td.sharedA)
+      laneHasPrivA[td.lane] = true;
+    if (td.kind == "load_b" && !td.sharedB)
+      laneHasPrivB[td.lane] = true;
   }
 
   // Materialize `aref.program` MLIR!
@@ -1480,26 +1541,34 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
   Block *pBlock = b.createBlock(&prog.getBody());
   b.setInsertionPointToStart(pBlock);
 
-  Value chA, chB;
-  if (spec.k > 0) {
-    auto aRefTy = buddy::aref::RefType::get(
-        ctx, numLanes * effDepth,
-        MemRefType::get({maxRows, maxK}, b.getI8Type()));
-    auto bRefTy = buddy::aref::RefType::get(
-        ctx, numLanes * effDepth,
-        MemRefType::get({maxK, maxCols}, b.getI8Type()));
-    auto ca = CreateOp::create(b, loc, aRefTy);
-    ca->setAttr("aref.role", b.getStringAttr("A"));
-    chA = ca.getRef();
-    auto cb = CreateOp::create(b, loc, bRefTy);
-    cb->setAttr("aref.role", b.getStringAttr("B"));
-    chB = cb.getRef();
+  SmallVector<Value> chC(numLanes), chA(numLanes), chB(numLanes),
+      chAcc(numLanes), chD(numLanes);
+  for (int64_t l = 0; l < numLanes; ++l) {
+    if (!spec.zero)
+      chC[l] = createMultiBufferChannel(b, loc, 1, maxRows, maxCols,
+                                        b.getI32Type(), "C");
+    if (spec.k > 0 && laneHasPrivA[l])
+      chA[l] = createMultiBufferChannel(b, loc, effDepth, maxRows, maxK,
+                                        b.getI8Type(), "A");
+    if (spec.k > 0 && laneHasPrivB[l])
+      chB[l] = createMultiBufferChannel(b, loc, effDepth, maxK, maxCols,
+                                        b.getI8Type(), "B");
+    chAcc[l] = createMultiBufferChannel(b, loc, 1, maxRows, maxCols,
+                                        b.getI32Type(), "ACC");
+    if (spec.relu)
+      chD[l] = createMultiBufferChannel(b, loc, 1, maxRows, maxCols,
+                                        b.getI32Type(), "D");
   }
-  auto accRefTy = buddy::aref::RefType::get(
-      ctx, numLanes, MemRefType::get({maxRows, maxCols}, b.getI32Type()));
-  auto cAcc = CreateOp::create(b, loc, accRefTy);
-  cAcc->setAttr("aref.role", b.getStringAttr("ACC"));
-  Value chAcc = cAcc.getRef();
+
+  SmallVector<Value> chShared(sharedChannelSigs.size());
+  for (size_t i = 0; i < sharedChannelSigs.size(); ++i) {
+    if (sharedChannelSigs[i].isA)
+      chShared[i] = createMultiBufferChannel(b, loc, effDepth, maxRows, maxK,
+                                             b.getI8Type(), "A");
+    else
+      chShared[i] = createMultiBufferChannel(b, loc, effDepth, maxK, maxCols,
+                                             b.getI8Type(), "B");
+  }
 
   // Emit each non-empty `(resource, issuer)` stream as an `aref.with` block.
   for (const auto &[streamKey, taskIds] : sched.streams) {
@@ -1513,17 +1582,6 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
     Block *sBlock = b.createBlock(&withOp.getBody());
     b.setInsertionPointToStart(sBlock);
 
-    DenseMap<int64_t, Value> idxCache;
-    auto idxVal = [&](int64_t v) -> Value {
-      auto it = idxCache.find(v);
-      if (it != idxCache.end())
-        return it->second;
-      OpBuilder::InsertionGuard g(b);
-      b.setInsertionPointToStart(sBlock);
-      Value c = arith::ConstantIndexOp::create(b, loc, v);
-      idxCache[v] = c;
-      return c;
-    };
     Value zeroI32;
     auto getZeroI32 = [&]() -> Value {
       if (!zeroI32) {
@@ -1534,166 +1592,233 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
       return zeroI32;
     };
 
-    // Per-tile live accumulator state on matrix stream.
-    struct LiveAcc {
-      Value lease;
-      Value buffer;
-      Value lastTok;
-      bool isWrite = false;
-    };
-    DenseMap<int64_t, LiveAcc> liveMatAcc;
-    SmallVector<Value> unawaitedStores;
-    DenseMap<int64_t, Value> tileStoreToken;
-    DenseSet<Value> awaitedStoreSet;
-
-    for (Id tid : taskIds) {
-      const TaskDescriptor &td = taskMeta[tid];
-      int64_t r0 = td.m * cfg.tm, c0 = td.n * cfg.tn;
-
-      // In single-tile-window modes (serial / intra) or zero-init cross-tile
-      // wraparound on the same DMA stream, ensure tile `t - numLanes`'s store
-      // has retired before issuing tile `t`'s loads on `@dma`.
-      if (resName == "copy" && td.tile >= numLanes &&
-          (effWindow == 1 || spec.zero || numCopyIssuers > 1) &&
-          (td.kind == "load_c" || td.kind == "load_a" || td.kind == "load_b")) {
-        auto stIt = tileStoreToken.find(td.tile - numLanes);
-        if (stIt != tileStoreToken.end() &&
-            awaitedStoreSet.insert(stIt->second).second) {
-          WaitOp::create(b, loc, ValueRange{stIt->second});
-          llvm::erase(unawaitedStores, stIt->second);
-        }
-      }
-
-      auto tokTy = buddy::aref::TokenType::get(ctx);
-      if (td.kind == "load_c") {
-        auto enter =
-            emitPutEnter(b, loc, chAcc, idxVal(td.accSlot), idxVal(td.accGen));
-        Value src = makeStaticSubview2D(b, loc, argC, r0, c0, td.rows, td.cols);
-        Value dst = makeStaticSubview2D(b, loc, enter.getBuffer(), 0, 0,
-                                        td.rows, td.cols);
-        auto cp = CopyOp::create(b, loc, tokTy, src, dst,
-                                 ValueRange{enter.getLease()});
-        PutExitOp::create(b, loc, enter.getLease(), ValueRange{cp.getDone()});
-      } else if (td.kind == "load_a") {
-        Value rdrs = td.aReaders > 1 ? idxVal(td.aReaders) : Value();
-        auto enter =
-            emitPutEnter(b, loc, chA, idxVal(td.aSlot), idxVal(td.aGen), rdrs);
-        Value src =
-            makeStaticSubview2D(b, loc, argA, r0, td.k, td.rows, td.width);
-        Value dst = makeStaticSubview2D(b, loc, enter.getBuffer(), 0, 0,
-                                        td.rows, td.width);
-        auto cp = CopyOp::create(b, loc, tokTy, src, dst,
-                                 ValueRange{enter.getLease()});
-        cp->setAttr("aref.panel", b.getI64IntegerAttr(td.panel));
-        cp->setAttr("aref.n", b.getI64IntegerAttr(td.n));
-        PutExitOp::create(b, loc, enter.getLease(), ValueRange{cp.getDone()});
-      } else if (td.kind == "load_b") {
-        Value rdrs = td.bReaders > 1 ? idxVal(td.bReaders) : Value();
-        auto enter =
-            emitPutEnter(b, loc, chB, idxVal(td.bSlot), idxVal(td.bGen), rdrs);
-        Value src =
-            makeStaticSubview2D(b, loc, logicalB, td.k, c0, td.width, td.cols);
-        Value dst = makeStaticSubview2D(b, loc, enter.getBuffer(), 0, 0,
-                                        td.width, td.cols);
-        auto cp = CopyOp::create(b, loc, tokTy, src, dst,
-                                 ValueRange{enter.getLease()});
-        cp->setAttr("aref.panel", b.getI64IntegerAttr(td.panel));
-        cp->setAttr("aref.m", b.getI64IntegerAttr(td.m));
-        PutExitOp::create(b, loc, enter.getLease(), ValueRange{cp.getDone()});
-      } else if (td.kind == "store") {
-        auto enter =
-            emitGetEnter(b, loc, chAcc, idxVal(td.accSlot), idxVal(td.accGen));
-        Value src = makeStaticSubview2D(b, loc, enter.getBuffer(), 0, 0,
-                                        td.rows, td.cols);
-        Value dst =
-            makeStaticSubview2D(b, loc, argOut, r0, c0, td.rows, td.cols);
-        auto cp = CopyOp::create(b, loc, tokTy, src, dst,
-                                 ValueRange{enter.getLease()});
-        GetExitOp::create(b, loc, enter.getLease(), ValueRange{cp.getDone()});
-        tileStoreToken[td.tile] = cp.getDone();
-        unawaitedStores.push_back(cp.getDone());
-      } else if (td.kind == "zero") {
-        auto enter =
-            emitPutEnter(b, loc, chAcc, idxVal(td.accSlot), idxVal(td.accGen));
-        Value accView = makeStaticSubview2D(b, loc, enter.getBuffer(), 0, 0,
-                                            td.rows, td.cols);
-        auto ex =
-            ExecuteOp::create(b, loc, tokTy, ValueRange{enter.getLease()});
-        ex->setAttr("aref.m", b.getI64IntegerAttr(td.m));
-        ex->setAttr("aref.n", b.getI64IntegerAttr(td.n));
-        Block *eb = b.createBlock(&ex.getBody());
-        b.setInsertionPointToStart(eb);
-        buildZeroFillBody(b, loc, getZeroI32(), accView);
-        b.setInsertionPointAfter(ex);
-        if (td.isLastDotOfTile) {
-          PutExitOp::create(b, loc, enter.getLease(), ValueRange{ex.getDone()});
-        } else {
-          liveMatAcc[td.tile] =
-              LiveAcc{enter.getLease(), accView, ex.getDone(), true};
-        }
-      } else if (td.kind == "matmul") {
-        auto ga = emitGetEnter(b, loc, chA, idxVal(td.aSlot), idxVal(td.aGen));
-        auto gb = emitGetEnter(b, loc, chB, idxVal(td.bSlot), idxVal(td.bGen));
-        Value va = makeStaticSubview2D(b, loc, ga.getBuffer(), 0, 0, td.rows,
-                                       td.width);
-        Value vb = makeStaticSubview2D(b, loc, gb.getBuffer(), 0, 0, td.width,
-                                       td.cols);
-        if (td.isFirstDotOfTile && !liveMatAcc.count(td.tile)) {
-          auto mod = emitModifyEnter(b, loc, chAcc, idxVal(td.accSlot),
-                                     idxVal(td.accFromGen), idxVal(td.accGen));
-          Value accView = makeStaticSubview2D(b, loc, mod.getBuffer(), 0, 0,
-                                              td.rows, td.cols);
-          liveMatAcc[td.tile] =
-              LiveAcc{mod.getLease(), accView, Value(), false};
-        }
-        LiveAcc &la = liveMatAcc[td.tile];
-        SmallVector<Value> deps{ga.getLease(), gb.getLease(), la.lease};
-        if (la.lastTok)
-          deps.push_back(la.lastTok);
-        auto ex = ExecuteOp::create(b, loc, tokTy, deps);
-        ex->setAttr("aref.panel", b.getI64IntegerAttr(td.panel));
-        ex->setAttr("aref.m", b.getI64IntegerAttr(td.m));
-        ex->setAttr("aref.n", b.getI64IntegerAttr(td.n));
-        Block *eb = b.createBlock(&ex.getBody());
-        b.setInsertionPointToStart(eb);
-        buildSignedMatmulBody(b, loc, va, vb, la.buffer);
-        b.setInsertionPointAfter(ex);
-        GetExitOp::create(b, loc, ga.getLease(), ValueRange{ex.getDone()});
-        GetExitOp::create(b, loc, gb.getLease(), ValueRange{ex.getDone()});
-        la.lastTok = ex.getDone();
-        if (td.isLastDotOfTile) {
-          if (la.isWrite)
-            PutExitOp::create(b, loc, la.lease, ValueRange{la.lastTok});
-          else
-            ModifyExitOp::create(b, loc, la.lease, ValueRange{la.lastTok});
-          liveMatAcc.erase(td.tile);
-        }
-      } else if (td.kind == "relu") {
-        auto mod = emitModifyEnter(b, loc, chAcc, idxVal(td.accSlot),
-                                   idxVal(td.accFromGen), idxVal(td.accGen));
-        Value accView = makeStaticSubview2D(b, loc, mod.getBuffer(), 0, 0,
-                                            td.rows, td.cols);
-        auto ex = ExecuteOp::create(b, loc, tokTy, ValueRange{mod.getLease()});
-        ex->setAttr("aref.m", b.getI64IntegerAttr(td.m));
-        ex->setAttr("aref.n", b.getI64IntegerAttr(td.n));
-        Block *eb = b.createBlock(&ex.getBody());
-        b.setInsertionPointToStart(eb);
-        buildSignedReluBody(b, loc, getZeroI32(), accView);
-        b.setInsertionPointAfter(ex);
-        ModifyExitOp::create(b, loc, mod.getLease(), ValueRange{ex.getDone()});
+    // For matrix streams, precount how many matmuls in THIS stream share each
+    // `(groupId, panel)` so we open `get.enter` on the first use, read via
+    // `aref.buffer` on intermediate uses, and close `get.exit` on the last use!
+    std::map<std::pair<int64_t, int64_t>, int64_t> sharedTotalUses,
+        sharedSeenUses;
+    std::map<std::pair<int64_t, int64_t>, Value> liveSharedTok;
+    if (resName == "matrix") {
+      for (Id tid : taskIds) {
+        const TaskDescriptor &td = taskMeta[tid];
+        if (td.kind == "matmul" && (td.sharedA || td.sharedB))
+          ++sharedTotalUses[{td.groupId, td.panel}];
       }
     }
 
-    if (!unawaitedStores.empty())
-      WaitOp::create(b, loc, unawaitedStores);
+    struct LiveAcc {
+      Value token;
+    };
+    DenseMap<int64_t, LiveAcc> liveMatAcc;
+
+    // On zero-K C-initialized GEMMs (`K == 0 && !spec.zero`), `@rvm` has no
+    // tasks in `sched.streams`, so we emit its pass-through C->ACC handoff in a
+    // dedicated loop below if `panelCount == 0 && !spec.zero`.
+    for (Id tid : taskIds) {
+      const TaskDescriptor &td = taskMeta[tid];
+      int64_t r0 = td.m * cfg.tm, c0 = td.n * cfg.tn;
+      int64_t lane = td.lane;
+
+      if (td.kind == "load_c") {
+        auto enter = PutEnterOp::create(b, loc, chC[lane]);
+        Value src = makeStaticSubview2D(b, loc, argC, r0, c0, td.rows, td.cols);
+        Value dst = makeStaticSubview2D(b, loc, enter.getBuffers()[0], 0, 0,
+                                        td.rows, td.cols);
+        memref::CopyOp::create(b, loc, src, dst);
+        PutExitOp::create(b, loc, chC[lane], enter.getToken(),
+                          {AsyncOpKind::DMALoad});
+      } else if (td.kind == "load_a") {
+        Value ref =
+            td.sharedA ? chShared[groupToSharedCh.at(td.groupId)] : chA[lane];
+        auto enter = PutEnterOp::create(b, loc, ref);
+        Value src =
+            makeStaticSubview2D(b, loc, argA, r0, td.k, td.rows, td.width);
+        Value dst = makeStaticSubview2D(b, loc, enter.getBuffers()[0], 0, 0,
+                                        td.rows, td.width);
+        auto cp = memref::CopyOp::create(b, loc, src, dst);
+        cp->setAttr("aref.panel", b.getI64IntegerAttr(td.panel));
+        cp->setAttr("aref.n", b.getI64IntegerAttr(td.n));
+        PutExitOp::create(b, loc, ref, enter.getToken(),
+                          {AsyncOpKind::DMALoad});
+      } else if (td.kind == "load_b") {
+        Value ref =
+            td.sharedB ? chShared[groupToSharedCh.at(td.groupId)] : chB[lane];
+        auto enter = PutEnterOp::create(b, loc, ref);
+        Value src =
+            makeStaticSubview2D(b, loc, logicalB, td.k, c0, td.width, td.cols);
+        Value dst = makeStaticSubview2D(b, loc, enter.getBuffers()[0], 0, 0,
+                                        td.width, td.cols);
+        auto cp = memref::CopyOp::create(b, loc, src, dst);
+        cp->setAttr("aref.panel", b.getI64IntegerAttr(td.panel));
+        cp->setAttr("aref.m", b.getI64IntegerAttr(td.m));
+        PutExitOp::create(b, loc, ref, enter.getToken(),
+                          {AsyncOpKind::DMALoad});
+      } else if (td.kind == "store") {
+        Value outRef = spec.relu ? chD[lane] : chAcc[lane];
+        auto enter = GetEnterOp::create(b, loc, outRef);
+        Value src = makeStaticSubview2D(b, loc, enter.getBuffers()[0], 0, 0,
+                                        td.rows, td.cols);
+        Value dst =
+            makeStaticSubview2D(b, loc, argOut, r0, c0, td.rows, td.cols);
+        memref::CopyOp::create(b, loc, src, dst);
+        GetExitOp::create(b, loc, outRef, enter.getToken(),
+                          {AsyncOpKind::DMAStore});
+      } else if (td.kind == "zero") {
+        auto enter = PutEnterOp::create(b, loc, chAcc[lane]);
+        Value accView = makeStaticSubview2D(b, loc, enter.getBuffers()[0], 0, 0,
+                                            td.rows, td.cols);
+        auto fill = emitZeroFill(b, loc, getZeroI32(), accView);
+        fill->setAttr("aref.m", b.getI64IntegerAttr(td.m));
+        fill->setAttr("aref.n", b.getI64IntegerAttr(td.n));
+        if (td.isLastDotOfTile)
+          PutExitOp::create(b, loc, chAcc[lane], enter.getToken(),
+                            {AsyncOpKind::RVMMMA});
+        else
+          liveMatAcc[td.tile] = LiveAcc{enter.getToken()};
+      } else if (td.kind == "matmul") {
+        if (td.isFirstDotOfTile && !liveMatAcc.count(td.tile)) {
+          auto putAcc = PutEnterOp::create(b, loc, chAcc[lane]);
+          auto getC = GetEnterOp::create(b, loc, chC[lane]);
+          Value cView = makeStaticSubview2D(b, loc, getC.getBuffers()[0], 0, 0,
+                                            td.rows, td.cols);
+          Value accInit = makeStaticSubview2D(b, loc, putAcc.getBuffers()[0], 0,
+                                              0, td.rows, td.cols);
+          memref::CopyOp::create(b, loc, cView, accInit);
+          GetExitOp::create(b, loc, chC[lane], getC.getToken(),
+                            {AsyncOpKind::RVMMMA});
+          liveMatAcc[td.tile] = LiveAcc{putAcc.getToken()};
+        }
+        Value accTok = liveMatAcc[td.tile].token;
+
+        Value refA =
+            td.sharedA ? chShared[groupToSharedCh.at(td.groupId)] : chA[lane];
+        Value refB =
+            td.sharedB ? chShared[groupToSharedCh.at(td.groupId)] : chB[lane];
+
+        Value rawA, tokA;
+        bool closeA = true;
+        if (td.sharedA) {
+          auto key = std::make_pair(td.groupId, td.panel);
+          int64_t seen = ++sharedSeenUses[key];
+          if (seen == 1) {
+            auto ga = GetEnterOp::create(b, loc, refA);
+            rawA = ga.getBuffers()[0];
+            tokA = ga.getToken();
+            liveSharedTok[key] = tokA;
+          } else {
+            tokA = liveSharedTok[key];
+            rawA = BufferOp::create(b, loc, refA, tokA).getBuffers()[0];
+          }
+          closeA = (seen == sharedTotalUses[key]);
+          if (closeA)
+            liveSharedTok.erase(key);
+        } else {
+          auto ga = GetEnterOp::create(b, loc, refA);
+          rawA = ga.getBuffers()[0];
+          tokA = ga.getToken();
+        }
+
+        Value rawB, tokB;
+        bool closeB = true;
+        if (td.sharedB) {
+          auto key = std::make_pair(td.groupId, td.panel);
+          int64_t seen = ++sharedSeenUses[key];
+          if (seen == 1) {
+            auto gb = GetEnterOp::create(b, loc, refB);
+            rawB = gb.getBuffers()[0];
+            tokB = gb.getToken();
+            liveSharedTok[key] = tokB;
+          } else {
+            tokB = liveSharedTok[key];
+            rawB = BufferOp::create(b, loc, refB, tokB).getBuffers()[0];
+          }
+          closeB = (seen == sharedTotalUses[key]);
+          if (closeB)
+            liveSharedTok.erase(key);
+        } else {
+          auto gb = GetEnterOp::create(b, loc, refB);
+          rawB = gb.getBuffers()[0];
+          tokB = gb.getToken();
+        }
+
+        auto accBuf = BufferOp::create(b, loc, chAcc[lane], accTok);
+        Value va = makeStaticSubview2D(b, loc, rawA, 0, 0, td.rows, td.width);
+        Value vb = makeStaticSubview2D(b, loc, rawB, 0, 0, td.width, td.cols);
+        Value vc = makeStaticSubview2D(b, loc, accBuf.getBuffers()[0], 0, 0,
+                                       td.rows, td.cols);
+        auto dot = emitSignedMatmul(b, loc, va, vb, vc);
+        dot->setAttr("aref.panel", b.getI64IntegerAttr(td.panel));
+        dot->setAttr("aref.m", b.getI64IntegerAttr(td.m));
+        dot->setAttr("aref.n", b.getI64IntegerAttr(td.n));
+
+        if (closeA)
+          GetExitOp::create(b, loc, refA, tokA, {AsyncOpKind::RVMMMA});
+        if (closeB)
+          GetExitOp::create(b, loc, refB, tokB, {AsyncOpKind::RVMMMA});
+
+        if (td.isLastDotOfTile) {
+          PutExitOp::create(b, loc, chAcc[lane], accTok, {AsyncOpKind::RVMMMA});
+          liveMatAcc.erase(td.tile);
+        }
+      } else if (td.kind == "relu") {
+        auto getAcc = GetEnterOp::create(b, loc, chAcc[lane]);
+        auto putD = PutEnterOp::create(b, loc, chD[lane]);
+        Value srcAcc = makeStaticSubview2D(b, loc, getAcc.getBuffers()[0], 0, 0,
+                                           td.rows, td.cols);
+        Value dstD = makeStaticSubview2D(b, loc, putD.getBuffers()[0], 0, 0,
+                                         td.rows, td.cols);
+        auto reluOp = emitSignedRelu(b, loc, getZeroI32(), srcAcc, dstD);
+        reluOp->setAttr("aref.m", b.getI64IntegerAttr(td.m));
+        reluOp->setAttr("aref.n", b.getI64IntegerAttr(td.n));
+        GetExitOp::create(b, loc, chAcc[lane], getAcc.getToken(),
+                          {AsyncOpKind::RVV});
+        PutExitOp::create(b, loc, chD[lane], putD.getToken(),
+                          {AsyncOpKind::RVV});
+      }
+    }
   }
 
-  b.setInsertionPointToEnd(pBlock);
-  if (chA)
-    DestroyOp::create(b, loc, chA);
-  if (chB)
-    DestroyOp::create(b, loc, chB);
-  DestroyOp::create(b, loc, chAcc);
+  // Handle `K == 0 && !spec.zero` where `sched.streams` had no `matrix` tasks:
+  // emit `@rvm` C -> ACC pass-through per tile so C -> ACC -> (RVV ->) store
+  // forms a complete pipeline.
+  if (panelCount == 0 && !spec.zero) {
+    std::string matEng = cfg.machine.defaultEngineFor("matrix");
+    SmallVector<Id> loadCIds;
+    for (const auto &[id, td] : taskMeta) {
+      if (td.kind == "load_c")
+        loadCIds.push_back(id);
+    }
+    llvm::sort(loadCIds, [&](Id a, Id b) {
+      return sched.placements.at(a).sequence < sched.placements.at(b).sequence;
+    });
+    std::map<int64_t, SmallVector<TaskDescriptor>> matByIss;
+    for (Id id : loadCIds) {
+      const TaskDescriptor &td = taskMeta.at(id);
+      int64_t mIss = numMatIssuers > 1 ? (td.lane % numMatIssuers) : 0;
+      matByIss[mIss].push_back(td);
+    }
+    for (const auto &[mIss, tds] : matByIss) {
+      b.setInsertionPointToEnd(pBlock);
+      auto withOp = WithOp::create(b, loc, FlatSymbolRefAttr::get(ctx, matEng),
+                                   b.getI64IntegerAttr(mIss));
+      Block *sBlock = b.createBlock(&withOp.getBody());
+      b.setInsertionPointToStart(sBlock);
+      for (const TaskDescriptor &td : tds) {
+        auto putAcc = PutEnterOp::create(b, loc, chAcc[td.lane]);
+        auto getC = GetEnterOp::create(b, loc, chC[td.lane]);
+        Value cView = makeStaticSubview2D(b, loc, getC.getBuffers()[0], 0, 0,
+                                          td.rows, td.cols);
+        Value accInit = makeStaticSubview2D(b, loc, putAcc.getBuffers()[0], 0,
+                                            0, td.rows, td.cols);
+        memref::CopyOp::create(b, loc, cView, accInit);
+        GetExitOp::create(b, loc, chC[td.lane], getC.getToken(),
+                          {AsyncOpKind::RVMMMA});
+        PutExitOp::create(b, loc, chAcc[td.lane], putAcc.getToken(),
+                          {AsyncOpKind::RVMMMA});
+      }
+    }
+  }
+
   return success();
 }
 
@@ -1717,8 +1842,7 @@ struct ConvertPass : PassWrapper<ConvertPass, OperationPass<ModuleOp>> {
 
   StringRef getArgument() const final { return "convert-contract-to-aref"; }
   StringRef getDescription() const final {
-    return "Statically schedule verified GEMM Contract v1 into multi-issuer "
-           "in-order ARef";
+    return "Schedule verified GEMM Contract v1 into Triton-style ARef streams";
   }
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<ARefDialect, affine::AffineDialect, arith::ArithDialect,
@@ -1821,8 +1945,7 @@ struct VerifyPass : PassWrapper<VerifyPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VerifyPass)
   StringRef getArgument() const final { return "aref-verify"; }
   StringRef getDescription() const final {
-    return "Verify multi-issuer ARef versions, leases, completions and exit "
-           "state";
+    return "Verify Triton-style ARef channel regions, capabilities and hazards";
   }
   void runOnOperation() override {
     if (failed(verifyARef(getOperation())))
@@ -1832,15 +1955,12 @@ struct VerifyPass : PassWrapper<VerifyPass, OperationPass<ModuleOp>> {
 
 } // namespace
 
-// Reconstruct and verify full GEMM semantics directly from a multi-issuer
-// `aref.program` (used by BDL Mapper & Plan Verifier).
 FailureOr<GemmSpec> analyzeARefProgramGemm(func::FuncOp fn) {
   if (fn.getOps<ProgramOp>().empty())
     return analyzeGemm(fn);
   if (failed(verifyARef(fn)))
     return failure();
 
-  // Check Contract attributes & entry argument ABI.
   auto semWalk = fn.walk([](Operation *op) -> WalkResult {
     if (auto attr = op->getAttr("contract.compute")) {
       auto compute = dyn_cast<DictionaryAttr>(attr);
@@ -1887,25 +2007,23 @@ FailureOr<GemmSpec> analyzeARefProgramGemm(func::FuncOp fn) {
     nk = true;
   }
 
-  // Verify every Linalg payload inside `aref.execute`.
-  auto payloadCheck = fn.walk([&](ExecuteOp ex) -> WalkResult {
-    for (Operation &inner : ex.getBody().front()) {
-      if (auto dot = dyn_cast<linalg::MatmulOp>(inner)) {
-        if (!signedDot(dot) || dot.hasUserDefinedMaps()) {
-          dot.emitError("expected signed i8 x i8 -> i32 linalg.matmul");
-          return WalkResult::interrupt();
-        }
-      } else if (auto fill = dyn_cast<linalg::FillOp>(inner)) {
-        if (!zeroFill(fill, fill.getOutputs()[0])) {
-          fill.emitError("expected i32 zero fill of accumulator");
-          return WalkResult::interrupt();
-        }
-      } else if (auto gen = dyn_cast<linalg::GenericOp>(inner)) {
-        if (!signedRelu(gen, Value())) {
-          gen.emitError("unsupported GEMM epilogue, expected elementwise maxsi "
-                        "with zero");
-          return WalkResult::interrupt();
-        }
+  // Verify every native Linalg payload inside `aref.program`.
+  auto payloadCheck = fn.walk([&](Operation *op) -> WalkResult {
+    if (auto dot = dyn_cast<linalg::MatmulOp>(op)) {
+      if (!signedDot(dot) || dot.hasUserDefinedMaps()) {
+        dot.emitError("expected signed i8 x i8 -> i32 linalg.matmul");
+        return WalkResult::interrupt();
+      }
+    } else if (auto fill = dyn_cast<linalg::FillOp>(op)) {
+      if (!zeroFill(fill, fill.getOutputs()[0])) {
+        fill.emitError("expected i32 zero fill of accumulator");
+        return WalkResult::interrupt();
+      }
+    } else if (auto gen = dyn_cast<linalg::GenericOp>(op)) {
+      if (!signedRelu(gen, Value())) {
+        gen.emitError("unsupported GEMM epilogue, expected elementwise maxsi "
+                      "with zero");
+        return WalkResult::interrupt();
       }
     }
     return WalkResult::advance();
@@ -1913,8 +2031,6 @@ FailureOr<GemmSpec> analyzeARefProgramGemm(func::FuncOp fn) {
   if (payloadCheck.wasInterrupted())
     return failure();
 
-  // Execute timing-independent simulation to verify exact M x N x K coverage,
-  // K accumulation order, initialization uniformity, and output writeback.
   SimulationResult sim;
   if (failed(simulateARefProgram(fn, sim, nullptr, nullptr,
                                  /*timingIndependentCheck=*/true)))
@@ -2001,6 +2117,7 @@ FailureOr<GemmSpec> analyzeARefProgramGemm(func::FuncOp fn) {
 void registerARefPasses() {
   PassRegistration<ConvertPass>();
   PassRegistration<VerifyPass>();
+  registerARefLoweringPasses();
   registerARefSimulatorPasses();
 }
 

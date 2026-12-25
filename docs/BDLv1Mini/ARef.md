@@ -1,10 +1,10 @@
-# 从 Tile IR 到 ARef V3 多发射口顺序流
+# 从 Tile IR 到 Triton 风格 ARef 多发射口顺序流
 
-Kernel Contract v1 描述由同步程序恢复的任务和内容版本。`--convert-contract-to-aref` 在静态列表调度后，直接输出内嵌[严格顺序抽象机器](ARefMachine.md)的 `aref.program machine(...)`，并按硬件发射口显式分流为 `aref.with @dma`、`aref.with @rvm` 和 `aref.with @rvv`。跨流同步完全由带类型的四态逻辑通道（`put.enter`/`put.exit`、`modify.enter`/`modify.exit`、`get.enter`/`get.exit`）承载，随后由 [BDL 映射](Wavefront.md)折叠到共享 E6 发射口、物理槽位和 Event 握手。
+Kernel Contract v1 描述由同步程序恢复的任务和内容版本。`--convert-contract-to-aref` 在静态列表调度后，直接输出内嵌[严格顺序抽象机器](ARefMachine.md)的 `aref.program machine(...)`，并按硬件发射口显式分流为 `aref.with @dma`、`aref.with @rvm` 和 `aref.with @rvv`。跨流同步对标上游 Triton `NVWS`（Blackwell `SM100` `nvws.aref` + `TMEM` 累加器模型），由显式多缓冲存储上的 `aref.create`、`put.enter`/`put.exit`、`get.enter`/`get.exit`、`aref.buffer` 及硬件完成属性 `#aref.async_op<...>` 承载；既可经 `--aref-assign-stage-phase` 与 `--aref-lower` 降级为奇偶相位环形屏障（`!aref.barrier<S>`），也可由 [BDL 映射](Wavefront.md)折叠到共享 E6 发射口、物理槽位和 Event 握手。
 
 ## 查看中间表示
 
-在仓库根目录执行以下命令。样例的 K 循环有三次迭代，足以观察双缓冲第一次覆写前后的跨流依赖与原地累加交接。
+在仓库根目录执行以下命令。样例的 K 循环有三次迭代，足以观察双缓冲第一次覆写前后的跨流依赖、无 `aref.wait` 的原生算子流以及向环形屏障的降级结果。
 
 ```bash
 opt=build/bin/buddy-opt
@@ -17,9 +17,11 @@ mkdir -p "$out"
   -o "$out/aref.mlir"
 "$opt" "$out/aref.mlir" --aref-simulate="check-functional=true" \
   --aref-print-schedule -o /dev/null 2>"$out/ideal_schedule.json"
+"$opt" "$out/aref.mlir" --aref-assign-stage-phase --aref-verify \
+  --aref-lower --aref-verify -o "$out/aref.lowered.mlir"
 ```
 
-改用 `gemm.mlir` 可以从普通二维 `linalg.matmul` 开始。用 `relu.mlir` 观察 `@dma`、`@rvm`、`@rvv` 三条顺序流之间的 `modify.enter` 累加器交接、转置 B、K 尾块及有符号 ReLU。用 `zero.mlir` 查看在 `@rvm` 上原地零填充初值。统一工具会保留逐阶段 IR 和验证结果。
+改用 `gemm.mlir` 可以从普通二维 `linalg.matmul` 开始。用 `relu.mlir` 观察 `@dma`、`@rvm`、`@rvv` 三条顺序流之间的 `C → ACC → D → DDR` 跨流通道交接、转置 B、K 尾块及有符号 ReLU。用 `zero.mlir` 查看在 `@rvm` 上通过 `put.enter → linalg.fill → aref.buffer → put.exit` 初始化累加器。统一工具会保留逐阶段 IR 和验证结果。
 
 ```bash
 python3 examples/BDLv1Mini/tools/bdl.py examples/BDLv1Mini/gemm/relu.mlir \
@@ -53,9 +55,9 @@ python3 examples/BDLv1Mini/tools/bdl.py tests/KernelContract/Inputs/kernel.contr
 
 证明成立后，转换保留 `contract.producer`、访问与计算来源，把原网格记为 `aref.source_grid`，重建一个有秩的整矩阵入口和新的 v1 内容版本。旧作用域和版本号不能沿用。为独立验证这一步，`--aref-wrap-grid-host` 生成 `kernel.grid.host.mlir`，外层显式枚举 PID，实际执行原始分支、循环和尾块写回。`validation.json` 中的 `host.input.grid_launch` 记录该检查。重新编译已经恢复为整矩阵的 Contract 时，来源标记不会触发二次网格启动。
 
-## 分流语法与四态通道协议
+## 分流语法与 Triton 风格环形通道协议
 
-`!aref.ref<Depth x memref<...>>` 标识固定深度的逻辑通道槽组，`!aref.lease<read|write|modify>` 是特定槽与代际的局部借用权限，`!aref.token` 表示当前发射口流内的异步任务完成。令牌与租约均严格局部于单条 `aref.with` 流，不可跨流引用。可执行的双读者和两代复用样例位于 `tests/ARef/readers.mlir`。
+`!aref.ref<memref<S x ...> (, memref<S x ...>)*>` 将一个或多个共享前导级数维度 `S` 的多缓冲 `memref.alloc`/`memref.alloca` 封装为异步环形通道；`!aref.token` 仅作为编译期配对句柄，将同一条流内的 `enter`、`aref.buffer` 与 `exit`（含跨 `scf.for`/`scf.if` 携带的累加器句柄）静态关联，在 `--aref-lower` 后完全消除。流内直接书写原生的 `memref.copy`、`linalg.fill`、`linalg.matmul` 与 `linalg.generic`，无需包装算子或显式 `wait`。可执行的双消费者广播、单槽两轮复用及 `AB` 捆绑降级样例位于 `tests/ARef/readers.mlir` 与 `tests/ARef/lower-aref.mlir`。
 
 ```mlir
 func.func @handoff(%c_in: memref<32x32xi32>, %d_out: memref<32x32xi32>) {
@@ -66,48 +68,48 @@ func.func @handoff(%c_in: memref<32x32xi32>, %d_out: memref<32x32xi32>) {
       vector = {num_units = 1 : i64, num_issuers = 1 : i64, latency = 1 : i64, rate = 8 : i64}
     }
   }) {
-    %acc = aref.create {aref.role = "ACC"} : <1 x memref<32x32xi32>>
-    aref.with @dma {
-      %c0 = arith.constant 0 : index
-      %c1 = arith.constant 1 : index
-      %w, %buf = aref.put.enter %acc[%c0] gen %c0 : <1 x memref<32x32xi32>>
-      %ld = aref.copy %c_in to %buf after(%w : !aref.lease<write>) : memref<32x32xi32> to memref<32x32xi32>
-      aref.put.exit %w after[%ld]
+    %buf_c = memref.alloc() : memref<1x32x32xi32>
+    %buf_d = memref.alloc() : memref<1x32x32xi32>
+    %ch_c = aref.create %buf_c {aref.role = "C"} : <memref<1x32x32xi32>>
+    %ch_d = aref.create %buf_d {aref.role = "D"} : <memref<1x32x32xi32>>
 
-      %r, %out_buf = aref.get.enter %acc[%c0] gen %c1 : <1 x memref<32x32xi32>>
-      %st = aref.copy %out_buf to %d_out after(%r : !aref.lease<read>) : memref<32x32xi32> to memref<32x32xi32>
-      aref.get.exit %r after[%st]
-      aref.wait[%st]
+    aref.with @dma {
+      %c_slot, %wtok = aref.put.enter %ch_c : <memref<1x32x32xi32>> -> memref<32x32xi32>, !aref.token
+      memref.copy %c_in, %c_slot : memref<32x32xi32> to memref<32x32xi32>
+      aref.put.exit %ch_c, %wtok [#aref.async_op<dma_load>] : <memref<1x32x32xi32>>
+
+      %d_slot, %rtok = aref.get.enter %ch_d : <memref<1x32x32xi32>> -> memref<32x32xi32>, !aref.token
+      memref.copy %d_slot, %d_out : memref<32x32xi32> to memref<32x32xi32>
+      aref.get.exit %ch_d, %rtok [#aref.async_op<dma_store>] : <memref<1x32x32xi32>>
     }
+
     aref.with @rvv {
-      %c0 = arith.constant 0 : index
-      %c1 = arith.constant 1 : index
       %z = arith.constant 0 : i32
-      %m, %vbuf = aref.modify.enter %acc[%c0] gen %c0 -> %c1 : <1 x memref<32x32xi32>>
-      %ex = aref.execute after(%m : !aref.lease<modify>) {
-        linalg.generic {indexing_maps = [affine_map<(i, j) -> (i, j)>],
-                        iterator_types = ["parallel", "parallel"]}
-          outs(%vbuf : memref<32x32xi32>) {
-        ^bb0(%x: i32):
-          %y = arith.maxsi %x, %z : i32
-          linalg.yield %y : i32
-        }
+      %src, %gtok = aref.get.enter %ch_c : <memref<1x32x32xi32>> -> memref<32x32xi32>, !aref.token
+      %dst, %ptok = aref.put.enter %ch_d : <memref<1x32x32xi32>> -> memref<32x32xi32>, !aref.token
+      linalg.generic {indexing_maps = [affine_map<(i, j) -> (i, j)>,
+                                       affine_map<(i, j) -> (i, j)>],
+                      iterator_types = ["parallel", "parallel"]}
+        ins(%src : memref<32x32xi32>) outs(%dst : memref<32x32xi32>) {
+      ^bb0(%x: i32, %out: i32):
+        %y = arith.maxsi %x, %z : i32
+        linalg.yield %y : i32
       }
-      aref.modify.exit %m after[%ex]
+      aref.get.exit %ch_c, %gtok [#aref.async_op<rvv>] : <memref<1x32x32xi32>>
+      aref.put.exit %ch_d, %ptok [#aref.async_op<rvv>] : <memref<1x32x32xi32>>
     }
-    aref.destroy %acc : <1 x memref<32x32xi32>>
   }
   return
 }
 ```
 
-每个物理槽经历 `Empty → Producing → Full → Consuming → Empty`，并支持独占 `Full(g)` 槽上的原地代际升级 `Full(g) → Producing(g') → Full(g')`：
+每个 `S` 级环形通道对应一组 `Empty[0..S-1]` 与 `Full[0..S-1]` 奇偶相位屏障（初始相位均为 `1`）：
 
-- `put.enter` 阻塞当前发射口直至目标槽为 `Empty`，进入 `Producing(g)` 并签发 `!aref.lease<write>`；`put.exit` 登记写完成回调，后台写任务完成后发布为 `Full(g)`。
-- `modify.enter` 等待单读者独占槽到达 `Full(g_from)`，原地切入 `Producing(g_to)`（`g_to > g_from`）并签发 `!aref.lease<modify>`；`modify.exit` 在原地累加或 ReLU 完成后发布为 `Full(g_to)`。这使 `@dma → @rvm → @rvv → @dma` 的累加器跨流交接无需无类型信号量。
-- `get.enter` 阻塞直至匹配代际达到 `Full`/`Consuming`，签发 `!aref.lease<read>`；`get.exit` 登记该读者的完成回调。下一代 `put.enter` 必须等到声明的全部读者均归还、槽回到 `Empty`。即使两名读者之间暂时没有活跃读取，槽仍保持 `Consuming`。
-- `aref.wait` 仅阻塞当前发射口的程序计数器（PC），直到列出的本地 `!aref.token` 完成；其他发射口可独立向前推进。
-- `--aref-verify` 执行三层校验：（1）机器属性、引擎能力、通道创建/销毁平衡与单发射口唯一性；（2）单流内租约生命周期、完成令牌回边与退出排空；（3）与机器延迟无关的跨流四态协议、外部别名 happens-before 冲突、未发布切片越界与死锁检测。诊断测试位于 `tests/ARef/invalid.mlir` 与 `tests/ARef/dealloc.mlir`。
+- `put.enter` 阻塞当前发射口直至当前环形级的 `Empty[stage]` 到达期望奇偶相位，返回降维后的槽位视图与 `!aref.token`；`put.exit [#aref.async_op<...>]` 将 `Full[stage]` 的到达绑定到对应引擎的硬件完成机制（`dma_load`、`rvm_mma` 或 `rvv`）。
+- 跨 K 循环或跨输出块复用的驻留槽（如 `@rvm` 独占的 `ACC` 累加器，对标 Blackwell `TMEM`，或同一窗口条带内共享的 `A`/`B` 面板）在首处打开 `put.enter` 或 `get.enter`，在循环体或后续乘加中通过 `aref.buffer %ch, %tok` 重新获取同一活跃级的视图，最后统一执行一次 `put.exit` / `get.exit`。
+- `get.enter` 阻塞当前发射口直至 `Full[stage]` 翻转到期望相位；`get.exit [#aref.async_op<...>]` 在对应读取引擎完成后向 `Empty[stage]` 到达。多条消费者流同时订阅同一通道时，`--aref-lower` 自动按消费者流数推导 `Empty` 屏障的 `arrivalCount`，而 `Full` 屏障的 `arrivalCount` 由 `put.exit` 上的 `async_ops` 条目数自动决定。
+- `--aref-assign-stage-phase` 按 Triton `AssignStagePhase` 规则为生产者（初值 `stage = S - 1, phase = 0`）与消费者（初值 `stage = S - 1, phase = 1`）自动插入环形步进与跨 `scf.for`/`scf.if` 的 `(stage, phase)` 迭代参数，使第 0 轮 `put.enter` 直接命中初始相位 `1` 而无需预热分支；`--aref-lower` 进一步将通道操作降级为 `aref.init_barrier`、`aref.wait_barrier`、`memref.subview` 与 `aref.arrive_barrier`。
+- `--aref-verify` 执行三层校验：（1）机器属性、引擎能力、底层多缓冲唯一归属与单生产者流划分不变式；（2）单流内 `!aref.token` 配对、只读 `get` 与可写 `put` 边界、退出后悬垂访问拒绝及 `#aref.async_op` 引擎兼容性；（3）与机器延迟无关的跨流环形屏障协议、外部别名竞态与死锁检测。诊断测试位于 `tests/ARef/invalid.mlir` 与 `tests/ARef/dealloc.mlir`。
 
 ## 静态列表调度与物理映射
 
@@ -124,12 +126,10 @@ func.func @handoff(%c_in: memref<32x32xi32>, %d_out: memref<32x32xi32>) {
 
 在 `panels.mlir` 中，`depth=2` 允许第 1 代搬运在槽 1 上与槽 0 的第 0 代矩阵任务重叠；第 2 代复用槽 0 时自动等待第 0 代的 `get.exit` 完成回调。对于源 Contract 中跨循环迭代复用的外部共享暂存区，转换器会自动将对应通道深度收敛为 `1`，防止提前覆写。超大规模网格或超长 K 归约会自动生成结构化的外层 Tile / 内层 K `scf.for` 循环以保持 IR 紧凑。详见 [任务图测试](../../tests/ARef/graph.py)、[shared.mlir](../../tests/ARef/shared.mlir) 与 [unrolled.mlir](../../tests/ARef/unrolled.mlir)。
 
-`--bdl-map` 直接模拟并投影已排程的 `aref.program`，用 `bdl.mapped_from` 摘要把完整的 `aref.program`（含内嵌机器配置与各流指令序）与 `bdl.plan` 加密绑定。具体映射见[跨块流水](Wavefront.md)。模板无法保留的额外内部 `aref.wait` 或跨搬运令牌边会触发诊断，这类图仍可在 ARef 层验证与仿真。
+`--bdl-map` 直接模拟并投影已排程的 `aref.program`，用 `bdl.mapped_from` 摘要把完整的 `aref.program`（含内嵌机器配置与各流指令序）与 `bdl.plan` 加密绑定。具体映射见[跨块流水](Wavefront.md)。模板无法保留的 `#aref.async_op<none>` 立即发布、流内私有暂存缓冲或非 GEMM 伪同步通道会触发诊断，这类图仍可在 ARef 层验证与仿真。
 
 ## Triton 算法复用与新前端接入
 
-参考 Triton 仓库的 `third_party/nvidia/lib/Dialect/NVWS/Transforms/`。历史分支 `aref_auto_ws` 的 `ff67854c6872` 中，`ArefOptimize.cpp` 提供相同消费者下的通道合并思路。主线快照 `20016b874e91` 的 `InsertAref.cpp`、`AssignStagePhase.cpp` 和 `LowerAref.cpp` 分别提供生产者与消费者划分、循环代际分析和向具体同步实现映射的参考。
-
-Buddy 按 MemRef 存储、结构化循环和完成令牌重新实现这些分析。构建无需链接 Triton、NVVM 或 GPU 方言。GPU warp 分区、共享内存布局、屏障与张量内存操作留在原后端。未来 TTIR 前端可先将 dot、load、store 和 mask 还原为有明确布局、边界与生命周期的 Tile IR，经现有 Contract v1 校验后复用这一入口。当前尚无直接解析 TTIR 的功能。
+参考 Triton 仓库的 `third_party/nvidia/lib/Dialect/NVWS/`（`NVWSOps.td`、`InsertAref.cpp`、`InsertTmemAref.cpp`、`AssignStagePhase.cpp` 与 `LowerAref.cpp`）。Buddy 直接对齐 `NVWS` 的 `aref.create` / `put.enter` / `put.exit` / `get.enter` / `get.exit` / `aref.buffer` 原语、`#aref.async_op<...>` 完成语义以及奇偶相位环形屏障降级流水线（`--aref-assign-stage-phase` → `--aref-lower`），并以 `aref.with @dma/@rvm/@rvv` 表达异构按序发射口分流。构建无需链接 Triton、NVVM 或 GPU 方言。未来 TTIR 前端可先将 dot、load、store 和 mask 还原为有明确布局、边界与生命周期的 Tile IR，经现有 Contract v1 校验后复用这一入口。当前尚无直接解析 TTIR 的功能。
 
 扩展到新算子时，先在 `midend/lib/Analysis/ARefGemm.cpp` 旁添加独立语义识别，再在 `midend/lib/Conversion/ConvertContractToARef/` 中定义生产者、消费者和跨迭代依赖。只有能够证明同步展开等价、最后读取完成和设备资源约束的候选才应进入目标路径。

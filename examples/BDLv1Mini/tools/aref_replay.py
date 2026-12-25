@@ -4,7 +4,7 @@
 The source tensors are the input snapshots. Each producer copies its declared
 slice once, and a matrix task reads those copies by ID, even across output
 tiles. Evaluate arithmetic at issue, but never make a result observable before
-its end time. State callbacks occur at their recorded completion time.
+its end time. Ring-barrier state transitions occur at their completion time.
 """
 
 from collections import Counter
@@ -24,6 +24,7 @@ class Slot:
     generation: int = -1
     remaining: int = 0
     writes: set = field(default_factory=set)
+    seeded: bool = False
     leases: dict = field(default_factory=dict)
     acquired: set = field(default_factory=set)
 
@@ -38,24 +39,7 @@ class Slot:
             self.remaining = task["readers"]
             self.acquired.clear()
             self.writes.clear()
-            require(self.remaining > 0, "missing readers")
-            self.state = "Producing"
-            return
-
-        if kind == "modify_enter":
-            from_gen = task["from_generation"]
-            require(
-                self.state == "Full"
-                and self.generation == from_gen
-                and self.remaining == 1
-                and not self.leases,
-                "modify_enter requires exclusive Full slot",
-            )
-            require(generation > from_gen, "stale generation")
-            self.generation = generation
-            self.remaining = task["readers"]
-            self.acquired.clear()
-            self.writes.clear()
+            self.seeded = False
             require(self.remaining > 0, "missing readers")
             self.state = "Producing"
             return
@@ -64,7 +48,7 @@ class Slot:
         if kind == "publish":
             require(
                 self.state == "Producing"
-                and self.writes
+                and (self.writes or self.seeded)
                 and self.writes.issubset(completed_deps),
                 "publication without completed writes",
             )
@@ -83,7 +67,8 @@ class Slot:
         elif kind == "release":
             require(
                 self.state == "Consuming"
-                and self.leases.get(reader)
+                and reader in self.leases
+                and (self.leases[reader] or self.seeded)
                 and self.leases[reader].issubset(completed_deps),
                 "return without a completed read",
             )
@@ -93,6 +78,7 @@ class Slot:
                 for writer in self.writes:
                     loads.pop(writer, None)
                 self.writes.clear()
+                self.seeded = False
                 self.state = "Empty"
 
 
@@ -120,8 +106,6 @@ def validate(report, plan, data, expected):
     loads = {}
     live = {}
     written = set()
-    stores = set()
-    awaited = []
     counts = Counter()
     now = 0
     events = iter(report["states"])
@@ -174,8 +158,24 @@ def validate(report, plan, data, expected):
         issued[ident] = task
         closures[ident] = completed_deps
         counts[kind] += 1
-        if kind in ("reserve", "modify_enter", "publish", "acquire", "release"):
+        if kind in ("reserve", "publish", "acquire", "release"):
             target = slot(task)
+            # Internal 0-cycle SPM->ACC seed copy links C's acquire/load_c into
+            # ACC's publish (even when K == 0) and releases C after reading.
+            if (
+                kind == "acquire"
+                and task["buffer"].startswith("C")
+                and any(issued[d]["kind"] == "load_c" for d in completed_deps)
+            ):
+                target.seeded = True
+            if (
+                kind == "publish"
+                and task["buffer"].startswith("ACC")
+                and k == 0
+                and plan["init"]
+                and any(issued[d]["kind"] == "load_c" for d in completed_deps)
+            ):
+                target.seeded = True
             target.transition(task, loads, completed_deps)
             event = next(events, None)
             require(
@@ -190,9 +190,6 @@ def validate(report, plan, data, expected):
                 ),
                 "inconsistent buffer timeline",
             )
-            continue
-        if kind == "await":
-            awaited.extend(task["deps"])
             continue
 
         tile = task["m"], task["n"]
@@ -232,13 +229,13 @@ def validate(report, plan, data, expected):
             )
             for dep in dependencies:
                 if dep["kind"] == "reserve":
-                    acc_slot = slot(dep)
+                    seed_slot = slot(dep)
                     require(
-                        acc_slot.state == "Producing"
-                        and acc_slot.generation == dep["generation"],
-                        "seed outside accumulator write lease",
+                        seed_slot.state == "Producing"
+                        and seed_slot.generation == dep["generation"],
+                        "seed outside write region",
                     )
-                    acc_slot.writes.add(ident)
+                    seed_slot.writes.add(ident)
             value = (
                 c[mr, nr].copy()
                 if plan["init"]
@@ -262,26 +259,23 @@ def validate(report, plan, data, expected):
             for dep in dependencies:
                 if dep["kind"] == "acquire":
                     src = slot(dep)
-                    require(
-                        src.state == "Consuming"
-                        and src.generation == dep["generation"]
-                        and dep["source"] in src.leases
-                        and tile == (dep["m"], dep["n"]),
-                        "invalid read lease",
-                    )
-                    src.leases[dep["source"]].add(ident)
-                    readers.append(src)
-                elif dep["kind"] in ("reserve", "modify_enter"):
+                    if src.state == "Consuming" and dep["source"] in src.leases:
+                        require(
+                            src.generation == dep["generation"],
+                            "invalid read region",
+                        )
+                        src.leases[dep["source"]].add(ident)
+                        readers.append(src)
+                elif dep["kind"] == "reserve":
                     acc_slot = slot(dep)
                     require(
                         acc_slot.state == "Producing"
                         and acc_slot.generation == dep["generation"],
-                        "matmul outside accumulator write/modify lease",
+                        "matmul outside accumulator put region",
                     )
                     acc_slot.writes.add(ident)
             lhs = operand(task, "a", "m", readers)
             rhs = operand(task, "b", "n", readers)
-            # Both operands and the accumulator use i32 modular arithmetic.
             acc.value += lhs @ rhs
             acc.k += task["width"]
             acc.panel += 1
@@ -291,14 +285,23 @@ def validate(report, plan, data, expected):
                 "invalid ReLU",
             )
             for dep in dependencies:
-                if dep["kind"] in ("reserve", "modify_enter"):
-                    acc_slot = slot(dep)
+                if dep["kind"] == "acquire":
+                    acc_in = slot(dep)
                     require(
-                        acc_slot.state == "Producing"
-                        and acc_slot.generation == dep["generation"],
-                        "relu outside accumulator modify lease",
+                        acc_in.state == "Consuming"
+                        and acc_in.generation == dep["generation"]
+                        and dep["source"] in acc_in.leases,
+                        "relu outside accumulator get region",
                     )
-                    acc_slot.writes.add(ident)
+                    acc_in.leases[dep["source"]].add(ident)
+                elif dep["kind"] == "reserve":
+                    d_out = slot(dep)
+                    require(
+                        d_out.state == "Producing"
+                        and d_out.generation == dep["generation"],
+                        "relu outside output put region",
+                    )
+                    d_out.writes.add(ident)
             np.maximum(acc.value, 0, out=acc.value)
             acc.activated = True
         elif kind == "store":
@@ -308,33 +311,22 @@ def validate(report, plan, data, expected):
             )
             for dep in dependencies:
                 if dep["kind"] == "acquire":
-                    acc_slot = slot(dep)
+                    out_slot = slot(dep)
                     require(
-                        acc_slot.state == "Consuming"
-                        and acc_slot.generation == dep["generation"]
-                        and dep["source"] in acc_slot.leases,
-                        "store outside accumulator read lease",
+                        out_slot.state == "Consuming"
+                        and out_slot.generation == dep["generation"]
+                        and dep["source"] in out_slot.leases,
+                        "store outside output get region",
                     )
-                    acc_slot.leases[dep["source"]].add(ident)
+                    out_slot.leases[dep["source"]].add(ident)
             result[mr, nr] = acc.value
             written.add(tile)
-            stores.add(ident)
             del live[tile]
         else:
             raise ValueError(f"unexpected ARef GEMM task {kind}")
         acc.ready = end
 
     require(next(events, None) is None, "unexpected buffer transition")
-    # A wait may join several stores through an intermediate token.
-    # Follow completion edges even if all observed timings happen to be safe.
-    joined = set()
-    while awaited and stores:
-        dep = awaited.pop()
-        if dep not in joined:
-            joined.add(dep)
-            stores.discard(dep)
-            awaited.extend(issued[dep]["deps"])
-    require(not stores, "unawaited output store")
     require(
         not loads and all(s.state == "Empty" for s in slots.values()),
         "live generation at exit",

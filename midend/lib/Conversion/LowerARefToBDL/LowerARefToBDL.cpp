@@ -1,4 +1,4 @@
-//===- LowerARefToBDL.cpp - Map multi-issuer ARef GEMM to BDLv1-mini ------===//
+//===- LowerARefToBDL.cpp - Map Triton-style ARef GEMM to BDLv1-mini ------===//
 //
 // Licensed under the Apache License, Version 2.0. See LICENSE for details.
 //
@@ -10,6 +10,7 @@
 #include "BDL/BDLPlan.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
@@ -22,63 +23,80 @@ using namespace mlir;
 namespace buddy::bdl {
 namespace {
 
-Value root(Value value) {
-  while (auto view = value.getDefiningOp<ViewLikeOpInterface>())
-    value = view.getViewSource();
+Value peelRoot(Value value) {
+  while (true) {
+    if (auto view = value.getDefiningOp<ViewLikeOpInterface>())
+      value = view.getViewSource();
+    else if (auto tr = value.getDefiningOp<memref::TransposeOp>())
+      value = tr.getIn();
+    else
+      break;
+  }
   return value;
 }
 
 // The periodic BDL hardware template preserves panel double-buffering,
 // accumulator reduction chains, ReLU postprocessing, and rolling tile-drain
-// writeback waits, but cannot encode arbitrary ad-hoc barriers or extra token
-// edges between independent panel loads.
+// writebacks, but cannot encode arbitrary ad-hoc stream barriers, synchronous
+// `#aref.async_op<none>` fences, or local `memref.alloca` staging detours.
 LogicalResult checkPreservableDependencies(func::FuncOp fn) {
   auto programs = fn.getOps<aref::ProgramOp>();
   if (programs.empty())
     return success();
-  Value outArg = fn.getArguments().back();
+  aref::ProgramOp prog = *programs.begin();
 
-  auto isStoreToken = [&](Value tok) -> bool {
-    if (auto cp = tok.getDefiningOp<aref::CopyOp>())
-      return root(cp.getTarget()) == outArg;
-    return false;
+  auto checkAsyncOps = [](Operation *op, ArrayAttr attrs) -> bool {
+    for (aref::AsyncOpKind kind : aref::parseAsyncOpArrayAttr(attrs))
+      if (kind == aref::AsyncOpKind::None)
+        return false;
+    return true;
   };
 
-  WalkResult walk = (*programs.begin()).walk([&](Operation *op) -> WalkResult {
+  WalkResult walk = prog.walk([&](Operation *op) -> WalkResult {
     auto reject = [&]() {
       op->emitError("BDL GEMM cannot preserve this ARef dependency");
       return WalkResult::interrupt();
     };
-    if (auto copy = dyn_cast<aref::CopyOp>(op)) {
-      // A DMA transfer in a periodic GEMM template may only depend on its
-      // own write/read slot lease, never on another copy/loop token.
-      unsigned leaseCount = 0;
-      for (Value dep : copy.getDeps()) {
-        if (isa<aref::LeaseType>(dep.getType()))
-          ++leaseCount;
-        else
-          return reject();
-      }
-      if (leaseCount != 1)
+    if (op->getParentOfType<aref::WithOp>() && isa<memref::AllocaOp>(op))
+      return reject();
+    if (auto putExit = dyn_cast<aref::PutExitOp>(op)) {
+      if (!checkAsyncOps(op, putExit.getAsyncOps()))
         return reject();
-    } else if (auto wait = dyn_cast<aref::WaitOp>(op)) {
-      // Only output writeback completion waits (E3 retirement) can be mapped.
-      for (Value tok : wait.getTokens())
-        if (!isStoreToken(tok))
-          return reject();
-    } else if (auto exec = dyn_cast<aref::ExecuteOp>(op)) {
-      bool isDot = false;
-      for (Operation &inner : exec.getBody().front())
-        isDot |= isa<linalg::MatmulOp>(inner);
-      unsigned tokenDeps = 0;
-      for (Value dep : exec.getDeps()) {
-        if (!isa<aref::TokenType>(dep.getType()))
-          continue;
-        ++tokenDeps;
-        if (!isDot)
-          return reject();
+    } else if (auto getExit = dyn_cast<aref::GetExitOp>(op)) {
+      if (!checkAsyncOps(op, getExit.getAsyncOps()))
+        return reject();
+    } else if (auto create = dyn_cast<aref::CreateOp>(op)) {
+      // Every channel in a BDL GEMM must feed a real GEMM payload
+      // (`memref.copy` or `linalg.*`), not act as a dummy barrier-only
+      // synchronization token.
+      bool hasGemmPayload = false;
+      for (Operation *u : create.getRef().getUsers()) {
+        SmallVector<Value> bufs;
+        if (auto pe = dyn_cast<aref::PutEnterOp>(u))
+          llvm::append_range(bufs, pe.getBuffers());
+        else if (auto ge = dyn_cast<aref::GetEnterOp>(u))
+          llvm::append_range(bufs, ge.getBuffers());
+        else if (auto bo = dyn_cast<aref::BufferOp>(u))
+          llvm::append_range(bufs, bo.getBuffers());
+        SmallVector<Value> worklist(bufs.begin(), bufs.end());
+        while (!worklist.empty()) {
+          Value cur = worklist.pop_back_val();
+          for (Operation *bu : cur.getUsers()) {
+            if (isa<ViewLikeOpInterface>(bu))
+              worklist.push_back(bu->getResult(0));
+            else if (auto cp = dyn_cast<memref::CopyOp>(bu)) {
+              Value s = peelRoot(cp.getSource());
+              Value d = peelRoot(cp.getTarget());
+              if (isa<BlockArgument>(s) || isa<BlockArgument>(d) ||
+                  cp->getParentOfType<aref::WithOp>().getEngine() == "rvm")
+                hasGemmPayload = true;
+            } else if (isa<linalg::LinalgOp>(bu)) {
+              hasGemmPayload = true;
+            }
+          }
+        }
       }
-      if (tokenDeps > 1)
+      if (!hasGemmPayload)
         return reject();
     }
     return WalkResult::advance();
@@ -100,6 +118,36 @@ StringAttr receipt(ModuleOp module) {
   return StringAttr::get(module.getContext(), llvm::toHex(hash.final(), true));
 }
 
+bool hasMultiUseInputBorrow(func::FuncOp fn) {
+  bool multiUse = false;
+  fn.walk([&](aref::GetEnterOp get) {
+    bool isInputI8 =
+        llvm::any_of(get.getRef().getType().getSlotTypes(), [](MemRefType ty) {
+          return ty.getElementType().isSignlessInteger(8);
+        });
+    if (!isInputI8)
+      return;
+    SmallVector<Value> views(get.getBuffers().begin(), get.getBuffers().end());
+    for (Operation *tokUser : get.getToken().getUsers()) {
+      if (auto bufOp = dyn_cast<aref::BufferOp>(tokUser))
+        llvm::append_range(views, bufOp.getBuffers());
+    }
+    DenseSet<Operation *> matmulUsers;
+    while (!views.empty()) {
+      Value v = views.pop_back_val();
+      for (Operation *u : v.getUsers()) {
+        if (isa<ViewLikeOpInterface>(u))
+          views.push_back(u->getResult(0));
+        else if (isa<linalg::MatmulOp>(u))
+          matmulUsers.insert(u);
+      }
+    }
+    if (matmulUsers.size() > 1)
+      multiUse = true;
+  });
+  return multiUse;
+}
+
 FailureOr<aref::GemmSpec> source(ModuleOp module, StringRef mode,
                                  aref::SimulationResult *simOut = nullptr) {
   if (!llvm::hasSingleElement(*module.getBody()) ||
@@ -119,46 +167,37 @@ FailureOr<aref::GemmSpec> source(ModuleOp module, StringRef mode,
       return failure();
   }
 
-  bool hasExec = false, hasCopy = false, hasChannel = false,
-       multiReader = false;
-  DenseMap<Value, unsigned> getEnterCounts;
+  bool hasExec = false, hasCopy = false, hasChannel = false;
+  bool multiReader = hasMultiUseInputBorrow(fn);
   fn.walk([&](Operation *op) {
-    hasExec |= isa<aref::ExecuteOp>(op);
-    hasCopy |= isa<aref::CopyOp>(op);
-    hasChannel |= isa<aref::CreateOp>(op);
-    if (auto put = dyn_cast<aref::PutEnterOp>(op)) {
-      if (put.getReaders()) {
-        if (auto c = getConstantIntValue(put.getReaders())) {
-          if (*c != 1)
-            multiReader = true;
-        } else {
-          multiReader = true;
-        }
+    if (op->getParentOfType<aref::WithOp>()) {
+      hasExec |= isa<linalg::LinalgOp>(op);
+      hasCopy |= isa<memref::CopyOp>(op);
+    }
+    if (auto create = dyn_cast<aref::CreateOp>(op)) {
+      hasChannel = true;
+      DenseSet<Operation *> consumerStreams;
+      for (Operation *u : create.getRef().getUsers()) {
+        if (isa<aref::GetEnterOp, aref::GetExitOp>(u))
+          if (auto w = u->getParentOfType<aref::WithOp>())
+            consumerStreams.insert(w.getOperation());
       }
-    } else if (auto get = dyn_cast<aref::GetEnterOp>(op)) {
-      if (++getEnterCounts[get.getRef()] > 1) {
-        // Distinguish multiple readers on one generation vs sequential panels:
-        // check if any PutEnterOp on this channel specifies >1 readers.
-      }
+      if (consumerStreams.size() > 1)
+        multiReader = true;
     }
   });
   if (simOut) {
     for (const aref::Node &n : simOut->traceGraph.nodes) {
-      if ((n.kind == "reserve") && n.readers != 1)
+      if (n.kind == "reserve" && n.readers != 1)
         multiReader = true;
     }
   }
-  // Also detect multi-lease readers on the same generation within one tile
-  // (e.g. a hand-written combined AB channel with readers = 2).
+
   if (spec->m && spec->n &&
       (!hasCopy || (spec->k && (!hasExec || !hasChannel))))
     return fn.emitError("BDL planning requires asynchronous GEMM channels");
 
   if (multiReader && mode == "merge-ab-drain") {
-    // Shared B/A across output tiles is handled by physical resident slots,
-    // whereas multiple readers within a single-tile non-reused channel cannot
-    // use merge-ab-drain. Check whether multiple readers exist on a 1-tile
-    // program or single-slot combined channel.
     auto progs = fn.getOps<aref::ProgramOp>();
     bool fromReuse =
         !progs.empty() &&
@@ -440,15 +479,16 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
         module.emitError("order requires a pipeline");
         return signalPassFailure();
       }
-      // In plain --bdl-plan mode without explicit pipeline/mode/depth, respect
-      // single-slot ARef channels (e.g. serial/shared depth=1) as serial.
       if (p.pipeline.empty() && !mode.hasValue() && !depth.hasValue() &&
           !progs.empty()) {
         int64_t maxInputDepth = 0;
         for (auto create :
              (*progs.begin()).getBody().front().getOps<aref::CreateOp>()) {
-          auto role = create->getAttrOfType<StringAttr>("aref.role");
-          if (!role || role.getValue() != "ACC")
+          bool isI8Input = llvm::any_of(
+              create.getRef().getType().getSlotTypes(), [](MemRefType ty) {
+                return ty.getElementType().isSignlessInteger(8);
+              });
+          if (isI8Input)
             maxInputDepth =
                 std::max(maxInputDepth, create.getRef().getType().getDepth());
         }
