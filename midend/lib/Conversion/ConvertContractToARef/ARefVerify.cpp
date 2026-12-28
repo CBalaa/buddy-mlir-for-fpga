@@ -44,6 +44,9 @@ struct ActiveToken {
   BorrowMode mode;
   bool touched = false;
   Value stage;
+  Operation *lastPayload = nullptr;
+  unsigned payloadCount = 0;
+  bool straightLine = true;
 };
 
 class StreamVerifier {
@@ -53,6 +56,7 @@ class StreamVerifier {
   const DenseSet<Value> &loweredProgramBuffers;
 
   DenseMap<Value, ActiveToken> activeTokens;
+  DenseMap<Value, size_t> putArrivals, getArrivals;
   DenseSet<Value> retiredTokens;
   DenseMap<Value, Value> slotBufferToToken;
   DenseSet<Value> knownSlotBuffers;
@@ -129,6 +133,13 @@ class StreamVerifier {
       if (act.mode == BorrowMode::Get && isWrite)
         return op->emitOpError("read region cannot overwrite its ARef tile");
       act.touched = true;
+      // A single MMA can consume several buffers from one token. Count it
+      // once, while keeping distinct DMA copies as separate completions.
+      if (act.lastPayload != op) {
+        act.lastPayload = op;
+        ++act.payloadCount;
+        act.straightLine &= tok.getParentBlock() == op->getBlock();
+      }
       return success();
     }
 
@@ -252,6 +263,30 @@ class StreamVerifier {
                                  ? "return lacks read access in get region"
                                  : "publication lacks write access in put "
                                    "region");
+    // Each stream contributes a fixed arrival count to the ring barrier.
+    // Lowering must not depend on which generation is visited first.
+    auto &counts = expectedMode == BorrowMode::Put ? putArrivals : getArrivals;
+    auto [count, first] = counts.try_emplace(ref, asyncOps.size());
+    if (!first && count->second != asyncOps.size())
+      return op->emitOpError(
+          "inconsistent barrier arrival count for this channel and stream");
+
+    const ActiveToken &active = it->second;
+    if (cast<RefType>(ref.getType()).getBufferTypes().size() > 1 &&
+        active.straightLine &&
+        isa_and_nonnull<PutEnterOp, GetEnterOp>(tok.getDefiningOp())) {
+      if (resource == "copy" && active.payloadCount &&
+          llvm::all_of(asyncOps,
+                       [](Attribute attr) {
+                         return cast<AsyncOpAttr>(attr).getValue() !=
+                                AsyncOpKind::None;
+                       }) &&
+          active.payloadCount != asyncOps.size())
+        return op->emitOpError("bundled DMA requires one completion per copy");
+      if (active.payloadCount == 1 &&
+          isa<linalg::MatmulOp>(active.lastPayload) && asyncOps.size() != 1)
+        return op->emitOpError("a single bundled MMA requires one completion");
+    }
     activeTokens.erase(it);
     retiredTokens.insert(tok);
     return success();
@@ -382,6 +417,7 @@ class StreamVerifier {
         return ifOp.emitOpError("unbalanced ARef enter/exit across scf.if");
       ActiveToken info = tInfo;
       info.touched |= eIt->second.touched;
+      info.straightLine &= eIt->second.straightLine;
       mergedActive[tok] = info;
     }
 

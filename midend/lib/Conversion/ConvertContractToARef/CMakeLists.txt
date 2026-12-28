@@ -1,5 +1,7 @@
 add_mlir_library(ConvertContractToARefPass
   ARefLower.cpp
+  ARefCombine.cpp
+  ARefSoftwarePipeline.cpp
   ConvertContractToARef.cpp
   ARefVerify.cpp
   ARefMachine.cpp

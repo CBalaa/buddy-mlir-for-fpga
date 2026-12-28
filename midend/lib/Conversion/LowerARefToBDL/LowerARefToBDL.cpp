@@ -410,6 +410,11 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
       *this, "wait-placement", llvm::cl::init("original"),
       llvm::cl::desc("Single-panel cross-tile waits: original, early-input, "
                      "late-write or edges")};
+  Option<std::string> swPipeline{
+      *this, "sw-pipeline", llvm::cl::init("off"),
+      llvm::cl::desc(
+          "Overlap the first input panel with C or select the "
+          "previous tile's writeback point: off, early, middle, late")};
   Option<std::string> mode{
       *this, "mode", llvm::cl::init(BDLTargetInfo::mode),
       llvm::cl::desc("serial, double-buffer or merge-ab-drain")};
@@ -541,7 +546,18 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
       module.emitError("unknown wait placement");
       return signalPassFailure();
     }
-    if (std::string error = schedule(p, !resident.hasValue(), placement);
+    SoftwarePipeline sw = SoftwarePipeline::Off;
+    if (swPipeline == "early")
+      sw = SoftwarePipeline::Early;
+    else if (swPipeline == "middle")
+      sw = SoftwarePipeline::Middle;
+    else if (swPipeline == "late")
+      sw = SoftwarePipeline::Late;
+    else if (swPipeline != "off") {
+      module.emitError("expected sw-pipeline=off, early, middle or late");
+      return signalPassFailure();
+    }
+    if (std::string error = schedule(p, !resident.hasValue(), placement, sw);
         !error.empty()) {
       module.emitError("cannot plan BDL GEMM: ") << error;
       return signalPassFailure();

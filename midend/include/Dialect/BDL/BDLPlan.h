@@ -112,8 +112,12 @@ struct Layout {
 std::string verifyPlan(const BDLPlan &plan);
 // Wait placement changes the issue list directly, with no extra IR metadata.
 enum class WaitPlacement { Original, EarlyInput, LateWrite, Edges };
+// Overlap the first input transfers with C, or choose a first-panel MMA
+// at which to submit the previous tile's epilogue in a cross-tile schedule.
+enum class SoftwarePipeline { Off, Early, Middle, Late };
 std::string schedule(BDLPlan &plan, bool autoResident = false,
-                     WaitPlacement placement = WaitPlacement::Original);
+                     WaitPlacement placement = WaitPlacement::Original,
+                     SoftwarePipeline swPipeline = SoftwarePipeline::Off);
 void writePlan(mlir::ModuleOp module, const BDLPlan &plan);
 mlir::FailureOr<BDLPlan> readPlan(mlir::ModuleOp module);
 void emitProgram(mlir::ModuleOp module, const BDLPlan &plan);

@@ -18,6 +18,8 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/DenseMap.h"
@@ -25,6 +27,7 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include <algorithm>
+#include <array>
 #include <map>
 #include <set>
 
@@ -33,6 +36,8 @@ using namespace mlir;
 namespace buddy::aref {
 
 void registerARefLoweringPasses();
+void registerARefCombinePass();
+void registerARefSoftwarePipelinePass();
 
 namespace {
 
@@ -47,6 +52,7 @@ struct SchedulerConfig {
   int64_t depth = 2;
   int64_t window = 4;
   bool reuse = true;
+  bool autoPartition = false;
   Machine machine;
 };
 
@@ -569,27 +575,91 @@ struct SimSlotPlan {
   std::vector<Id> lastReleases;
 };
 
-LogicalResult materializeListScheduledGemm(func::FuncOp fn,
-                                           const ExtractedGemm &gemm,
-                                           const SchedulerConfig &cfg) {
+// Each role on a lane has a single owner across all K panels and all ring
+// generations. Zero/C initialization and every dot on an ACC stay together.
+enum Role { Matrix, Vector, LoadC, LoadA, LoadB, Shared, Store, NumRoles };
+using LaneOwners = std::array<Id, NumRoles>;
+using Partition = std::vector<LaneOwners>;
+
+Role getRole(const TaskDescriptor &td) {
+  if (td.kind == "zero" || td.kind == "matmul")
+    return Matrix;
+  if (td.kind == "relu")
+    return Vector;
+  if (td.kind == "load_c")
+    return LoadC;
+  if (td.kind == "store")
+    return Store;
+  if (td.sharedA || td.sharedB)
+    return Shared;
+  return td.kind == "load_a" ? LoadA : LoadB;
+}
+
+Partition legacyPartition(const Machine &machine, Id numLanes) {
+  auto issuers = [&](const char *resource) {
+    auto it = machine.resources.find(resource);
+    return it == machine.resources.end() ? 1 : it->second.numIssuers;
+  };
+  Id copies = issuers("copy");
+  Partition owners(numLanes);
+  for (Id lane = 0; lane < numLanes; ++lane) {
+    auto &o = owners[lane];
+    o[Matrix] = lane % issuers("matrix");
+    o[Vector] = lane % issuers("vector");
+    o[LoadC] = lane * 3 % copies;
+    o[LoadA] = o[LoadB] = o[Store] = (lane * 3 + 1) % copies;
+    o[Shared] = (lane * 3 + 2) % copies;
+  }
+  return owners;
+}
+
+// Place indivisible groups in critical-path order, balancing the cumulative
+// service demand on each issuer. Ordered maps make equal priorities stable.
+void balancePartition(const Graph &graph, const Machine &machine,
+                      const DenseMap<Id, TaskDescriptor> &tasks,
+                      ArrayRef<TaskPriority> priorities, Partition &owners) {
+  using Group = std::pair<Id, Role>;
+  std::map<std::string, std::map<Group, TaskPriority>> demand;
+  for (const auto &[id, td] : tasks) {
+    auto &group = demand[graph.nodes[id].resource][{td.lane, getRole(td)}];
+    group.rank = std::max(group.rank, priorities[id].rank);
+    group.service += priorities[id].service;
+  }
+  for (const auto &[name, groups] : demand) {
+    Id count = machine.resources.at(name).numIssuers;
+    if (count == 1)
+      continue;
+    std::vector<std::pair<Group, TaskPriority>> order(groups.begin(),
+                                                      groups.end());
+    llvm::stable_sort(order, [](const auto &a, const auto &b) {
+      return std::tie(a.second.rank, a.second.service) >
+             std::tie(b.second.rank, b.second.service);
+    });
+    std::vector<Id> load(count);
+    for (const auto &[key, cost] : order) {
+      auto it = std::min_element(load.begin(), load.end());
+      owners[key.first][key.second] = it - load.begin();
+      *it += cost.service;
+    }
+  }
+}
+
+LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
+                               const SchedulerConfig &cfg,
+                               const Partition &owners,
+                               Partition *alternative) {
   const GemmSpec &spec = gemm.spec;
   MLIRContext *ctx = fn.getContext();
-
   int64_t mt = llvm::divideCeil(spec.m, cfg.tm);
   int64_t nt = llvm::divideCeil(spec.n, cfg.tn);
   int64_t tileCount = mt * nt;
-  if (tileCount * std::max<int64_t>(1, gemm.totalPanels) > 2048)
-    return materializeStructuredLongKGemm(fn, gemm, cfg);
-
   bool nm = cfg.order == "nm";
   int64_t inner = nm ? mt : nt;
   int64_t effDepth = (cfg.pipeline == "serial" || cfg.pipeline == "inter" ||
                       gemm.sharedScratch)
                          ? 1
                          : cfg.depth;
-  int64_t effWindow =
-      (cfg.pipeline == "serial" || cfg.pipeline == "intra") ? 1 : cfg.window;
-  int64_t numLanes = std::min<int64_t>(tileCount, effWindow);
+  int64_t numLanes = owners.size();
 
   SmallVector<PanelSpec> panels;
   for (const PanelSegment &seg : gemm.segments) {
@@ -603,13 +673,8 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
   graph.panelCount = panelCount;
   DenseMap<Id, TaskDescriptor> taskMeta;
 
-  int64_t preNumMatIssuers = cfg.machine.resources.count("matrix")
-                                 ? cfg.machine.resources.at("matrix").numIssuers
-                                 : 1;
-  int64_t preNumCopyIssuers = cfg.machine.resources.count("copy")
-                                  ? cfg.machine.resources.at("copy").numIssuers
-                                  : 1;
-
+  // A shared ring can be reused only by the same producer and exactly
+  // the same set of consumer streams. Reuse this decision during emission.
   struct RingSharedKey {
     bool isA = false;
     int64_t ownerLane = 0;
@@ -621,6 +686,7 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
     }
   };
   struct RingChannelPlan {
+    int64_t sharedIndex = -1;
     int64_t baseSlot = 0;
     int64_t nextStep = 0;
     Id lastRes = -1;
@@ -650,18 +716,22 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
     privBCh[l] = allocBRing();
   }
   std::map<RingSharedKey, RingChannelPlan> sharedRingCh;
+  std::vector<bool> sharedIsA;
+  std::map<Id, Id> groupToSharedCh;
   auto getSharedRing = [&](bool isA, int64_t ownerLane,
                            ArrayRef<int64_t> lanes) -> RingChannelPlan & {
     std::set<int64_t> mSet;
     for (int64_t ln : lanes)
-      mSet.insert(preNumMatIssuers > 1 ? (ln % preNumMatIssuers) : 0);
-    int64_t cIss =
-        preNumCopyIssuers > 1 ? ((ownerLane * 3 + 2) % preNumCopyIssuers) : 0;
+      mSet.insert(owners[ln][Matrix]);
+    int64_t cIss = owners[ownerLane][Shared];
     RingSharedKey key{isA, ownerLane, cIss,
                       std::vector<int64_t>(mSet.begin(), mSet.end())};
     auto it = sharedRingCh.find(key);
-    if (it == sharedRingCh.end())
+    if (it == sharedRingCh.end()) {
       it = sharedRingCh.emplace(key, isA ? allocARing() : allocBRing()).first;
+      it->second.sharedIndex = sharedIsA.size();
+      sharedIsA.push_back(isA);
+    }
     return it->second;
   };
 
@@ -780,6 +850,12 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
     for (const TileInfo &ti : group)
       groupLaneIds.push_back(ti.lane);
 
+    RingChannelPlan *shared = nullptr;
+    if (panelCount && (shareA || shareB)) {
+      shared = &getSharedRing(shareA, group.front().lane, groupLaneIds);
+      groupToSharedCh[curGroupId] = shared->sharedIndex;
+    }
+
     for (int64_t pIdx = 0; pIdx < panelCount; ++pIdx) {
       const PanelSpec &ps = panels[pIdx];
 
@@ -790,7 +866,7 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
 
       if (shareA) {
         const TileInfo &first = group.front();
-        RingChannelPlan &ch = getSharedRing(true, first.lane, groupLaneIds);
+        RingChannelPlan &ch = *shared;
         int64_t sl = ch.baseSlot + ((ch.nextStep++) % effDepth);
         SimSlotPlan &sp = aSlots[sl];
         int64_t gen = sp.nextGen++;
@@ -948,7 +1024,7 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
 
       if (shareB) {
         const TileInfo &first = group.front();
-        RingChannelPlan &ch = getSharedRing(false, first.lane, groupLaneIds);
+        RingChannelPlan &ch = *shared;
         int64_t sl = ch.baseSlot + ((ch.nextStep++) % effDepth);
         SimSlotPlan &sp = bSlots[sl];
         int64_t gen = sp.nextGen++;
@@ -1368,131 +1444,31 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
     base += groupLanes;
   }
 
-  // Run the strict in-order static list scheduler!
   Schedule sched;
-  if (std::string err = scheduleGraphStatic(graph, cfg.machine, sched);
+  std::vector<TaskPriority> priorities;
+  if (std::string err = scheduleGraphStatic(
+          graph, cfg.machine, sched, alternative ? &priorities : nullptr);
       !err.empty())
     return fn.emitError("cannot statically schedule ARef program: ") << err;
 
-  int64_t numMatIssuers = cfg.machine.resources.count("matrix")
-                              ? cfg.machine.resources.at("matrix").numIssuers
-                              : 1;
-  if (numMatIssuers > 1) {
-    std::vector<Id> allMat;
-    for (int64_t iss = 0; iss < numMatIssuers; ++iss) {
-      auto it = sched.streams.find({"matrix", iss});
-      if (it != sched.streams.end()) {
-        llvm::append_range(allMat, it->second);
-        sched.streams.erase(it);
-      }
-    }
-    llvm::sort(allMat, [&](Id a, Id b) {
-      return sched.placements[a].sequence < sched.placements[b].sequence;
-    });
-    for (Id id : allMat) {
-      int64_t targetIss = taskMeta[id].lane % numMatIssuers;
-      sched.streams[{"matrix", targetIss}].push_back(id);
-    }
+  if (alternative) {
+    *alternative = owners;
+    balancePartition(graph, cfg.machine, taskMeta, priorities, *alternative);
   }
 
-  int64_t numVecIssuers = cfg.machine.resources.count("vector")
-                              ? cfg.machine.resources.at("vector").numIssuers
-                              : 1;
-  if (numVecIssuers > 1) {
-    std::vector<Id> allVec;
-    for (int64_t iss = 0; iss < numVecIssuers; ++iss) {
-      auto it = sched.streams.find({"vector", iss});
-      if (it != sched.streams.end()) {
-        llvm::append_range(allVec, it->second);
-        sched.streams.erase(it);
-      }
-    }
-    llvm::sort(allVec, [&](Id a, Id b) {
-      return sched.placements[a].sequence < sched.placements[b].sequence;
-    });
-    for (Id id : allVec) {
-      int64_t targetIss = taskMeta[id].lane % numVecIssuers;
-      sched.streams[{"vector", targetIss}].push_back(id);
-    }
-  }
-
-  int64_t numCopyIssuers = cfg.machine.resources.count("copy")
-                               ? cfg.machine.resources.at("copy").numIssuers
-                               : 1;
-  if (numCopyIssuers > 1) {
-    std::vector<Id> allCopy;
-    for (int64_t iss = 0; iss < numCopyIssuers; ++iss) {
-      auto it = sched.streams.find({"copy", iss});
-      if (it != sched.streams.end()) {
-        llvm::append_range(allCopy, it->second);
-        sched.streams.erase(it);
-      }
-    }
-    llvm::sort(allCopy, [&](Id a, Id b) {
-      return sched.placements[a].sequence < sched.placements[b].sequence;
-    });
-    for (Id id : allCopy) {
-      const TaskDescriptor &td = taskMeta[id];
-      int64_t lane = td.lane;
-      int64_t sub = 1;
-      if (td.kind == "load_c")
-        sub = 0;
-      else if (td.sharedA || td.sharedB)
-        sub = 2;
-      int64_t targetIss = (lane * 3 + sub) % numCopyIssuers;
-      sched.streams[{"copy", targetIss}].push_back(id);
-    }
-  }
-
-  // Group shared A/B transfers by
-  // `(isA, ownerLane, producerCopyIssuer, consumerMatIssuerSet)` so every
-  // consumer stream attached to a shared ARef channel consumes every produced
-  // panel in strict FIFO ring order while preserving per-lane cross-group
-  // overlap.
-  struct SharedSig {
-    bool isA = false;
-    int64_t ownerLane = 0;
-    int64_t copyIss = 0;
-    std::vector<int64_t> matIssuers;
-    bool operator<(const SharedSig &o) const {
-      return std::tie(isA, ownerLane, copyIss, matIssuers) <
-             std::tie(o.isA, o.ownerLane, o.copyIss, o.matIssuers);
-    }
-  };
-  std::map<int64_t, std::set<int64_t>> groupMatIssuers;
-  std::map<int64_t, int64_t> groupCopyIssuer, groupOwnerLane;
-  std::map<int64_t, bool> groupIsSharedA, groupIsSharedB;
-  for (auto &[id, td] : taskMeta) {
-    if (td.kind == "matmul" && (td.sharedA || td.sharedB)) {
-      int64_t mIss = numMatIssuers > 1 ? (td.lane % numMatIssuers) : 0;
-      groupMatIssuers[td.groupId].insert(mIss);
-    }
-    if (td.kind == "load_a" && td.sharedA) {
-      groupIsSharedA[td.groupId] = true;
-      groupOwnerLane[td.groupId] = td.lane;
-      groupCopyIssuer[td.groupId] =
-          numCopyIssuers > 1 ? ((td.lane * 3 + 2) % numCopyIssuers) : 0;
-    }
-    if (td.kind == "load_b" && td.sharedB) {
-      groupIsSharedB[td.groupId] = true;
-      groupOwnerLane[td.groupId] = td.lane;
-      groupCopyIssuer[td.groupId] =
-          numCopyIssuers > 1 ? ((td.lane * 3 + 2) % numCopyIssuers) : 0;
-    }
-  }
-
-  std::map<SharedSig, int64_t> sharedSigToIdx;
-  std::vector<SharedSig> sharedChannelSigs;
-  std::map<int64_t, int64_t> groupToSharedCh;
-  for (const auto &[gid, mSet] : groupMatIssuers) {
-    bool isA = groupIsSharedA[gid];
-    SharedSig sig{isA, groupOwnerLane[gid], groupCopyIssuer[gid],
-                  std::vector<int64_t>(mSet.begin(), mSet.end())};
-    auto [it, inserted] = sharedSigToIdx.emplace(
-        sig, static_cast<int64_t>(sharedChannelSigs.size()));
-    if (inserted)
-      sharedChannelSigs.push_back(sig);
-    groupToSharedCh[gid] = it->second;
+  // Keep the scheduler's issue order within each final stream, but pin
+  // complete channels and accumulator chains to their selected owners.
+  SmallVector<Id> ordered;
+  for (const auto &[id, td] : taskMeta)
+    ordered.push_back(id);
+  llvm::sort(ordered, [&](Id a, Id b) {
+    return sched.placements[a].sequence < sched.placements[b].sequence;
+  });
+  sched.streams.clear();
+  for (Id id : ordered) {
+    const auto &td = taskMeta.at(id);
+    Id issuer = owners[td.lane][getRole(td)];
+    sched.streams[{graph.nodes[id].resource, issuer}].push_back(id);
   }
 
   // Count which lanes actually perform private A / private B loads.
@@ -1560,9 +1536,9 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
                                         b.getI32Type(), "D");
   }
 
-  SmallVector<Value> chShared(sharedChannelSigs.size());
-  for (size_t i = 0; i < sharedChannelSigs.size(); ++i) {
-    if (sharedChannelSigs[i].isA)
+  SmallVector<Value> chShared(sharedIsA.size());
+  for (size_t i = 0; i < sharedIsA.size(); ++i) {
+    if (sharedIsA[i])
       chShared[i] = createMultiBufferChannel(b, loc, effDepth, maxRows, maxK,
                                              b.getI8Type(), "A");
     else
@@ -1794,7 +1770,7 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
     std::map<int64_t, SmallVector<TaskDescriptor>> matByIss;
     for (Id id : loadCIds) {
       const TaskDescriptor &td = taskMeta.at(id);
-      int64_t mIss = numMatIssuers > 1 ? (td.lane % numMatIssuers) : 0;
+      int64_t mIss = owners[td.lane][Matrix];
       matByIss[mIss].push_back(td);
     }
     for (const auto &[mIss, tds] : matByIss) {
@@ -1822,6 +1798,50 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
   return success();
 }
 
+LogicalResult materializeListScheduledGemm(func::FuncOp fn,
+                                           const ExtractedGemm &gemm,
+                                           const SchedulerConfig &cfg) {
+  int64_t mt = llvm::divideCeil(gemm.spec.m, cfg.tm);
+  int64_t nt = llvm::divideCeil(gemm.spec.n, cfg.tn);
+  int64_t tileCount = mt * nt;
+  if (tileCount * std::max<int64_t>(1, gemm.totalPanels) > 2048)
+    return materializeStructuredLongKGemm(fn, gemm, cfg);
+
+  int64_t effWindow =
+      (cfg.pipeline == "serial" || cfg.pipeline == "intra") ? 1 : cfg.window;
+  Partition legacy =
+      legacyPartition(cfg.machine, std::min(tileCount, effWindow));
+  bool explore = cfg.autoPartition && cfg.pipeline != "serial" &&
+                 llvm::any_of(cfg.machine.resources, [](const auto &entry) {
+                   return entry.second.numIssuers > 1;
+                 });
+  Partition alternative;
+  if (failed(emitListSchedule(fn, gemm, cfg, legacy,
+                              explore ? &alternative : nullptr)))
+    return failure();
+  if (!explore || legacy == alternative)
+    return success();
+
+  // Ownership can change which broadcasts share a ring. Rebuild the graph
+  // and compare the *emitted* streams, including blocking at channel gates.
+  // Suppress diagnostics only for a discarded speculative variant.
+  OwningOpRef<func::FuncOp> candidate(fn.clone());
+  SimulationResult trial;
+  {
+    ScopedDiagnosticHandler ignore(fn.getContext(), [](Diagnostic &) {});
+    if (failed(emitListSchedule(*candidate, gemm, cfg, alternative, nullptr)) ||
+        failed(mlir::verify(*candidate)) || failed(verifyARef(*candidate)) ||
+        failed(simulateARefProgram(*candidate, trial)))
+      return success();
+  }
+  SimulationResult baseline;
+  if (failed(simulateARefProgram(fn, baseline)))
+    return failure();
+  if (trial.schedule.makespan < baseline.schedule.makespan)
+    fn.getBody().takeBody(candidate->getBody());
+  return success();
+}
+
 struct ConvertPass : PassWrapper<ConvertPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ConvertPass)
   ConvertPass() = default;
@@ -1831,6 +1851,9 @@ struct ConvertPass : PassWrapper<ConvertPass, OperationPass<ModuleOp>> {
                                llvm::cl::desc("serial, intra, inter or both")};
   Option<std::string> order{*this, "order", llvm::cl::init("nm"),
                             llvm::cl::desc("nm, mn or auto traversal")};
+  Option<std::string> partition{
+      *this, "partition", llvm::cl::init("legacy"),
+      llvm::cl::desc("legacy or auto issuer partition")};
   Option<std::string> machineFile{*this, "machine",
                                   llvm::cl::desc("Abstract machine JSON file")};
   Option<int64_t> tm{*this, "tile-m", llvm::cl::init(32)};
@@ -1866,6 +1889,10 @@ struct ConvertPass : PassWrapper<ConvertPass, OperationPass<ModuleOp>> {
       module.emitError("expected nm, mn or auto traversal");
       return signalPassFailure();
     }
+    if (partition != "legacy" && partition != "auto") {
+      module.emitError("expected legacy or auto issuer partition");
+      return signalPassFailure();
+    }
     if (tm <= 0 || tn <= 0 || tm > INT64_MAX / 4 / tn || depth <= 0 ||
         window <= 0) {
       module.emitError("invalid ARef tile size, depth or window");
@@ -1881,6 +1908,7 @@ struct ConvertPass : PassWrapper<ConvertPass, OperationPass<ModuleOp>> {
     cfg.depth = depth;
     cfg.window = window;
     cfg.reuse = reuse;
+    cfg.autoPartition = partition == "auto";
     cfg.machine = defaultMachine();
 
     if (!machineFile.getValue().empty()) {
@@ -2118,6 +2146,8 @@ void registerARefPasses() {
   PassRegistration<ConvertPass>();
   PassRegistration<VerifyPass>();
   registerARefLoweringPasses();
+  registerARefCombinePass();
+  registerARefSoftwarePipelinePass();
   registerARefSimulatorPasses();
 }
 

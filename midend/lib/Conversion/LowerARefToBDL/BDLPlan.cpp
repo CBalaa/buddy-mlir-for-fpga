@@ -364,7 +364,7 @@ struct Scheduler {
     });
   }
 
-  void run() {
+  void run(SoftwarePipeline swPipeline) {
     p.program.clear();
     if (!p.m || !p.n)
       return;
@@ -373,12 +373,20 @@ struct Scheduler {
     if (p.inter())
       return crossTile();
     add("rvm.config");
+    // E0 and descriptors A/B are independent of E1 and descriptor C.
+    // Submit the first panel while C is in flight. Both consumers still
+    // wait for their own complete handshake before loading from SPM.
+    int64_t panels = l.panels();
+    bool overlapSeed =
+        swPipeline != SoftwarePipeline::Off && p.depth > 1 && panels != 0;
     seed();
+    if (overlapSeed)
+      prefetch(0);
     wait(SeedReady);
     accumulators(C);
-    int64_t panels = l.panels();
     if (panels) {
-      prefetch(0);
+      if (!overlapSeed)
+        prefetch(0);
       // The steady state has a two-panel period for both depths. Keep
       // panel 0 resident in slot 0 on entry, and panel 2 there on exit.
       int64_t pairs = (panels - 1) / 2;
@@ -401,7 +409,8 @@ struct Scheduler {
 } // namespace
 
 std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
-                                 WaitPlacement placement) {
+                                 WaitPlacement placement,
+                                 SoftwarePipeline swPipeline) {
   if (plan.eventConsumer != "rvm" && plan.eventConsumer != "rvv")
     return "unknown event consumer";
   if (!plan.pipeline.empty() && plan.pipeline != "serial" &&
@@ -437,6 +446,8 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
     return max;
   };
   if (plan.independent()) {
+    if (swPipeline != SoftwarePipeline::Off)
+      return "sw-pipeline conflicts with independent transfer positions";
     if (!plan.deferDrain || placement != WaitPlacement::Original ||
         !plan.inter() || plan.mode != "double-buffer" || plan.depth != 2)
       return "independent transfers require a deferred cross-tile "
@@ -471,9 +482,25 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
     // the end of this panel even if its ideal placement was later.
     int64_t panelMMAs = (plan.tm / Target::mmaM) * (plan.tn / Target::mmaN) *
                         (plan.tk / Target::mmaK);
-    plan.retireAt = plan.inter() && plan.k
-                        ? std::clamp<int64_t>(retireAt, 1, panelMMAs)
-                        : 1;
+    plan.retireAt = 1;
+    // Recompute the issue point on each physical candidate. The previous
+    // D slot is independent of the current Acc. Its E3 acknowledgement
+    // stays at the original boundary even when submission moves earlier.
+    if (plan.inter() && plan.k) {
+      switch (swPipeline) {
+      case SoftwarePipeline::Off:
+        plan.retireAt = std::clamp<int64_t>(retireAt, 1, panelMMAs);
+        break;
+      case SoftwarePipeline::Early:
+        break;
+      case SoftwarePipeline::Middle:
+        plan.retireAt = (panelMMAs + 1) / 2;
+        break;
+      case SoftwarePipeline::Late:
+        plan.retireAt = panelMMAs;
+        break;
+      }
+    }
     plan.mode = plan.pipeline == "serial" ? "serial" : requestedMode;
     plan.depth = plan.pipeline == "serial" ? 1 : requestedDepth;
     // Register pressure and padding may force a smaller physical M tile.
@@ -491,7 +518,7 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
     if (placement != WaitPlacement::Original &&
         (!plan.inter() || Layout(plan).panels() != 1))
       return "wait placement requires a single-panel cross-tile pipeline";
-    Scheduler(plan, placement).run();
+    Scheduler(plan, placement).run(swPipeline);
     error = verifyPlan(plan);
     if (error.empty() || plan.independent())
       return error;

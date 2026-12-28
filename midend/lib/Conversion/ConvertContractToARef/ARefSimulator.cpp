@@ -322,7 +322,7 @@ class ProgramSimulator {
   int64_t logicalTm = 32, logicalTn = 32;
   int64_t fullM = 0, fullN = 0, fullK = 0;
   bool looksLikeGemm = false;
-  std::map<std::tuple<std::string, int64_t, int64_t>, int64_t> inferredPanels;
+  DenseMap<int64_t, int64_t> panelByK;
   bool argsDisjoint = false;
 
   struct UnmanagedAccess {
@@ -1829,8 +1829,16 @@ private:
         n.rows = std::min(logicalTm, fullM - n.m * logicalTm);
       if (n.n >= 0 && n.cols == 0 && fullN > 0)
         n.cols = std::min(logicalTn, fullN - n.n * logicalTn);
-      if ((n.kind == "load_a" || n.kind == "load_b") && n.panel < 0)
-        n.panel = inferredPanels[{n.kind, n.m, n.n}]++;
+      if (n.kind == "load_a" || n.kind == "load_b") {
+        // Structured GEMM visits the same ordered K slices for every tile.
+        // A load lacks the N coordinate and B lacks M, so counting loads
+        // across tiles overcounts panels. Reuse the ordinal of each logical
+        // K offset, including when the last panel is narrower.
+        if (n.panel < 0)
+          n.panel = panelByK.try_emplace(n.k, panelByK.size()).first->second;
+        else
+          panelByK[n.k] = n.panel;
+      }
     }
 
     // Bind active ARef regions and intra-stream memory scoreboard dependencies.

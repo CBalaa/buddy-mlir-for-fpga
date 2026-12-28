@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[3]
 MODES = ("serial", "double-buffer", "merge-ab-drain")
 PIPELINES = ("serial", "intra", "inter", "both")
 OPTIONAL_OUTPUTS = {
+    "sw_pipeline_candidates.json",
     "ideal_schedule.json",
     "ideal_metrics.json",
     "physical_schedule.json",
@@ -188,6 +189,9 @@ class Pipeline:
         window=4,
         reuse=True,
         machine=None,
+        partition="legacy",
+        combine=False,
+        sw_pipeline=False,
     ):
         options = {
             "pipeline": pipeline,
@@ -199,24 +203,62 @@ class Pipeline:
             "window": window,
             "reuse": reuse,
         }
+        if partition != "legacy":
+            options["partition"] = partition
         flag = options_string(options, "convert-contract-to-aref")
         if machine is not None:
             # Keep case-sensitive paths out of options_string's enum folding.
             flag += f' machine="{machine}"'
+        transforms = []
+        if sw_pipeline:
+            transforms.append("--aref-sw-pipeline")
+        if combine:
+            transforms.append("--aref-combine")
         return self.run(
             "kernel.contract.mlir",
             "kernel.aref.mlir",
             flag,
+            *transforms,
             "--aref-verify",
             "--aref-print-schedule",
             report=True,
         )
 
-    def lower(self, options, scheduled=False):
+    def lower(self, options, scheduled=False, sw_pipeline="off", machine=None):
+        plan_pass = "bdl-map" if scheduled else "bdl-plan"
+        if sw_pipeline == "auto":
+            candidates = []
+            for mode in ("off", "early", "middle", "late"):
+                candidate = self.run(
+                    "kernel.aref.mlir",
+                    os.devnull,
+                    options_string({**options, "sw_pipeline": mode}, plan_pass),
+                    "--bdl-plan-verify",
+                    "--bdl-print-plan",
+                    report=True,
+                )
+                cycles = physical_machine.simulate(candidate, machine)[
+                    "metrics"
+                ]["cycles"]
+                candidates.append({"mode": mode, "estimated_cycles": cycles})
+            sw_pipeline = min(
+                candidates, key=lambda row: row["estimated_cycles"]
+            )["mode"]
+            write_json(
+                self.out / "sw_pipeline_candidates.json",
+                {
+                    "offline_estimate": True,
+                    "board_run": False,
+                    "selected": sw_pipeline,
+                    "candidates": candidates,
+                },
+            )
+        if sw_pipeline != "off":
+            options["sw_pipeline"] = sw_pipeline
         before = self.run(
             "kernel.aref.mlir",
             "kernel.planned.mlir",
-            options_string(options, "bdl-map" if scheduled else "bdl-plan"),
+            options_string(options, plan_pass),
             "--bdl-plan-verify",
             "--bdl-print-plan",
             report=True,
@@ -456,6 +498,28 @@ def parse_args():
     )
     parser.add_argument("--ideal-machine", type=Path, help="ARef resource JSON")
     parser.add_argument(
+        "--partition",
+        choices=("legacy", "auto"),
+        default="legacy",
+        help="assign logical issuer streams with legacy placement or verified search",
+    )
+    parser.add_argument(
+        "--aref-combine",
+        action="store_true",
+        help="combine compatible private A/B synchronization channels",
+    )
+    parser.add_argument(
+        "--aref-sw-pipeline",
+        action="store_true",
+        help="overlap supported structured ARef output-tile loops",
+    )
+    parser.add_argument(
+        "--sw-pipeline",
+        choices=("off", "early", "middle", "late", "auto"),
+        default="off",
+        help="select physical input and writeback overlap",
+    )
+    parser.add_argument(
         "--physical-machine", type=Path, help="offline BDL timing JSON"
     )
     parser.add_argument(
@@ -563,6 +627,26 @@ def parse_args():
         parser.error("--check-bin requires --reference")
     if min(args.queue_limits) < 0:
         parser.error("queue limits must be nonnegative")
+    if args.sw_pipeline != "off" and any(
+        getattr(args, key) is not None
+        for key in (
+            "drain_at",
+            "prefetch_at",
+            "writeback_at",
+            "writeback_wait_at",
+            "input_stages",
+            "acc_groups",
+            "interleave_cd",
+            "input_events",
+            "pin_first_a",
+            "direct_cd",
+            "last_use",
+            "acc_handoff",
+        )
+    ):
+        parser.error(
+            "--sw-pipeline conflicts with independent transfer positions"
+        )
     for key in (
         "logical_tile_m",
         "logical_tile_n",
@@ -610,7 +694,12 @@ def compile_kernel(args):
     # Publish only after all selected numerical and machine-code checks pass.
     with tempfile.TemporaryDirectory(prefix=".bdl-", dir=out.parent) as tmp:
         pipeline = Pipeline(tmp, args.build, args.llvm)
-        want_schedule = args.timing or any(
+        want_schedule = (
+            args.timing
+            or args.partition != "legacy"
+            or args.aref_combine
+            or args.aref_sw_pipeline
+        ) or any(
             value is not None
             for value in (
                 args.pipeline,
@@ -638,8 +727,16 @@ def compile_kernel(args):
                 args.tile_window or 4,
                 args.reuse is not False,
                 args.ideal_machine,
+                args.partition,
+                args.aref_combine,
+                args.aref_sw_pipeline,
             )
-        plan = pipeline.lower(options, scheduled=ideal is not None)
+        plan = pipeline.lower(
+            options,
+            scheduled=ideal is not None,
+            sw_pipeline=args.sw_pipeline,
+            machine=args.physical_machine_v2,
+        )
         if args.reference or args.check_c:
             # The board self-test also needs the original tensors, guards
             # and alignment gaps. Reject over-budget images before allocating
@@ -693,6 +790,10 @@ def compile_kernel(args):
         result["options"] = {
             **options,
             "panel_k": args.panel_k,
+            "partition": args.partition,
+            "aref_combine": args.aref_combine,
+            "aref_sw_pipeline": args.aref_sw_pipeline,
+            "sw_pipeline_requested": args.sw_pipeline,
         }
         result["plan"] = {k: v for k, v in plan.items() if k != "program"}
         result["artifacts"] = {

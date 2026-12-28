@@ -926,13 +926,21 @@ std::string simulateOrderedStreams(
 }
 
 std::string scheduleGraphStatic(const Graph &graph, const Machine &machine,
-                                Schedule &schedule) {
+                                Schedule &schedule,
+                                std::vector<TaskPriority> *priorities) {
   Dependencies dag;
   if (std::string err = dag.analyze(graph, machine); !err.empty())
     return err;
   StaticListScheduler listSched(graph, machine, dag);
   if (std::string err = listSched.build(); !err.empty())
     return err;
+  if (priorities) {
+    priorities->resize(graph.nodes.size());
+    for (size_t i = 0; i < graph.nodes.size(); ++i) {
+      Cost c = dag.costs[i];
+      (*priorities)[i] = {dag.rank[i], std::min(c.interval, c.latency)};
+    }
+  }
   return OrderedReplay(graph, machine, dag, schedule).run(listSched.streams);
 }
 

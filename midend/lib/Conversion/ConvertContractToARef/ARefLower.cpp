@@ -545,7 +545,13 @@ LogicalResult assignARefStagePhase(func::FuncOp function) {
 }
 
 LogicalResult lowerARefToBarriers(func::FuncOp function) {
-  if (failed(assignARefStagePhase(function)))
+  if (function.getOps<ProgramOp>().empty())
+    return success();
+
+  // Check the per-stream arrival counts before selecting one exit per
+  // stream. Once the token users are erased this invariant is no longer
+  // available to --aref-verify.
+  if (failed(verifyARef(function)) || failed(assignARefStagePhase(function)))
     return failure();
 
   for (ProgramOp program : function.getOps<ProgramOp>()) {

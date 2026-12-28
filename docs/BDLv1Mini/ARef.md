@@ -2,6 +2,8 @@
 
 Kernel Contract v1 描述由同步程序恢复的任务和内容版本。`--convert-contract-to-aref` 在静态列表调度后，直接输出内嵌[严格顺序抽象机器](ARefMachine.md)的 `aref.program machine(...)`，并按硬件发射口显式分流为 `aref.with @dma`、`aref.with @rvm` 和 `aref.with @rvv`。跨流同步对标上游 Triton `NVWS`（Blackwell `SM100` `nvws.aref` + `TMEM` 累加器模型），由显式多缓冲存储上的 `aref.create`、`put.enter`/`put.exit`、`get.enter`/`get.exit`、`aref.buffer` 及硬件完成属性 `#aref.async_op<...>` 承载；既可经 `--aref-assign-stage-phase` 与 `--aref-lower` 降级为奇偶相位环形屏障（`!aref.barrier<S>`），也可由 [BDL 映射](Wavefront.md)折叠到共享 E6 发射口、物理槽位和 Event 握手。
 
+可选的通道合并、issuer 分配和循环流水化见 [ARef 优化与验证](ARefOptimizations.md)。
+
 ## 查看中间表示
 
 在仓库根目录执行以下命令。样例的 K 循环有三次迭代，足以观察双缓冲第一次覆写前后的跨流依赖、无 `aref.wait` 的原生算子流以及向环形屏障的降级结果。

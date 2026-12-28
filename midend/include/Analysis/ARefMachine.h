@@ -104,11 +104,19 @@ struct Schedule {
   std::map<std::string, int64_t> stalls;
 };
 
+// Optional per-node input to channel-aware partitioning. Rank is the longest
+// remaining dependency path. Service is the demand used by throughputBound.
+struct TaskPriority {
+  int64_t rank = 0, service = 0;
+};
+
 // Deterministic resource-constrained static list scheduler for strict in-order
 // issuers. Assigns hardware tasks to (resource, issuer) streams to minimize
 // head-of-line blocking before materializing ARef IR.
-std::string scheduleGraphStatic(const Graph &graph, const Machine &machine,
-                                Schedule &schedule);
+std::string
+scheduleGraphStatic(const Graph &graph, const Machine &machine,
+                    Schedule &schedule,
+                    std::vector<TaskPriority> *priorities = nullptr);
 
 // Replay an already-ordered multi-issuer stream assignment on the strict
 // in-order machine without reordering any issuer's task list.
