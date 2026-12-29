@@ -213,6 +213,59 @@ for old, bad in (
     else:
         raise AssertionError(f"accepted invalid RVV event {bad}")
 
+# A successor E0 wait uses its destination row. At the stripe boundary
+# both K256 B subtiles must be fetched again. A final E7 arrival must query
+# its own event even if an earlier wait already returned a master ID.
+PANEL = dict(
+    CROSS,
+    m=64,
+    n=128,
+    k=1024,
+    tm=32,
+    tn=64,
+    tk=256,
+    order="nm",
+    mode="double-buffer",
+    panel_pipeline="overlap",
+    event_consumer="rvv",
+    nk=True,
+    init=True,
+    inplace=False,
+    relu=False,
+    resources={"spm": []},
+    program=[
+        {"op": "tile.begin", "delta": 1},
+        {"op": "event.wait", "id": 0, "first": True, "count": 4},
+        {"op": "tile.end"},
+        {"op": "tile.begin", "delta": 2},
+        {"op": "rvv.arrive", "id": 7},
+        {"op": "tile.end"},
+    ],
+)
+SUCCESSORS = """
+ 1000: 4509 li a0,2
+ 1002: 4591 li a1,4
+ 1004: 0805200b .insn
+ 1008: 0805a00b .insn
+ 100c: 0805200b .insn
+ 1010: 0070200b .insn
+ 1014: 0470200b .insn
+ 1018: 8082 ret
+"""
+assert verify_trace(SUCCESSORS, PANEL) == 5
+for old, bad in (
+    ("4509 li a0,2", "450d li a0,3"),  # only one resident B subtracted
+    ("0805a00b", "0805200b"),  # stale B at the start of the next stripe
+    ("0070200b", "0060200b"),  # wrong query
+    ("0470200b", "0460200b"),  # wrong arrival
+):
+    try:
+        verify_trace(SUCCESSORS.replace(old, bad), PANEL)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"accepted invalid panel issue {bad}")
+
 # The delayed E3 guard can compile to a range comparison. Include a negative
 # signed operand to distinguish unsigned branches when replaying the ELF.
 for op, word, taken in (

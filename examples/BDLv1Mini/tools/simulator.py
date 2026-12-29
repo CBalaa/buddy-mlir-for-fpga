@@ -131,11 +131,15 @@ class Machine:
         # or hand the memory to another engine.
         self.pending_dma = {}
         self.pending_matrix = []
+        self.returned_matrix = 0
+        self.matrix_prefixes = {}
+        self.pending_vector = set()
         self.drain_point = None
         # Pending accesses and live generations are distinct. An idle slot
         # may still hold the wrong panel of a different output tile.
         self.slots = {}
         self.outputs = {}
+        self.products = {}
         self.activated = set()
         self.handshake = None
         self.dma = deque()
@@ -206,9 +210,18 @@ class Machine:
             "invalid DMA descriptor",
         )
         require(self.events.get(eid) == "bound", "DMA without a bound event")
-        require(desc not in self.pending_dma, "DMA descriptor reused in flight")
-        require(eid == self.stream.dma_event(desc), "wrong DMA event")
-        if self.stream.independent:
+        key = desc, panel
+        for (operand, part), (owner, _) in self.pending_dma.items():
+            if operand == desc:
+                require(
+                    self.stream.overlap
+                    and desc < 2
+                    and owner == eid
+                    and part != panel,
+                    "DMA descriptor reused in flight",
+                )
+        require(eid == self.stream.dma_event(desc, panel), "wrong DMA event")
+        if self.stream.independent or self.stream.overlap:
             require(self.event_tiles[eid] == (m, n), "wrong DMA event tile")
         if self.stream.needs_drain(desc):
             require(self.drain_point is None, "DMA before E2 acknowledgement")
@@ -222,13 +235,18 @@ class Machine:
         )
         tile = self.ddr[desc][coord]
         span = self.span(insn, tile.nbytes)
+        if self.stream.overlap:
+            require(
+                insn["addr"] == self.stream.slots.get((insn["role"], panel)),
+                "DMA uses wrong panel slot",
+            )
         require(tile.nbytes % 16 == 0, "short DMA transaction")
         for other in self.pending_matrix:
             require(
                 self.disjoint(span, other),
                 "DMA conflicts with a pending matrix read or write",
             )
-        for other in self.vector:
+        for other in self.pending_vector:
             require(self.disjoint(span, other), "DMA before RVV completion")
         for _, other in self.pending_dma.values():
             require(self.disjoint(span, other), "overlapping DMA in flight")
@@ -243,7 +261,7 @@ class Machine:
             self.slots[span].acquire()
         else:
             self.reserve(span, insn["role"], coord)
-        self.pending_dma[desc] = (eid, span)
+        self.pending_dma[key] = (eid, span)
         self.submit(self.dma, (insn, coord, tile, span), self.complete_dma)
 
     def complete_dma(self, entry):
@@ -277,7 +295,7 @@ class Machine:
     def matrix(self, insn, m, n):
         require(self.configured, "matrix issue before rvm.config")
         tile = self.stream.ordinal(m, n)
-        if self.stream.independent:
+        if self.stream.independent or self.stream.overlap:
             self.stream.check_registers(
                 self.acc_tiles, self.operand_tiles, insn, tile
             )
@@ -293,7 +311,7 @@ class Machine:
                     self.disjoint(span, other),
                     "matrix access before DMA completion",
                 )
-            for other in self.vector:
+            for other in self.pending_vector:
                 require(
                     self.disjoint(span, other),
                     "matrix issue while RVV stores are pending",
@@ -310,17 +328,18 @@ class Machine:
                 row, col = divmod(reg - base_reg, self.plan["tn"] // 16)
                 base = span[0] - 64 * (row * self.plan["tn"] + col)
                 block = (base, base + self.stream.cd_bytes)
-                if (m, n) not in self.outputs:
-                    # D becomes visible after the final store and any
-                    # in-place activation have retired.
+                outputs = self.products if self.stream.overlap else self.outputs
+                if (m, n) not in outputs:
+                    # Publish the complete matrix tile. In the overlap
+                    # path this is the product consumed by RVV.
                     self.reserve(
                         block,
-                        "D",
+                        "P" if self.stream.overlap else "D",
                         (m, n),
                         self.stream.acc_count + self.plan["relu"],
                     )
-                    self.outputs[m, n] = (base, set())
-                start, regs = self.outputs[m, n]
+                    outputs[m, n] = (base, set())
+                start, regs = outputs[m, n]
                 require(
                     start == base and reg not in regs,
                     "incorrect output microtile",
@@ -329,9 +348,12 @@ class Machine:
                 generation = self.slots[block]
             else:
                 role = insn["role"]
+                panel = self.panel
+                if self.stream.overlap:
+                    panel = self.stream.panel_at(insn)
                 expected = {
-                    "A": (m, self.panel),
-                    "B": (n, self.panel),
+                    "A": (m, panel),
+                    "B": (n, panel),
                     "C": (m, n),
                 }.get(role)
                 generation = next(
@@ -357,10 +379,13 @@ class Machine:
     def complete_matrix(self, entry):
         insn, span, generation = entry
         op, reg = insn["op"], insn["reg"]
-        if op == "rvm.mma":
+        if op == "rvm.arrive":
+            self.arrive(insn["id"])
+            return
+        if op in ("rvm.mma", "rvm.mul"):
             lhs, rhs = insn["lhs"], insn["rhs"]
             require(
-                reg in self.acc
+                (op == "rvm.mul" or reg in self.acc)
                 and lhs in self.matrices
                 and rhs in self.matrices,
                 "MMA reads an uninitialized register",
@@ -370,7 +395,10 @@ class Machine:
             require(role_a == "A" and role_b == "B", "wrong A/B load role")
             # One hardware operation only. Inputs are 16x32 signed tiles.
             # Addition in the int32 array implements SAT=0 modular arithmetic.
-            self.acc[reg] += a @ b.T
+            if op == "rvm.mul":
+                self.acc[reg] = a @ b.T
+            else:
+                self.acc[reg] += a @ b.T
             self.counts["mma"] += 1
             return
 
@@ -406,6 +434,72 @@ class Machine:
         else:
             raise ValueError(f"unsupported matrix instruction {op}")
 
+    def add_rows(self, insn, m, n):
+        """Read four product and C rows, retaining D ownership through E7."""
+        require(self.stream.overlap and insn["count"] == 256, "bad RVV add")
+        coord = (m, n)
+        size = self.stream.cd_bytes
+        length = insn["count"] * 4
+        offset = insn["addr"] - self.stream.slots["D", 0]
+        require(
+            0 <= offset < size and offset % length == 0,
+            "invalid RVV row offset",
+        )
+        spans = []
+        for role, key in (("P", "lhs"), ("C", "rhs"), ("D", "addr")):
+            addr = self.stream.slots[role, 0]
+            require(insn[key] == addr + offset, "wrong RVV row address")
+            block = self.span({"addr": addr}, size)
+            require(
+                all(self.disjoint(block, s) for s in self.pending_matrix)
+                and all(
+                    self.disjoint(block, s)
+                    for _, s in self.pending_dma.values()
+                ),
+                "RVV before producer completion",
+            )
+            if role == "D":
+                if coord not in self.outputs:
+                    self.reserve(block, role, coord, size // length)
+                    self.outputs[coord] = block[0], set()
+                _, rows = self.outputs[coord]
+                require(offset not in rows, "duplicate RVV row group")
+                rows.add(offset)
+            generation = self.slots.get(block)
+            require(
+                generation
+                and generation.role == role
+                and generation.coord == coord,
+                "wrong RVV buffer generation",
+            )
+            if role != "D":
+                generation.acquire()
+            self.pending_vector.add(block)
+            spans.append((block[0] + offset, generation))
+        if len(self.outputs[coord][1]) == size // length:
+            del self.products[coord]
+        self.submit(self.vector, spans, self.complete_add)
+
+    def complete_add(self, spans):
+        (lhs, product), (rhs, seed), (dst, output) = spans
+        for src in (lhs, rhs):
+            require(
+                self.initialized[src : src + 1024].all(),
+                "RVV reading unwritten SPM",
+            )
+        # Non-saturating vector addition preserves the low 32 bits.
+        data = self.spm.view(np.uint32)
+        np.add(
+            data[lhs // 4 : lhs // 4 + 256],
+            data[rhs // 4 : rhs // 4 + 256],
+            out=data[dst // 4 : dst // 4 + 256],
+        )
+        self.initialized[dst : dst + 1024] = True
+        self.counts["rvv_vectors"] += 4
+        product.release()
+        seed.release()
+        output.publish()
+
     def complete_vector(self, span):
         start, end = span
         require(self.initialized[start:end].all(), "RVV reading unwritten SPM")
@@ -419,7 +513,9 @@ class Machine:
     def event(self, op, eid, count, tile):
         require(0 <= eid < 64, "invalid event number")
         state = self.events.get(eid)
-        if self.stream.independent and state is not None:
+        if (
+            self.stream.independent or self.stream.overlap
+        ) and state is not None:
             require(self.event_tiles[eid] == tile, "wrong event tile")
         if op == "event.bind":
             require(state is None, "event rebound before unbind")
@@ -428,14 +524,19 @@ class Machine:
         elif op == "event.wait":
             require(state == "bound" and 0 < count <= 65535, "invalid wait")
             # Only m.wfe drains preceding matrix issues. v.wfe waits on
-            # arrivals independently of the RVM queue. In either case the
-            # producer must have been submitted before the wait, and E2's
-            # producer remains an ordered rvm.arrive.
+            # arrivals independently of the RVM queue. A matrix producer
+            # can retire through its own marker without draining later work.
             if self.event_consumer == "rvm":
                 self.drain(self.rvm, self.complete_matrix)
             while self.arrivals[eid] < count:
-                require(self.dma, "deadlock waiting for an unissued producer")
-                self.complete_dma(self.dma.popleft())
+                if eid in self.matrix_prefixes:
+                    require(self.rvm, "deadlock waiting for matrix prefix")
+                    self.complete_matrix(self.rvm.popleft())
+                else:
+                    require(
+                        self.dma, "deadlock waiting for an unissued producer"
+                    )
+                    self.complete_dma(self.dma.popleft())
             require(
                 self.arrivals[eid] == count
                 and all(i["id"] != eid for i, *_ in self.dma),
@@ -455,24 +556,33 @@ class Machine:
                 # v.inquire writes a scalar register. Its dependent shift
                 # and unbind establish observation of the preceding clear.
                 self.counts["rvv_inquires"] += 1
-            if eid == 0:
+            if eid == 0 and not self.stream.overlap:
                 self.panel += 1
             self.events[eid] = "acknowledged"
             self.handshake = ("event.unbind", eid)
             self.pending_dma = {
-                desc: entry
-                for desc, entry in self.pending_dma.items()
+                key: entry
+                for key, entry in self.pending_dma.items()
                 if entry[0] != eid
             }
-            # Only the opt-in merged schedule uses the input wait as
-            # proof that previous RVM readers have finished with a slot.
-            if eid == 2:
+            if self.stream.overlap:
+                if eid in self.matrix_prefixes:
+                    # Only earlier accesses belong to this m.arrive. Later
+                    # readers of a resident slot keep that generation live.
+                    limit = self.matrix_prefixes.pop(eid)
+                    if limit > self.returned_matrix:
+                        del self.pending_matrix[: limit - self.returned_matrix]
+                        self.returned_matrix = limit
+                elif eid == 7:
+                    self.pending_vector.clear()
+            elif eid == 2:
                 require(self.drain_point is not None, "missing RVM drain")
                 owner, prefix = self.drain_point
                 require(owner == tile, "wrong RVM drain tile")
                 del self.pending_matrix[:prefix]
                 self.drain_point = None
             elif eid == 0 and self.plan["mode"] == "merge-ab-drain":
+                # Only the merged RVM input wait also releases readers.
                 self.pending_matrix.clear()
         elif op == "event.unbind":
             require(
@@ -500,6 +610,18 @@ class Machine:
             self.matrices.clear()
             self.acc.clear()
             self.configured = True
+        elif op == "rvm.arrive" and self.stream.overlap:
+            eid = insn["id"]
+            require(
+                eid in (3, 4)
+                and eid not in self.matrix_prefixes
+                and self.event_tiles.get(eid) == (m, n),
+                "invalid RVM prefix arrival",
+            )
+            self.matrix_prefixes[eid] = self.returned_matrix + len(
+                self.pending_matrix
+            )
+            self.submit(self.rvm, (insn, None, None), self.complete_matrix)
         elif op == "rvm.arrive":
             require(insn["id"] == 2, "wrong RVM drain event")
             require(self.drain_point is None, "duplicate RVM drain")
@@ -515,8 +637,26 @@ class Machine:
             self.arrive(insn["id"])
             if not self.defer_drain:
                 self.handshake = ("event.wait", insn["id"])
-        elif op in ("rvm.load", "rvm.store", "rvm.mma"):
+        elif op in ("rvm.load", "rvm.store", "rvm.mma") or (
+            op == "rvm.mul" and self.stream.overlap
+        ):
             self.matrix(insn, m, n)
+        elif op == "rvv.add":
+            self.add_rows(insn, m, n)
+        elif op == "rvv.arrive":
+            require(
+                self.stream.overlap
+                and insn["id"] == 7
+                and self.event_tiles.get(7) == (m, n)
+                and self.pending_vector
+                and (m, n) in self.outputs
+                and (m, n) not in self.products,
+                "invalid RVV prefix arrival",
+            )
+            self.drain(self.vector, self.complete_add)
+            self.counts["rvv_master_queries"] += 1
+            self.arrive(7)
+            self.handshake = ("event.wait", 7)
         elif op == "rvv.relu":
             span = self.span(insn, insn["count"] * 4)
             require(
@@ -535,10 +675,12 @@ class Machine:
             )
             self.check_output((m, n), span)
             self.submit(self.vector, span, self.complete_vector)
+            self.pending_vector.add(span)
             self.activated.add((m, n))
         elif op == "rvv.fence":
             require(self.vector, "fence without an RVV producer")
             self.drain(self.vector, self.complete_vector)
+            self.pending_vector.clear()
             self.counts["sync"] += 1
         else:
             raise ValueError(f"unknown issue {op}")
@@ -565,6 +707,9 @@ class Machine:
                         self.events
                         or self.pending_dma
                         or self.pending_matrix
+                        or self.pending_vector
+                        or self.matrix_prefixes
+                        or self.products
                         or self.dma
                         or self.rvm
                         or self.vector

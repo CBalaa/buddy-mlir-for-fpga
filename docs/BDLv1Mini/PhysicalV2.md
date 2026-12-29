@@ -48,6 +48,8 @@ python3 "$tools/physical_machine.py" "$out/gemm/plan.json" \
 | `covers_through` | Arrive 覆盖的最后一条本引擎数据指令序号。其后发射的工作不延长此事件 |
 | `stalls`, `resource_delays` | 前者记录实际推迟 E6 发射的原因，后者记录本条指令在执行单元内部等待的原因 |
 
+**跨面板流水的回执限制**　旧模型不支持 `--panel-pipeline overlap`。V2 在计划和反汇编两种输入下都将本地 `v.load`、`v.store` 的 `completed` 设为 `finish`，没有模拟 CSR `0x804=0` 在二级译码接纳时向 E6 返回回执的行为。因此 V2 无法估算提前回执对后续矩阵发令的影响。当前早回执候选的周期验收以 [FPGA 复测](PanelPipeline.md#fpga-复测)中完整内核调用的 `mcycle` 为准。
+
 例如 `m.wfe E0` 派发后可以先返回回执。等待 E0 时，后面的 `m.load` 可被接收，尚不能派发。此时最老未回执的 Load 占用一个窗口位置，更年轻、已经返回回执的标量指令仍占位置，直至连续前缀可以退休。WFE 解除后才能开始该 Load。相同序号的 `completed` 可以远早于 `finish`。
 
 完整内核检查 64 个 Event ID 的代际、绑定、提交、计数、同端口清除、确认、解绑及重绑顺序。探针可用 `simulate_stream(..., arrivals={0: [2000]})` 描述独立 Host 已安排的外部到达，截取握手的一部分。输入流可以描述不同等待端口和间隔插入的操作。当前[生产计划和验证器](Plan.md)仍使用整份计划统一的消费端和连续握手。DMA 配置与启动仅在回放时拆分，配置不会自动前移。

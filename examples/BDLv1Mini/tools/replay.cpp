@@ -37,6 +37,8 @@ Word pc = DDR, nextPC, x[32], csr[4096], steps, mmaCount, dmaCount, rvvCount;
 uint32_t insn;
 std::string uart;
 bool baudLatch, frozen, vectorStores;
+unsigned expectedCompletionMode = 1;
+bool completionModeWritten, panelReady;
 unsigned uartDivisor, divisorBytes;
 enum class Phase { Free, Bound, Waited, Cleared, Acknowledged };
 struct Event {
@@ -45,14 +47,15 @@ struct Event {
   bool vectorConsumer;
 } events[NoEvent];
 unsigned pendingDMA = NoEvent, clearing = NoEvent;
-// Even though data copies execute synchronously in this interpreter, the
-// descriptor is not reusable until its own Event handshake has retired.
+// An immutable descriptor can feed two disjoint slices of a single binding.
 unsigned descriptorEvent[4] = {NoEvent, NoEvent, NoEvent, NoEvent};
+Word firstAddress[4], firstSize[4];
+unsigned vectorQuery = NoEvent, vectorDone = NoEvent;
 unsigned dims[3];
 bool configured[16], initialized[16], bRole[8];
 int8_t matrix[8][16][32];
-uint32_t acc[8][16][16], v8[8];
-unsigned vectorStage;
+uint32_t acc[8][16][16], v8[64], v16[64];
+unsigned vectorStage, addRows;
 
 [[noreturn]] void fail(const char *reason) {
   std::fprintf(stderr,
@@ -185,15 +188,17 @@ uint8_t *local(Word address, unsigned bytes, bool write) {
 // Packed 2D/3D descriptors transfer whole rows. A 2D C/D submatrix
 // transfers a box of consecutive elements from each wider DDR row.
 void launch(Word cmd) {
-  require(pendingDMA < NoEvent && !vectorStores,
-          "DMA missing arrival or vector fence");
+  require(pendingDMA < NoEvent, "DMA missing arrival");
   bool write = cmd & 1;
+  if (write && expectedCompletionMode == 0) {
+    require(panelReady, "panel DMA writeback requires E7 acknowledgement");
+    panelReady = false;
+  }
+  require(!vectorStores, "DMA missing vector fence or completion event");
   unsigned desc = bits(cmd, 4, 8);
   require(desc < 4 && write == (desc == 3) &&
               cmd == (0x1004 | desc << 4 | (write ? 0x8001 : 0)),
           "bad DMA descriptor, direction or event role");
-  require(descriptorEvent[desc] == NoEvent, "DMA descriptor still in flight");
-  descriptorEvent[desc] = pendingDMA;
   auto field = [desc](unsigned offset, unsigned width) {
     Word value = 0;
     for (unsigned i = 0; i < width; ++i) {
@@ -231,6 +236,19 @@ void launch(Word cmd) {
                (rank == 3 && rows == 4096 && z < field(170, 21) &&
                 slice == pitch * rows)),
           "DMA box outside descriptor");
+  Word addr = dmaReg[6], size = rowBytes * height;
+  if (descriptorEvent[desc] != NoEvent) {
+    require(desc < 2 && descriptorEvent[desc] == pendingDMA &&
+                events[pendingDMA].vectorConsumer && firstSize[desc] &&
+                (addr + size <= firstAddress[desc] ||
+                 firstAddress[desc] + firstSize[desc] <= addr),
+            "DMA descriptor still in flight");
+    firstSize[desc] = 0;
+  } else {
+    descriptorEvent[desc] = pendingDMA;
+    firstAddress[desc] = addr;
+    firstSize[desc] = size;
+  }
   for (unsigned row = 0; row < height; ++row) {
     Word address = base + (y + row) * pitch + col * elem + z * slice;
     uint8_t *global = memory(address, rowBytes);
@@ -249,7 +267,7 @@ void launch(Word cmd) {
 
 void requireRVVSetup() {
   require((csr[0x300] & (3 << 9)) && !csr[0x802] && !csr[0x803] &&
-              csr[0x804] == 1,
+              completionModeWritten && csr[0x804] == expectedCompletionMode,
           "missing RVV setup");
 }
 
@@ -303,7 +321,16 @@ void custom(unsigned form, unsigned rd, unsigned rs1, unsigned imm) {
     require(event.vectorConsumer, "wrong Event consumer");
     if (imm < 64) {
       require(!rs1, "invalid v.inquire source");
-      acknowledgeVectorEvent(id, rd);
+      if (rd) {
+        acknowledgeVectorEvent(id, rd);
+      } else {
+        require(expectedCompletionMode == 1 || id == 7,
+                "early RVV completion requires E7");
+        require(event.phase == Phase::Bound && vectorStores &&
+                    vectorDone == NoEvent && !vectorStage && !addRows,
+                "invalid v.inquire for vector arrival");
+        vectorQuery = id;
+      }
       return;
     }
   }
@@ -319,9 +346,20 @@ void custom(unsigned form, unsigned rd, unsigned rs1, unsigned imm) {
       for (auto &bound : descriptorEvent)
         if (bound == id)
           bound = NoEvent;
+      if (id == vectorDone) {
+        if (expectedCompletionMode == 0)
+          panelReady = true;
+        vectorStores = false;
+        vectorDone = NoEvent;
+      }
       event.phase = Phase::Free;
     } else
       fail("invalid Event binding");
+  } else if (vector && kind == 1 && !rs1 && vectorQuery == id &&
+             event.phase == Phase::Bound) {
+    ++event.count;
+    vectorQuery = NoEvent;
+    vectorDone = id;
   } else if (form == 3 && imm % 4 == 1 && !value &&
              event.phase == Phase::Bound) {
     ++event.count;
@@ -382,10 +420,14 @@ void ztt(unsigned op, unsigned rd, unsigned lhs, unsigned rhs) {
       bRole[reg] = rd >= 16;
     return;
   }
-  require(op == 0x4a && rd >= 8 && rd < 16 && lhs < 8 && rhs < 8 &&
-              initialized[rd] && initialized[lhs] && initialized[rhs] &&
-              !bRole[lhs] && bRole[rhs],
+  require((op == 0x4a || op == 0x6c) && rd >= 8 && rd < 16 && lhs < 8 &&
+              rhs < 8 && configured[rd] && (op == 0x6c || initialized[rd]) &&
+              initialized[lhs] && initialized[rhs] && !bRole[lhs] && bRole[rhs],
           "invalid MMA operands");
+  if (op == 0x6c) {
+    std::memset(acc[rd - 8], 0, sizeof(acc[rd - 8]));
+    initialized[rd] = true;
+  }
   for (int i = 0; i < 16; ++i)
     for (int j = 0; j < 16; ++j) {
       int32_t sum = 0;
@@ -396,9 +438,43 @@ void ztt(unsigned op, unsigned rd, unsigned lhs, unsigned rhs) {
   ++mmaCount;
 }
 
-// VLEN=256, e32/m1, all padded output tiles use full groups of eight.
+// VLEN=256. ReLU uses e32/m1 and the overlap epilogue uses e32/m8.
 void rvv(unsigned rd, unsigned rs1) {
   requireRVVSetup();
+  if ((insn & 0xfff07fff) == 0x0d307057) {
+    require(!vectorStage && !addRows && rs1 && x[rs1] == 64 &&
+                vectorDone == NoEvent && !panelReady,
+            "bad RVV add vsetvli");
+    addRows = 4;
+    return;
+  }
+  if (addRows) {
+    switch (vectorStage) {
+    case 0:
+      require((insn & 0xfff07fff) == 0x02006407, "expected vle32.v v8");
+      std::memcpy(v8, local(x[rs1], sizeof(v8), false), sizeof(v8));
+      break;
+    case 1:
+      require((insn & 0xfff07fff) == 0x02006807, "expected vle32.v v16");
+      std::memcpy(v16, local(x[rs1], sizeof(v16), false), sizeof(v16));
+      break;
+    case 2:
+      require(insn == 0x02880457, "expected vadd.vv v8,v8,v16");
+      for (int lane = 0; lane < 64; ++lane)
+        v8[lane] += v16[lane];
+      ++rvvCount;
+      break;
+    case 3:
+      require((insn & 0xfff07fff) == 0x02006427, "expected vse32.v v8");
+      std::memcpy(local(x[rs1], sizeof(v8), true), v8, sizeof(v8));
+      vectorStores = true;
+      --addRows;
+      break;
+    }
+    vectorStage = (vectorStage + 1) % 4;
+    return;
+  }
+  require(expectedCompletionMode == 1, "ReLU requires RVV completion mode 1");
   switch (vectorStage) {
   case 0:
     require((insn & 0xfff0707f) == 0x0d007057 && rd && rs1 && x[rs1] &&
@@ -408,18 +484,18 @@ void rvv(unsigned rd, unsigned rs1) {
     break;
   case 1:
     require((insn & 0xfff07fff) == 0x02006407, "expected vle32.v v8");
-    std::memcpy(v8, local(x[rs1], sizeof(v8), false), sizeof(v8));
+    std::memcpy(v8, local(x[rs1], 32, false), 32);
     break;
   case 2:
     require(insn == 0x1e804457, "expected vmax.vx v8,v8,zero");
-    for (auto &value : v8)
-      if (value >> 31)
-        value = 0;
+    for (int lane = 0; lane < 8; ++lane)
+      if (v8[lane] >> 31)
+        v8[lane] = 0;
     ++rvvCount;
     break;
   case 3:
     require((insn & 0xfff07fff) == 0x02006427, "expected vse32.v v8");
-    std::memcpy(local(x[rs1], sizeof(v8), true), v8, sizeof(v8));
+    std::memcpy(local(x[rs1], 32, true), v8, 32);
     vectorStores = true;
     break;
   }
@@ -687,13 +763,20 @@ void execute() {
     default:
       fail("unsupported system instruction");
     }
+    // CSRRS/CSRRC with a zero source field are reads. A reset value of
+    // zero alone must never count as explicit early completion setup.
+    if (id == 0x804 && ((f & 3) == 1 || rs1)) {
+      require(csr[id] == expectedCompletionMode, "wrong RVV completion mode");
+      completionModeWritten = true;
+    }
     // The UART formatter reads mcycle. This is a synthetic counter only.
     x[rd] = id == 0xb00 ? steps : old;
     break;
   }
   case 0x0f:
     require(insn == 0x0ff0000f, "unsupported fence");
-    vectorStores = false;
+    if (expectedCompletionMode == 1)
+      vectorStores = false;
     break;
   case 0x0b:
     custom(f, rd, rs1, insn >> 20);
@@ -736,6 +819,7 @@ void bootHost(Word limit) {
   // The Device has its own register file and CSRs.
   std::memset(x, 0, sizeof(x));
   std::memset(csr, 0, sizeof(csr));
+  completionModeWritten = false;
   pc = DDR;
 }
 
@@ -782,14 +866,20 @@ Word checkUART() {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc < 2 || argc > 3)
-    fail("usage: replay kernel.bin [step-limit]");
+  if (argc < 2 || argc > 4)
+    fail("usage: replay kernel.bin [step-limit "
+         "[expected-memory-completion-mode]]");
   Word limit = Word{1} << 32;
-  if (argc == 3) {
+  if (argc >= 3) {
     auto end = argv[2] + std::strlen(argv[2]);
     auto result = std::from_chars(argv[2], end, limit);
     require(result.ec == std::errc{} && result.ptr == end && limit,
             "expected a positive step limit");
+  }
+  if (argc == 4) {
+    std::string_view mode(argv[3]);
+    require(mode == "0" || mode == "1", "expected RVV completion mode 0 or 1");
+    expectedCompletionMode = mode == "1";
   }
   uint16_t endian = 1;
   require(*reinterpret_cast<unsigned char *>(&endian) == 1,
@@ -819,6 +909,9 @@ int main(int argc, char **argv) {
     require(nextPC <= TextEnd, "instruction crosses image text boundary");
     if (pendingDMA < NoEvent)
       require((insn & 0xfff07fff) == 0x0cb0000b, "missing DMA launch");
+    if (vectorQuery < NoEvent)
+      require(insn == (0x0400200b | (vectorQuery << 20)),
+              "missing v.arrive after v.inquire");
     if (insn == 0x10500073)
       break; // WFI in park()
     if (shortForm)
@@ -829,8 +922,10 @@ int main(int argc, char **argv) {
     require(nextPC != pc, "stalled PC");
     pc = nextPC;
   }
+  require(expectedCompletionMode == 1 || (rvvCount && !panelReady),
+          "early completion requires panel add and DMA writeback");
   require(pendingDMA == NoEvent && clearing == NoEvent && !vectorStage &&
-              !vectorStores,
+              !vectorStores && !addRows && vectorDone == NoEvent,
           "unfinished device operation");
   for (const auto &event : events)
     require(event.phase == Phase::Free, "Event still live");

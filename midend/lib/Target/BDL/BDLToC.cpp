@@ -85,7 +85,7 @@ struct TileLoop {
     if (layout.p.inputStages == 3)
       os << "      const uintptr_t next_stage = stage == 2 ? 0 : stage + 1;\n";
     inputBases(false);
-    if (layout.p.inter())
+    if (layout.p.inter() && !layout.p.overlap())
       os << "      const uintptr_t parity = (" << outer << " * "
          << layout.innerTiles() << " + " << inner << ") & 1;\n";
   }
@@ -225,6 +225,8 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
   define("RELU", p.relu);
   if (p.eventConsumer == "rvv")
     define("RVV_EVENTS", 1);
+  if (p.overlap())
+    define("PANEL_PIPELINE", 1);
   if (p.directCD)
     define("DIRECT_CD", 1);
   os << "#include \"bdl.h\"\n\nvoid bdl_program(void) {\n";
@@ -278,6 +280,9 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
           // A at stripe starts and B elsewhere.
           if (i.first && p.pinFirstA)
             os << " - (m || n)";
+          else if (i.first && p.overlap())
+            // Each K512 group loads both B subtiles at the stripe head.
+            os << " - 2 * (" << loop.coord(loop.inner) << " != 0)";
           else if (i.first)
             os << " - (" << loop.coord(loop.inner) << " != 0)";
         } else if (op.consume_front("event.")) {
@@ -294,8 +299,14 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
           os << "(" << loop.reg(i) << ", ";
           loop.address(i);
           os << ", " << i.stride;
-        } else if (op == "rvm.mma") {
-          os << "bdl_mma(" << loop.reg(i) << ", " << i.lhs << ", " << i.rhs;
+        } else if (op == "rvm.mma" || op == "rvm.mul") {
+          os << (op == "rvm.mul" ? "bdl_mul(" : "bdl_mma(") << loop.reg(i)
+             << ", " << i.lhs << ", " << i.rhs;
+        } else if (op == "rvv.add") {
+          os << "bdl_v_add(" << i.addr << ", " << i.lhs << ", " << i.rhs << ", "
+             << i.count;
+        } else if (op == "rvv.arrive") {
+          os << "bdl_v_arrive(" << i.id;
         } else if (op == "rvv.relu") {
           os << "bdl_relu(";
           loop.address(i);

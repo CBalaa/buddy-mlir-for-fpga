@@ -89,6 +89,7 @@ BDL 根据 `--tile-m`、`--tile-n`、`--tile-k` 独立选择物理分块。目�
 | 查看按发射口分流语法、Triton 风格环形通道与屏障降级 | [ARef 与上层转换](ARef.md) |
 | 配置严格顺序发射口、队列容量和在途上限 | [ARef 理想机器](ARefMachine.md) |
 | 追踪相邻块之间的交接和发射顺序 | [跨块映射](Wavefront.md) |
+| 检查 K1024 的 RVV 代理等待、B 驻留与 SystemC 对照 | [跨面板流水](PanelPipeline.md) |
 | 对照 256³ GEMM 实测，复现最后读取重载、逐 Acc 交接和行主序直传 | [32×64 的物理排程](WideGemm.md) |
 | 检查 Bank 布局、在途命令、循环证明及调度降级 | [BDL 计划](Plan.md) |
 | 在终端或离线网页中定位某个 K 面板 | [发射顺序查看器](Inspect.md) |

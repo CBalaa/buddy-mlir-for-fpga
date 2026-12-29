@@ -12,7 +12,8 @@ from pathlib import Path
 
 exe, image = sys.argv[1], Path(sys.argv[2])
 patch15 = "--patch15" in sys.argv
-rvv_events = "--rvv-events" in sys.argv
+panel = "--panel" in sys.argv
+rvv_events = "--rvv-events" in sys.argv or panel
 tables = 0x30000 if patch15 else 0x20000
 data = bytearray(tables + 0x2400)
 code = [0x00008F97]  # auipc x31,8, base of literal pool
@@ -107,7 +108,9 @@ for i in range(128):
 for i in range(256):
     write(ddr + 8192 + i * 4, (0xFFFFFF38, 0x7FFFFFFF, 51)[i % 3])
 literal(3 << 9)
-code.extend([0x30052073, 0x80205073, 0x80305073, 0x8040D073])
+code.extend(
+    [0x30052073, 0x80205073, 0x80305073, 0x80405073 if panel else 0x8040D073]
+)
 for i in range(3):
     transfer(i)
 code.append(0xD640002B)
@@ -129,16 +132,33 @@ code.append(0xACB5042B)
 bind()
 code.append(0x0010300B)  # RVM arrival
 consume()
-literal(8, 11)
-for i in range(32):
-    literal(spm + 12288 + 32 * i)
-    code.extend([0x0D05F657, 0x02056407, 0x1E804457, 0x02056427])
-code.append(0x0FF0000F)
+if panel:
+    # Four e32/m8 rows. Add C once more to the matrix result and publish E7.
+    literal(64)
+    code.append(0x0D357057)
+    for i in range(4):
+        literal(spm + 12288 + 256 * i)
+        literal(spm + 8192 + 256 * i, 11)
+        code.extend([0x02056407, 0x0205E807, 0x02880457, 0x02056427])
+    event_start = len(code)
+    literal(0x4010)
+    code.extend([0x0705100B, 0x0070200B, 0x0470200B])
+    literal(1)
+    code.extend([0x0875200B, 0x0C70200B, 0x0070260B, 0x00565613, 0x0706100B])
+    event_end = len(code)
+    expected = (0xFFFFFF30, 190, 294)
+else:
+    literal(8, 11)
+    for i in range(32):
+        literal(spm + 12288 + 32 * i)
+        code.extend([0x0D05F657, 0x02056407, 0x1E804457, 0x02056427])
+    code.append(0x0FF0000F)
+    expected = (0, 0, 243)
 transfer(3)
 literal(ddr + 12288, 11)
 for i in range(256):
     code.append(i * 4 << 20 | 0x5E603)  # lwu a2,offset(a1)
-    literal((0, 0, 243)[i % 3])
+    literal(expected[i % 3])
     code.extend([0x00A60463, 0x10500073])  # beq a2,a0,+8, else park
 uart_start = len(code)
 write(0x5000C, 0x83)
@@ -161,12 +181,13 @@ for ch in b"BDL PASS matched=256 guards=pass cycles=0x0000000000000000\r\n":
 code.append(0x10500073)
 
 
-def run(program, error=None, limit=10000, host_steps=0):
+def run(program, error=None, limit=10000, host_steps=0, mode=None):
     struct.pack_into(f"<{len(program)}I", data, 0, *program)
     image.write_bytes(data)
-    result = subprocess.run(
-        [exe, image, str(limit)], capture_output=True, text=True, timeout=10
-    )
+    command = [exe, image, str(limit)]
+    if mode is not None:
+        command.append(str(mode))
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10)
     if error:
         assert result.returncode == 1 and error in result.stderr, result
         assert not result.stdout
@@ -178,13 +199,41 @@ def run(program, error=None, limit=10000, host_steps=0):
             "guards": True,
             "mma": 1,
             "dma": 4,
-            "rvv": 32,
+            "rvv": 4 if panel else 32,
             "steps": len(code) - 256 + host_steps,
         }
 
 
+if panel:
+    run(code, mode=0)
+    run(code, "wrong RVV completion mode")
+    for replacement, error in (
+        (0x13, "RVV setup"),  # missing write
+        (0x80402673, "RVV setup"),  # csrr a2,0x804 only reads reset state
+        (0x8040D073, "wrong RVV completion mode"),
+    ):
+        changed = code.copy()
+        changed[code.index(0x80405073)] = replacement
+        run(changed, error, mode=0)
+    # A fence must not bypass the completion event before DMA reads D.
+    run(
+        code[:event_start] + [0x0FF0000F] + code[event_end:],
+        "requires E7",
+        mode=0,
+    )
+    changed = code.copy()
+    changed[code.index(0x0470200B)] = 0x13
+    run(changed, "missing v.arrive", mode=0)
+    run(code[:-1] + [0x8040D073, code[-1]], "wrong RVV completion mode", mode=0)
+    sys.exit(0)
+
 if rvv_events:
     run(code)
+    run(code, mode=1)
+    run(code, "expected RVV completion mode 0 or 1", mode=2)
+    changed = code.copy()
+    changed[code.index(0x8040D073)] = 0x80405073
+    run(changed, "ReLU requires RVV completion mode 1", mode=0)
     for word, replacement, error in (
         (0x0805200B, 0x0025300B, "wait count"),
         (0x0000260B, 0x81102073, "RVM clear"),
@@ -225,6 +274,7 @@ if patch15:
 
 subprocess.run([sys.executable, *sys.argv, "--patch15"], check=True)
 subprocess.run([sys.executable, *sys.argv, "--rvv-events"], check=True)
+subprocess.run([sys.executable, *sys.argv, "--panel"], check=True)
 run(code)
 # Two launches using the same descriptor before the first acknowledgment
 # must fail even if the interpreter has already copied the payload.

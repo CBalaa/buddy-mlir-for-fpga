@@ -365,6 +365,9 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
   Option<std::string> eventConsumer{
       *this, "event-consumer", llvm::cl::init("rvm"),
       llvm::cl::desc("Event consumer: rvm or rvv")};
+  Option<std::string> panelPipeline{
+      *this, "panel-pipeline", llvm::cl::init("off"),
+      llvm::cl::desc("Overlap K512 groups and output tiles: off or overlap")};
   Option<bool> deferDrain{
       *this, "defer-drain", llvm::cl::init(false),
       llvm::cl::desc("Consume the pending matrix drain on the next tile")};
@@ -462,6 +465,23 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
     auto fn = cast<func::FuncOp>(module.getBody()->front());
     p.pipeline = pipeline.getValue();
     p.order = order.getValue();
+    p.eventConsumer = eventConsumer.getValue();
+    p.panelPipeline = panelPipeline.getValue();
+    if (p.panelPipeline == "overlap") {
+      // Apply physical defaults before projecting the logical schedule.
+      // Keep explicit overrides for the scheduler's legality checks.
+      if (!tn.hasValue())
+        p.tn = 64;
+      if (!groups.hasValue())
+        p.groups = 1;
+      if (!eventConsumer.hasValue())
+        p.eventConsumer = "rvv";
+      if (!strict && !pipeline.hasValue())
+        p.pipeline = "both";
+    } else if (p.panelPipeline != "off") {
+      module.emitError("expected panel-pipeline=off or overlap");
+      return signalPassFailure();
+    }
 
     auto progs = fn.getOps<aref::ProgramOp>();
     bool hasReuseAttr =
@@ -510,7 +530,6 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
       return signalPassFailure();
     }
 
-    p.eventConsumer = eventConsumer.getValue();
     p.deferDrain = deferDrain;
     if (drainAt.hasValue() || prefetchAt.hasValue() || writebackAt.hasValue() ||
         writebackWaitAt.hasValue() || inputStages.hasValue() ||

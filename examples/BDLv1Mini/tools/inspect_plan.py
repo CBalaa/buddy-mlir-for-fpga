@@ -31,7 +31,7 @@ def buffer_name(buf):
 
 def operands(plan, ins, m, n, panel):
     op, role, reg, event = ins["op"], ins["role"], ins["reg"], ins["id"]
-    if op.startswith("event.") or op == "rvm.arrive":
+    if op.startswith("event.") or op in ("rvm.arrive", "rvv.arrive"):
         label = f"E{event}"
         if op == "event.wait":
             count = ins["count"]
@@ -45,8 +45,9 @@ def operands(plan, ins, m, n, panel):
             if op == "event.ack":
                 label += " (v.inquire + srli)"
         return label
-    if op == "rvm.mma":
-        return f"Acc{reg} += M{ins['lhs']} * M{ins['rhs']}"
+    if op in ("rvm.mul", "rvm.mma"):
+        assign = "=" if op == "rvm.mul" else "+="
+        return f"Acc{reg} {assign} M{ins['lhs']} * M{ins['rhs']}"
     if op in ("rvm.config", "rvv.fence"):
         return ""
     addr = ins["addr"]
@@ -69,6 +70,11 @@ def operands(plan, ins, m, n, panel):
         return f"desc{ins['desc']} {direction} E{event}"
     if op == "rvv.relu":
         return f"{spm} count={ins['count']}"
+    if op == "rvv.add":
+        return (
+            f"{spm} = i32[0x{ins['lhs']:08x}] + "
+            f"i32[0x{ins['rhs']:08x}] count={ins['count']}"
+        )
     if op in ("rvm.load", "rvm.store"):
         register = ("M" if role in ("A", "B") else "Acc") + str(reg)
         direction = (
@@ -96,6 +102,9 @@ def window(plan, m, n, panel, count):
     if not (0 <= panel < max(1, panels) and 1 <= count <= 32):
         raise ValueError("panel outside the reduction or count outside 1..32")
     end = min(panels, panel + count)
+    if plan.get("panel_pipeline") == "overlap":
+        yield from panel_window(plan, m, n, panel, end)
+        return
     begin, tail = phases["steady"]
     pairs = phases["repetitions"]
     if not (0 <= begin <= tail <= len(program)) or pairs < 0:
@@ -190,6 +199,45 @@ def window(plan, m, n, panel, count):
             current += 2 * (repeat - stop)
 
 
+def panel_window(plan, m, n, begin, end):
+    """Inspect the fixed-size K1024 schedule, preserving relative owners."""
+    stream = Program(plan)
+    tile = stream.ordinal(m, n)
+    inputs = [s for s in plan["resources"]["spm"] if s["role"] in "AB"]
+    kstep = {}
+    seq = 0
+    for part in stream.sections:
+        for pc, target_m, target_n, ins in stream.resolve(tile, part):
+            op = ins["op"]
+            phase = {0: "prologue", 2: "epilogue"}.get(part.delta, "steady")
+            label = {-2: "prev2", -1: "prev", 1: "next"}.get(part.delta, "tile")
+            panel = None
+            if op == "rvm.load" and ins["role"] in "AB":
+                for buf in inputs:
+                    offset = ins["addr"] - buf["addr"]
+                    if (
+                        buf["role"] == ins["role"]
+                        and 0 <= offset < buf["bytes"]
+                    ):
+                        panel = buf["slot"]
+                        kstep[ins["reg"]] = panel
+                        break
+            elif op in ("rvm.mul", "rvm.mma"):
+                panel = kstep.get(ins["lhs"])
+            if panel is None or begin <= panel < end:
+                if panel is not None:
+                    label += f"/K{panel}"
+                yield Issue(
+                    seq,
+                    pc,
+                    phase,
+                    label,
+                    op,
+                    operands(plan, ins, target_m, target_n, panel or 0),
+                )
+            seq += 1
+
+
 def groups(rows):
     """Fold consecutive matrix microsteps or a complete event handshake."""
     i = 0
@@ -203,9 +251,9 @@ def groups(rows):
                 "event.unbind",
             ]:
                 j += 3
-        elif row.op in ("rvm.load", "rvm.mma", "rvm.store"):
+        elif row.op in ("rvm.load", "rvm.mul", "rvm.mma", "rvm.store"):
             allowed = (
-                ("rvm.load", "rvm.mma")
+                ("rvm.load", "rvm.mul", "rvm.mma")
                 if row.op != "rvm.store"
                 else ("rvm.store",)
             )
@@ -242,7 +290,12 @@ HEADER = f"{'Issue':17} {'PC':8} {'Phase':14} {'Step':9} BDL operation"
 def summary(p, m, n):
     r, s, t = p["resources"], p["stats"], p["target"]
     yield f"BDLv1-mini   {p['m']}x{p['n']}x{p['k']}   {p['mode']}   B={'NK' if p['nk'] else 'KN'}   ReLU={p['relu']}"
-    yield f"Grid {r['m_tiles']}x{r['n_tiles']}   tile {p['tm']}x{p['tn']}x{p['tk']}   K panels={r['k_panels']}   steady pairs={p['phases']['repetitions']}"
+    repeats = (
+        "output iterations"
+        if p.get("panel_pipeline") == "overlap"
+        else "steady pairs"
+    )
+    yield f"Grid {r['m_tiles']}x{r['n_tiles']}   tile {p['tm']}x{p['tn']}x{p['tk']}   K panels={r['k_panels']}   {repeats}={p['phases']['repetitions']}"
     conflicts = (
         "A/C banks 0,1,2 and B banks 0,2,1, see V2 bank_conflict"
         if p["banks"] == "colored"
@@ -253,8 +306,14 @@ def summary(p, m, n):
     yield f"Kernel totals   {s['mma']} MMA   {s['dma_bytes']} B DMA   {s['sync']} sync   {conflicts}"
     yield f"Registers   M {r['m_registers']}/{t['m_registers']}   Acc {r['acc_registers']}/{t['acc_registers']}   SPM {s['spm_bytes']} B   {p['banks']}"
     if p.get("event_consumer") == "rvv":
-        events = "E0/E2/E3" if p.get("input_events") == "merged" else "E0-E3"
-        yield f"RVV consumes {events}   v.inquire + srli before unbind   E2 producer drains RVM"
+        if p.get("panel_pipeline") == "overlap":
+            yield "RVV consumes E0-E5/E7   E4 releases low K512   E3 releases high K512 and product stores"
+            yield "Two K512 sync groups, four K256 DMA subtiles, resident B across M"
+        else:
+            events = (
+                "E0/E2/E3" if p.get("input_events") == "merged" else "E0-E3"
+            )
+            yield f"RVV consumes {events}   v.inquire + srli before unbind   E2 producer drains RVM"
     if p.get("pin_first_a"):
         yield "A3 holds the first M tile across all N stripes"
     if p.get("direct_cd"):

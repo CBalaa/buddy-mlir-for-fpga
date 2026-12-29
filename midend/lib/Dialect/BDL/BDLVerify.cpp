@@ -18,6 +18,18 @@ using Target = BDLTargetInfo;
 // Keep the interpreter independent of the scheduler. Validate addresses
 // against the packed tensor ABI, then reconstruct the effects of each issue.
 std::string checkLayout(const BDLPlan &p) {
+  bool overlap = p.panelPipeline == "overlap";
+  if (!overlap && p.panelPipeline != "off")
+    return "unknown panel pipeline";
+  if (overlap &&
+      (p.tm != 32 || p.tn != 64 || p.tk != 256 || p.k != 1024 || p.m <= 0 ||
+       p.n <= 0 || p.m % 32 || p.n % 64 || !p.nk || !p.init || p.inplace ||
+       p.relu || p.order != "nm" || p.pipeline != "both" ||
+       p.mode != "double-buffer" || p.eventConsumer != "rvv" || !p.resident ||
+       p.groups != 1 || p.banks != "split" || !p.inputsFirst ||
+       p.independent() || p.deferDrain))
+    return "panel overlap requires full 32x64x256 tiles, K1024, separate "
+           "C/D, NK layout and resident B with RVV double buffering";
   if (p.m < 0 || p.n < 0 || p.k < 0)
     return "negative GEMM extent";
   if (!p.init && p.inplace)
@@ -118,7 +130,7 @@ std::string checkLayout(const BDLPlan &p) {
              p.retireAt > rows * cols * (p.tk / Target::mmaK)) {
     return "retire_at must refer to a first-panel MMA";
   }
-  if (p.resident && (!p.m || !p.n || !p.k || l.panels() > p.depth))
+  if (p.resident && (!p.m || !p.n || !p.k || l.panels() > l.inputSlots()))
     return p.order == "nm" ? "resident B generations exceed input slots"
                            : "resident A generations exceed input slots";
   if (!p.m || !p.n)
@@ -157,6 +169,8 @@ std::string checkLayout(const BDLPlan &p) {
   for (int64_t s = 0; s < l.outputSlots(); ++s)
     if (!allocate(l.d(s), l.cdBytes()))
       return "SPM output allocation overlaps or crosses a bank";
+  if (overlap && !allocate(l.product(), l.cdBytes()))
+    return "SPM product allocation overlaps or crosses a bank";
   for (int64_t s = 0; s < l.inputSlots(); ++s)
     if (!allocate(l.a(s), l.aBytes()) || !allocate(l.b(s), l.bBytes()))
       return "SPM input allocation overlaps or crosses a bank";
@@ -1186,6 +1200,8 @@ std::string buddy::bdl::verifyPlan(const BDLPlan &p) {
     return error;
   if (!p.m || !p.n)
     return {};
+  if (p.panelPipeline == "overlap")
+    return verifyPanelPipeline(p);
   if (p.independent())
     return IndependentVerifier(p).run();
   if (p.inter())

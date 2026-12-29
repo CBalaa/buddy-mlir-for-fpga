@@ -747,6 +747,10 @@ class _Timing:
 
 def simulate(plan, config=None):
     """Replay one verified plan. Config accepts a path or a partial JSON object."""
+    if plan.get("panel_pipeline") == "overlap":
+        raise ValueError(
+            "panel overlap requires the V2 timing model (--timing-v2)"
+        )
     return _Timing(plan, _configuration(config)).run()
 
 

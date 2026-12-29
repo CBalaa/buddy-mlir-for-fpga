@@ -15,7 +15,7 @@ from collections import Counter
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from device_trace import verify_rvv_ack, verify_trace
+from device_trace import verify_rvv_ack, verify_rvv_arrival, verify_trace
 
 RUNTIME = Path(__file__).resolve().parents[1] / "runtime"
 MARCH = "rv64imafdc_zicsr_zifencei_zve32x_zvl256b"
@@ -170,15 +170,17 @@ def _expected_sites(kernel):
         sites.update(("config", i) for i in (0, 1, 2, 4))
         sites.update(("set_type", i) for i in range(16))
     for name, reg in re.findall(
-        r"bdl_(mload_[abc]|mstore|bind|unbind|m_arrive|wait|clear)\((\d+)",
+        r"bdl_(mload_[abc]|mstore|bind|unbind|[mv]_arrive|wait|clear)\((\d+)",
         kernel,
     ):
         kind = {"mstore": "store_d", "m_arrive": "arrive"}.get(
             name, name.removeprefix("m")
         )
         sites.add((kind, int(reg)))
-    for args in re.findall(r"bdl_mma\((\d+), (\d+), (\d+)\)", kernel):
-        sites.add(("mma", *map(int, args)))
+    for name, *args in re.findall(
+        r"bdl_(mma|mul)\((\d+), (\d+), (\d+)\)", kernel
+    ):
+        sites.add((name, *map(int, args)))
     for eid in re.findall(r"bdl_dma_[abcd]\(\d+, (\d+),", kernel):
         sites.add(("dma_arrive", int(eid)))
     return sites
@@ -199,8 +201,8 @@ def _matrix(word):
         return ("load_a" if dst < 8 else "load_c"), dst
     elif op == 0x56 and 8 <= dst < 16:
         return "store_d", dst
-    elif op == 0x4A and 8 <= dst < 16 and lhs < 8 and rhs < 8:
-        return "mma", dst, lhs, rhs
+    elif op in (0x4A, 0x6C) and 8 <= dst < 16 and lhs < 8 and rhs < 8:
+        return ("mma" if op == 0x4A else "mul"), dst, lhs, rhs
     elif op == 0x51 and (
         (dst < 8 and rhs == 3) or (8 <= dst < 16 and rhs == 1)
     ):
@@ -222,25 +224,73 @@ def _rvv_events(kernel):
     return bool(re.search(r"^#define BDL_RVV_EVENTS 1$", kernel, re.M))
 
 
-def inspect_setup(dump: str, uses_rvv: bool):
+def _panel_pipeline(kernel):
+    return bool(re.search(r"^#define BDL_PANEL_PIPELINE 1$", kernel, re.M))
+
+
+def _writes_completion_mode(word):
+    # CSRRW[I] always writes. CSRRS[I] and CSRRC[I] with rs1/uimm=0
+    # are pure reads, even if the destination is not x0.
+    if word & 0xFFF0007F != 0x80400073:
+        return False
+    form = (word >> 12) & 7
+    return form in (1, 5) or (form in (2, 3, 6, 7) and bool(word & 0xF8000))
+
+
+def inspect_setup(
+    dump: str, uses_rvv: bool, *, panel_pipeline=False, check_dma=True
+):
     """Check the startup instruction words independently of the microkernel."""
     words = [
         int(bits, 16)
-        for bits in re.findall(r"^\s*[0-9a-f]+:\s+([0-9a-f]{8})\s+", dump, re.M)
+        for bits in re.findall(
+            r"^\s*[0-9a-f]+:\s+([0-9a-f]{4,8})\s+", dump, re.M
+        )
     ]
     # The queue config writes are volatile and contiguous with csrwi 0x800,0.
     # The compiler may pick any source register to carry the constant zero.
-    if not any(
+    if check_dma and not any(
         w & 0xFFF07FFF == 0x00E0000B and v == 0x80005073
         for w, v in zip(words, words[1:])
     ):
         raise ValueError("missing DMA bypass configuration before AME reset")
-    if uses_rvv and not any(
+    mode = int(not panel_pipeline) if uses_rvv else None
+    # A reset value of zero does not establish the panel contract. Require
+    # the explicit immediate write and reject later overrides in the image.
+    writes = [w for w in words if _writes_completion_mode(w)]
+    if mode is None:
+        if writes or panel_pipeline:
+            raise ValueError("unexpected RVV LSU completion mode")
+        return None
+    expected = 0x80405073 | (mode << 15)
+    if writes != [expected] or not any(
         w & 0xFFF07FFF == 0x30002073
-        and words[i + 1 : i + 4] == [0x80205073, 0x80305073, 0x8040D073]
+        and words[i + 1 : i + 4] == [0x80205073, 0x80305073, expected]
         for i, w in enumerate(words)
     ):
-        raise ValueError("missing ordered RVV view and LSU completion setup")
+        raise ValueError(
+            f"expected ordered RVV view and one LSU completion mode {mode} write"
+        )
+    return mode
+
+
+def inspect_kernel_setup(dump, kernel, cfg, plan):
+    panel = _panel_pipeline(kernel)
+    rvv_events = _rvv_events(kernel)
+    if panel and (not rvv_events or cfg["RELU"]):
+        raise ValueError("panel pipeline requires RVV events without ReLU")
+    if plan is not None:
+        if panel != (plan.get("panel_pipeline") == "overlap"):
+            raise ValueError("kernel.c panel pipeline differs from plan.json")
+        consumer = "rvv" if rvv_events else "rvm"
+        if plan.get("event_consumer", "rvm") != consumer:
+            raise ValueError("kernel.c Event consumer differs from plan.json")
+    return inspect_setup(
+        dump,
+        cfg["RELU"] or rvv_events,
+        panel_pipeline=panel,
+        check_dma=bool(cfg["M"] and cfg["N"]),
+    )
 
 
 def inspect_dump(dump: str, kernel: str) -> dict:
@@ -262,6 +312,7 @@ def inspect_dump(dump: str, kernel: str) -> dict:
 
     vectors = []
     rvv_events = _rvv_events(kernel)
+    overlap = _panel_pipeline(kernel)
     query_unbinds = set()
     for i, (word, mnemonic) in enumerate(code):
         if word & 127 == 0x2B:
@@ -269,6 +320,9 @@ def inspect_dump(dump: str, kernel: str) -> dict:
         elif word & 127 == 0x0B:
             form, imm = (word >> 12) & 7, word >> 20
             if rvv_events and form == 2 and imm < 64:
+                if overlap and not word & 0xF80 and i + 1 < len(code):
+                    verify_rvv_arrival(word, code[i + 1][0])
+                    continue
                 if i + 2 >= len(code):
                     raise ValueError("truncated v.inquire acknowledgement")
                 verify_rvv_ack(word, code[i + 1][0], code[i + 2][0])
@@ -300,6 +354,11 @@ def inspect_dump(dump: str, kernel: str) -> dict:
                 )
                 unbind = i in query_unbinds if rvv_events else zero
                 record(("unbind" if unbind else "bind", imm // 16))
+            elif overlap and rvv_events and form == 2 and 64 <= imm < 128:
+                if not i:
+                    raise ValueError("missing v.inquire before v.arrive")
+                verify_rvv_arrival(code[i - 1][0], word)
+                record(("v_arrive", imm & 63))
             elif rvv_events and form == 2 and 128 <= imm < 256:
                 kind = "wait" if imm < 192 else "clear"
                 if bool(rs1) != (kind == "wait"):
@@ -341,6 +400,9 @@ def inspect_dump(dump: str, kernel: str) -> dict:
         "ack",
         "arrive",
     }
+    if overlap:
+        required.remove("load_c")
+        required.update({"mul", "v_arrive"})
     if cfg["K"]:
         required.update({"load_a", "load_b", "mma"})
     elif counts["mma"] or counts["load_a"] or counts["load_b"]:
@@ -383,6 +445,22 @@ def inspect_dump(dump: str, kernel: str) -> dict:
                 or store != load | 0x20
             ):
                 raise ValueError("invalid RVV ReLU machine operands")
+    elif overlap:
+        # Four complete rows per e32,m8 setup. Check v8/v16 roles and
+        # forbid any unrelated vector instructions, including stack spills.
+        expected = [0x0D307057] + [
+            0x02006407,
+            0x02006807,
+            0x02880457,
+            0x02006427,
+        ] * 4
+        if not vectors or len(vectors) % len(expected):
+            raise ValueError("incomplete RVV add group")
+        for pos, (_, word) in enumerate(vectors):
+            pattern = expected[pos % len(expected)]
+            mask = 0xFFFFFFFF if pattern == 0x02880457 else 0xFFF07FFF
+            if word & mask != pattern:
+                raise ValueError("invalid RVV add machine operands")
     elif vectors:
         raise ValueError("unexpected vector instructions in plain GEMM")
     return dict(sorted(counts.items()))
@@ -433,10 +511,18 @@ def add_uart_option(parser):
 
 
 def check_bin(exe, image, plan, clock_hz=DEFAULT_UART_CLOCK):
-    # The interpreter sees only the binary. Check counts independently
-    # against the compiler's chosen decomposition, including the input
+    # The interpreter sees the binary and required completion policy.
+    # Check counts against the compiler's decomposition, including the input
     # reused along the inner grid axis (B for NM, A for MN).
-    report = json.loads(subprocess.check_output([exe, image], text=True))
+    # The self-test's scalar oracle executes one inner loop per MAC. A
+    # 1024^3 GEMM exceeds the standalone interpreter's 2^32-step limit.
+    macs = plan["m"] * plan["n"] * plan["k"]
+    limit = max(1 << 32, 16 * macs)
+    overlap = plan.get("panel_pipeline") == "overlap"
+    mode = "0" if overlap else "1"
+    report = json.loads(
+        subprocess.check_output([exe, image, str(limit), mode], text=True)
+    )
     mt, nt, panels = (
         (plan[d] + plan["t" + d] - 1) // plan["t" + d] for d in "mnk"
     )
@@ -453,6 +539,8 @@ def check_bin(exe, image, plan, clock_hz=DEFAULT_UART_CLOCK):
         "dma": tiles * 2 + inputs * panels,
         "rvv": tiles * plan["tm"] * plan["tn"] // 8 if plan["relu"] else 0,
     }
+    if overlap:
+        expected["rvv"] = tiles * plan["tm"] * plan["tn"] // 64
     for key, value in expected.items():
         if report.get(key) != value:
             raise ValueError(
@@ -545,19 +633,13 @@ def build(
             [PREFIX + "objdump", "-d", "kernel.elf"], cwd=temp, text=True
         )
         (temp / "kernel.dump").write_text(dump)
-        # Zero-output entries return without touching the engines.
-        if config["M"] and config["N"]:
-            inspect_setup(dump, config["RELU"] or _rvv_events(kernel))
-        counts = inspect_dump(dump, kernel)
-        traced = None
         plan = None
         if not static_only and (out / "plan.json").is_file():
             plan = json.loads((out / "plan.json").read_text())
-            consumer = "rvv" if _rvv_events(kernel) else "rvm"
-            if plan.get("event_consumer", "rvm") != consumer:
-                raise ValueError(
-                    "kernel.c Event consumer differs from plan.json"
-                )
+        mode = inspect_kernel_setup(dump, kernel, config, plan)
+        counts = inspect_dump(dump, kernel)
+        traced = None
+        if plan is not None:
             if plan.get("direct_cd", False) != config.get("DIRECT_CD", 0):
                 raise ValueError("kernel.c C/D layout differs from plan.json")
             if any(plan.get(key.lower()) != val for key, val in config.items()):
@@ -589,6 +671,7 @@ def build(
         "entry": "0x80000000",
         "bin_bytes": (out / "kernel.bin").stat().st_size,
         "static_instructions": counts,
+        "mem_completion_mode": mode,
         "dynamic_issues_checked": traced,
         "bin_replay": replay_result,
         "board_run": False,

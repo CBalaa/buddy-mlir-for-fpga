@@ -45,10 +45,14 @@ struct Layout {
     return inner * outer;
   }
   int64_t inputSlots() const {
+    if (p.overlap())
+      return 4;
     return p.inter() && panels() ? p.inputStages : std::min(p.depth, panels());
   }
-  int64_t outputSlots() const { return p.inter() ? 2 : 1; }
-  int64_t cSlots() const { return p.inter() ? p.inputStages : 1; }
+  int64_t outputSlots() const { return p.inter() && !p.overlap() ? 2 : 1; }
+  int64_t cSlots() const {
+    return p.inter() && !p.overlap() ? p.inputStages : 1;
+  }
   int64_t reg(const Instruction &i, int64_t tile) const {
     if (i.reg < BDLTargetInfo::mRegs || p.accGroups == 1)
       return i.reg;
@@ -58,7 +62,11 @@ struct Layout {
   static int64_t bankBase(int64_t bank) {
     return BDLTargetInfo::engineBase + bank * BDLTargetInfo::bankSize;
   }
+  // The overlap schedule stores the product separately from the C addend.
+  int64_t product() const { return bankBase(2); }
   int64_t c(int64_t slot = 0) const {
+    if (p.overlap())
+      return product() + cdBytes();
     if (p.banks == "colored")
       return bankBase(slot) +
              llvm::alignTo(aBytes() + bBytes(), BDLTargetInfo::pageSize);
@@ -72,6 +80,8 @@ struct Layout {
     return p.banks == "compact" ? aBytes() + bBytes() : BDLTargetInfo::bankSize;
   }
   int64_t a(int64_t slot) const {
+    if (p.overlap())
+      return b(slot & ~1LL) + 2 * bBytes() + (slot & 1) * aBytes();
     if (p.banks == "colored")
       return bankBase(slot);
     // The third pair shares bank 0 with C, on separate pages.
@@ -82,7 +92,7 @@ struct Layout {
   // Static input slots alternate by panel. For odd panel counts the first
   // slot flips at a tile boundary, or a stripe boundary for resident input.
   int64_t address(const Instruction &i, int64_t tile, int64_t outer) const {
-    if (!p.inter() || !i.addr)
+    if (p.overlap() || !p.inter() || !i.addr)
       return i.addr;
     if (i.role == "C")
       return i.addr + c(tile % cSlots()) - c();
@@ -99,6 +109,14 @@ struct Layout {
     return i.addr + (i.addr < a(1) ? slotStep() : -slotStep());
   }
   int64_t b(int64_t slot) const {
+    // The low K512 group occupies the start of bank 1, the high group
+    // the end of bank 0. Each contains two packed B then two packed A.
+    if (p.overlap()) {
+      int64_t base = bankBase(1);
+      if (slot >= 2)
+        base -= 2 * (aBytes() + bBytes());
+      return base + (slot & 1) * bBytes();
+    }
     // Rotate B in reverse order (0, 2, 1). Every bank has its own
     // non-overlapping A/B/C regions. B's phase may advance by stripe.
     if (p.banks == "colored" && slot)
@@ -110,6 +128,8 @@ struct Layout {
 // Return the first failed proof or the empty string on success. The planner
 // can retry a smaller candidate without suppressing diagnostics globally.
 std::string verifyPlan(const BDLPlan &plan);
+// The caller must validate the physical layout before checking the issues.
+std::string verifyPanelPipeline(const BDLPlan &plan);
 // Wait placement changes the issue list directly, with no extra IR metadata.
 enum class WaitPlacement { Original, EarlyInput, LateWrite, Edges };
 // Overlap the first input transfers with C, or choose a first-panel MMA

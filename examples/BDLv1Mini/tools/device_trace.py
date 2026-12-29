@@ -65,6 +65,12 @@ def verify_rvv_ack(query, shift, unbind):
     return rd
 
 
+def verify_rvv_arrival(query, arrival):
+    """v.arrive uses the master selected by the immediately preceding query."""
+    if query & 0xFC0FFFFF != 0x200B or arrival != query | (1 << 26):
+        raise ValueError("v.arrive requires a matching v.inquire")
+
+
 def _issue(word, regs):
     """Keep literal instruction fields, resolving only integer registers."""
     opcode = word & 127
@@ -79,10 +85,12 @@ def _issue(word, regs):
         return word & ~0xF8000, regs[src]
     if opcode == 0x57 and (word >> 12) & 7 == 7:  # vsetvli
         dst = (word >> 7) & 31
-        if not src or not dst or regs[src] is None:
+        wide = word >> 20 == 0xD3  # e32/m8, VL=64
+        if not src or (not dst and not wide) or regs[src] is None:
             raise ValueError("invalid vsetvli register")
         avl = regs[src]
-        regs[dst] = min(avl, 8)  # e32/m1, VLEN=256, AVL a multiple of 8
+        if dst:
+            regs[dst] = min(avl, 64 if wide else 8)
         return word & ~0xF8F80, avl
     return (word,)
 
@@ -133,13 +141,17 @@ def _execute(body, *, on_scalar=None):
         following, word, op, args = code[pc]
         taken = None
         if word & 0xFC00707F == 0x200B:  # v.inquire
-            if following not in code or code[following][0] not in code:
+            if following not in code:
                 raise ValueError("truncated v.inquire acknowledgement")
             next_pc, shift, _, _ = code[following]
-            rd = verify_rvv_ack(word, shift, code[next_pc][1])
-            # Use a nonzero masterId/phaseValid result. The scalar shift must
-            # actually clear the register before the control write.
-            regs[rd] = 0x1F
+            if word & 0xF80:
+                if next_pc not in code:
+                    raise ValueError("truncated v.inquire acknowledgement")
+                rd = verify_rvv_ack(word, shift, code[next_pc][1])
+                # The shift must clear the nonzero masterId/phaseValid result.
+                regs[rd] = 0x1F
+            else:
+                verify_rvv_arrival(word, shift)
             yield pc, (word & ~0xF80,)
             gap = 0
         elif word & 127 in (0x0B, 0x2B, 7, 0x27, 0x57, 0x73, 0x0F):
@@ -262,9 +274,9 @@ def _expected(plan, spm_base=0x10000000):
             rd = insn["reg"] + (16 if insn["role"] == "B" else 0)
             base = 0xA800002B if op == "rvm.load" else 0xAC00002B
             yield base | (rd << 7), insn["addr"] + delta, insn["stride"]
-        elif op == "rvm.mma":
+        elif op in ("rvm.mma", "rvm.mul"):
             yield (
-                0x9400002B
+                (0x9400002B if op == "rvm.mma" else 0xD800002B)
                 | (insn["reg"] << 7)
                 | (insn["lhs"] << 15)
                 | (insn["rhs"] << 20),
@@ -313,6 +325,16 @@ def _expected(plan, spm_base=0x10000000):
             yield (0x200B | (eid << 20),) if rvv_events else (0x81102073,)
         elif op == "rvm.arrive":
             yield 0x0010300B | (eid << 22), 0
+        elif op == "rvv.arrive":
+            yield (0x200B | (eid << 20),)
+            yield 0x0400200B | (eid << 20), 0
+        elif op == "rvv.add":
+            yield 0x0D307057, 64
+            for offset in range(0, insn["count"] * 4, 256):
+                yield 0x02006407, insn["lhs"] + delta + offset
+                yield 0x02006807, insn["rhs"] + delta + offset
+                yield (0x02880457,)
+                yield 0x02006427, insn["addr"] + delta + offset
         elif op == "rvv.relu":
             for idx in range(0, insn["count"], 8):
                 yield 0x0D007057, insn["count"] - idx

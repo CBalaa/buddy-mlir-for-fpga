@@ -5,6 +5,7 @@
 
 import sys
 from pathlib import Path
+from unittest import TestCase
 
 sys.path.insert(
     0,
@@ -12,7 +13,13 @@ sys.path.insert(
         Path(__file__).resolve().parents[2] / "examples" / "BDLv1Mini" / "tools"
     ),
 )
-from device import inspect_dump, inspect_setup, selftest_config, uart_divisor
+from device import (
+    inspect_dump,
+    inspect_kernel_setup,
+    inspect_setup,
+    selftest_config,
+    uart_divisor,
+)
 
 KERNEL = """
 #define BDL_M 16
@@ -57,7 +64,7 @@ else:
 
 # An excerpt with each kind of static issue site. The plan verifier checks
 # dynamic dependencies separately.
-WORDS = [
+PROLOGUE = [
     0xD640002B,
     0xD606802B,
     0xD626802B,
@@ -67,6 +74,9 @@ WORDS = [
     0x0007100B,
     0x1800000B,
     0x0CB6000B,
+]
+WORDS = [
+    *PROLOGUE,
     0x0025B00B,
     0x0030300B,
     0x81102073,
@@ -111,6 +121,93 @@ for before, after, reason in (
     else:
         raise AssertionError(f"accepted {before} -> {after}")
 
+# The overlap program replaces the C seed by an overwriting multiply and
+# adds C in RVV. Keep a single four-row chunk and its completion handshake.
+PANEL = """
+#define BDL_M 64
+#define BDL_N 64
+#define BDL_K 1024
+#define BDL_TM 32
+#define BDL_TN 64
+#define BDL_TK 256
+#define BDL_NK 1
+#define BDL_INIT 1
+#define BDL_INPLACE 0
+#define BDL_RELU 0
+#define BDL_PANEL_PIPELINE 1
+#define BDL_RVV_EVENTS 1
+bdl_config();
+bdl_bind(0);
+bdl_dma_a(0, 0, 268533760, m, 0);
+bdl_wait(0, 1);
+bdl_clear(0);
+bdl_ack(0);
+bdl_unbind(0);
+bdl_mload_a(0, 268533760, 256);
+bdl_mload_b(4, 268500992, 256);
+bdl_mul(8, 0, 4);
+bdl_mma(8, 0, 4);
+bdl_mstore(8, 268566528, 256);
+bdl_m_arrive(2);
+bdl_v_add(268632064, 268566528, 268574720, 256);
+bdl_bind(7);
+bdl_v_arrive(7);
+"""
+PANEL_WORDS = [
+    *PROLOGUE,
+    0x0805A00B,  # v.wfe 0
+    0x0C00200B,
+    0x0000260B,
+    0x00565613,
+    0x0006100B,
+    0xA8B8802B,
+    0xA8B60A2B,
+    0xD840042B,
+    0x9440042B,
+    0xAD06042B,
+    0x0090300B,
+]
+PANEL_DUMP = (
+    "0000000080000234 <bdl_program>:\n"
+    + "".join(
+        f"  {4 * i:x}: {w:08x} .insn\n" for i, w in enumerate(PANEL_WORDS)
+    )
+    + "  100: 0d367057 vsetvli zero,a2,e32,m8,ta,ma\n"
+    + "".join(
+        f"  {0x104 + 4 * i:x}: {word}\n"
+        for i, word in enumerate(
+            [
+                "02076407 vle32.v",
+                "0206e807 vle32.v",
+                "02880457 vadd.vv",
+                "0207e427 vse32.v",
+            ]
+            * 4
+        )
+    )
+    + """  144: 0707900b .insn
+  148: 0070200b .insn
+  14c: 0470200b .insn
+"""
+)
+assert inspect_dump(PANEL_DUMP, PANEL)["vadd.vv"] == 4
+for before, after, reason in (
+    ("d840042b", "9440042b", "mul"),  # accumulating into an old Acc
+    ("0d367057", "0d067057", "RVV add"),  # m1 instead of m8
+    ("0206e807", "0206e407", "RVV add"),  # C clobbers the product
+    ("02880457", "02840457", "RVV add"),  # both sources are v8
+    ("0207e427", "0207e827", "RVV add"),  # store C instead of D
+    ("0070200b", "0060200b", "matching v.inquire"),
+    ("0070200b", "00000013", "matching v.inquire"),
+    ("0470200b", "0470a00b", "matching v.inquire"),
+):
+    try:
+        inspect_dump(PANEL_DUMP.replace(before, after), PANEL)
+    except ValueError as error:
+        assert reason in str(error), error
+    else:
+        raise AssertionError(f"accepted {before} -> {after}")
+
 SETUP = """
 000000008000096e <boot_main>:
     80000ade: 3007a073 csrs mstatus,a5
@@ -120,7 +217,7 @@ SETUP = """
     80000e54: 00e7800b .insn 4, 0x00e7800b
     80000e58: 80005073 csrwi 0x800,0
 """
-inspect_setup(SETUP, True)
+assert inspect_setup(SETUP, True) == 1
 for word, message in (("8040d073", "LSU"), ("00e7800b", "DMA bypass")):
     try:
         inspect_setup(SETUP.replace(word, "00000013"), True)
@@ -128,6 +225,50 @@ for word, message in (("8040d073", "LSU"), ("00e7800b", "DMA bypass")):
         assert message in str(error)
     else:
         raise AssertionError(f"bad initialization accepted without {word}")
+
+raises = TestCase().assertRaisesRegex
+EARLY = SETUP.replace("8040d073", "80405073")
+PLAN = {"panel_pipeline": "overlap", "event_consumer": "rvv"}
+RVV_ONLY = PANEL.replace("#define BDL_PANEL_PIPELINE 1\n", "")
+for kernel, plan, expected, correct, wrong in (
+    (PANEL, PLAN, 0, EARLY, SETUP),
+    (RVV_ONLY, {"event_consumer": "rvv"}, 1, SETUP, EARLY),
+    (KERNEL, {}, 1, SETUP, EARLY),
+):
+    cfg = selftest_config(kernel)
+    # CSRRS with rs1=x0 reads the mode and does not overwrite it.
+    read = "    80000e5c: 80402573 csrr a0,0x804\n"
+    assert inspect_kernel_setup(correct + read, kernel, cfg, plan) == expected
+    missing = correct.replace("80405073", "00000013").replace(
+        "8040d073", "00000013"
+    )
+    for invalid in (wrong, missing, correct.replace("80305073", "00000013")):
+        with raises(ValueError, "LSU"):
+            inspect_kernel_setup(invalid, kernel, cfg, plan)
+    for word in ("80405073", "8040d073", "80401073", "8040a073", "8040f073"):
+        with raises(ValueError, "LSU"):
+            inspect_kernel_setup(
+                correct + f"    80000e5c: {word} .insn\n", kernel, cfg, plan
+            )
+
+with raises(ValueError, "panel pipeline"):
+    inspect_kernel_setup(SETUP, RVV_ONLY, selftest_config(RVV_ONLY), PLAN)
+with raises(ValueError, "panel pipeline"):
+    inspect_kernel_setup(
+        EARLY, PANEL, selftest_config(PANEL), {"event_consumer": "rvv"}
+    )
+with raises(ValueError, "without ReLU"):
+    inspect_kernel_setup(EARLY, PANEL, selftest_config(KERNEL), PLAN)
+with raises(ValueError, "RVV events"):
+    inspect_kernel_setup(
+        EARLY,
+        PANEL.replace("RVV_EVENTS 1", "RVV_EVENTS 0"),
+        selftest_config(PANEL),
+        PLAN,
+    )
+assert inspect_setup(SETUP.replace("8040d073", "00000013"), False) is None
+with raises(ValueError, "unexpected RVV"):
+    inspect_setup(EARLY, False)
 
 assert uart_divisor(18_432_000) == 10
 assert uart_divisor(20_275_200) == 11

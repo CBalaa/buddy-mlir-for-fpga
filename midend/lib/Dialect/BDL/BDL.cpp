@@ -108,11 +108,15 @@ template <typename IO, typename P> void config(IO &io, P &p) {
     if constexpr (std::is_same_v<IO, Reader>) {
       if (io.dict.get("event_consumer"))
         io("event_consumer", p.eventConsumer);
+      if (io.dict.get("panel_pipeline"))
+        io("panel_pipeline", p.panelPipeline);
       if (io.dict.get("defer_drain"))
         io("defer_drain", p.deferDrain);
     } else {
       if (p.eventConsumer != "rvm")
         io("event_consumer", p.eventConsumer);
+      if (p.panelPipeline != "off")
+        io("panel_pipeline", p.panelPipeline);
       if (p.deferDrain)
         io("defer_drain", p.deferDrain);
     }
@@ -163,17 +167,22 @@ template <typename IO, typename I> bool issue(IO &io, I &i) {
     io("count", i.count);
     io("first", i.first);
   } else if (op == "event.bind" || op == "event.clear" || op == "event.ack" ||
-             op == "event.unbind" || op == "rvm.arrive") {
+             op == "event.unbind" || op == "rvm.arrive" || op == "rvv.arrive") {
     io("id", i.id);
   } else if (op == "rvm.load" || op == "rvm.store") {
     io("reg", i.reg);
     io("addr", i.addr);
     io("stride", i.stride);
     io("role", i.role);
-  } else if (op == "rvm.mma") {
+  } else if (op == "rvm.mma" || op == "rvm.mul") {
     io("reg", i.reg);
     io("lhs", i.lhs);
     io("rhs", i.rhs);
+  } else if (op == "rvv.add") {
+    io("addr", i.addr);
+    io("lhs", i.lhs);
+    io("rhs", i.rhs);
+    io("count", i.count);
   } else if (op == "rvv.relu") {
     io("addr", i.addr);
     io("count", i.count);

@@ -162,8 +162,10 @@ def track(plan, instructions):
     counts = Counter()
     events = {}
     pending = {}
+    pending_vector = {}
     vector = None
     independent = bool(plan.get("drain_at"))
+    overlap = plan.get("panel_pipeline") == "overlap"
 
     for inst in instructions:
         op = inst["op"]
@@ -172,34 +174,39 @@ def track(plan, instructions):
             events[eid] = _Event()
         event = events.get(eid)
         if event:
-            if op in ("dma.load", "dma.store", "m.arrive"):
+            if op in ("dma.load", "dma.store", "m.arrive", "v.arrive"):
                 event.arrivals.append(inst)
             elif op in ("m.wfe", "v.wfe"):
                 event.wait = inst
             elif op in ("m.clear", "v.clear"):
                 event.clear = inst
-            elif op in ("m.csr", "v.inquire"):
+            elif op in ("m.csr", "v.inquire") and not inst.get("master"):
                 event.ack = inst
             elif op == "event.unbind":
                 event.unbind = inst
                 del events[eid]
 
-        if op == "m.arrive" or (
+        if op in ("m.arrive", "v.arrive") or (
             op == "m.wfe" and eid == 0 and plan["mode"] == "merge-ab-drain"
         ):
-            # Snapshot the matrix prefix here, never at a delayed E2 wait.
-            for gen in pending.values():
-                accesses = gen.writes if gen.slot["role"] == "D" else gen.reads
+            # Capture the publishing engine's prefix at arrival, not at
+            # the later acknowledgement. P flows from RVM to RVV.
+            prefix = pending_vector if op == "v.arrive" else pending
+            for gen in prefix.values():
+                writer = gen.slot["role"] == "D" or (
+                    gen.slot["role"] == "P" and op == "m.arrive"
+                )
+                accesses = gen.writes if writer else gen.reads
                 # A timed m.arrive may report a shorter proven prefix.
                 # Never extend its coverage based on wall-clock proximity.
                 limit = inst.get("covers_through", inst["sequence"])
                 if limit is None or accesses[-1]["sequence"] > limit:
                     continue
-                if gen.slot["role"] == "D":
+                if writer:
                     gen.ready = _Proof(event, inst)
                 else:
                     gen.release = _Proof(event, inst)
-            pending.clear()
+            prefix.clear()
         elif op == "fence" and vector:
             vector.fence = _Proof(source=inst)
             vector = None
@@ -223,16 +230,19 @@ def track(plan, instructions):
         if not slot or slot["role"] != inst["role"]:
             raise ValueError("SPM access does not match any physical slot")
         key = slot["addr"]
+        produces = op == "m.store" or (overlap and op == "v.store")
         if op == "dma.load" or (
-            op == "m.store" and (key not in current or current[key].reads)
+            produces and (key not in current or current[key].reads)
         ):
             # E2 and E3 can span different loop backedges. A short modeled
             # latency cannot substitute for observing this slot's release.
-            if independent and key in current:
+            if (independent or overlap) and key in current:
                 released = current[key].release.event
                 if not released or not released.unbind:
                     raise ValueError(
-                        "SPM overwrite before E2/E3 acknowledgement"
+                        "SPM overwrite before release acknowledgement"
+                        if overlap
+                        else "SPM overwrite before E2/E3 acknowledgement"
                     )
             current[key] = _Generation(slot, counts[key])
             counts[key] += 1
@@ -240,7 +250,9 @@ def track(plan, instructions):
         if key not in current:
             raise ValueError("SPM consumption without a producer")
         gen = current[key]
-        if independent and op in ("m.load", "dma.store"):
+        if (independent and op in ("m.load", "dma.store")) or (
+            overlap and op in ("m.load", "v.load", "dma.store")
+        ):
             ready = gen.ready.event
             if not ready or not ready.unbind:
                 raise ValueError("SPM read before producer acknowledgement")
@@ -264,6 +276,13 @@ def track(plan, instructions):
             gen.reads.append(inst)
             gen.release = _Proof()
             pending[key] = gen
+        elif overlap and op == "v.load":
+            gen.reads.append(inst)
+            gen.release = _Proof()
+            pending_vector[key] = gen
+        elif overlap and op == "v.store":
+            gen.writes.append(inst)
+            pending_vector[key] = gen
         elif op == "v.load":
             gen.vector_reads.append(inst)
         elif op == "v.store":

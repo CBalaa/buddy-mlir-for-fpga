@@ -120,12 +120,19 @@ static void setup_board(void) {
   if (dma_bind_port(&port) != DMA_OK)
     fail(3);
   if (BDL_RELU || BDL_RVV_EVENTS)
-    // §5.2. Establish a linear view and acknowledge vector memory requests
-    // at LSU retirement. The separate RVV fence still precedes DMA store.
+    // §5.2. The panel pipeline acknowledges RVV memory requests at decode
+    // so the scalar core can keep issuing matrix work. Its RVV completion
+    // event still gates DMA writeback. Other paths acknowledge at LSU
+    // retirement and ReLU keeps its fence before DMA writeback.
     __asm__ volatile("csrs mstatus, %0\n\t"
                      "csrwi 0x802, 0\n\t"
                      "csrwi 0x803, 0\n\t"
-                     "csrwi 0x804, 1" ::"r"(3UL << 9)
+#if BDL_PANEL_PIPELINE
+                     "csrwi 0x804, 0"
+#else
+                     "csrwi 0x804, 1"
+#endif
+                     ::"r"(3UL << 9)
                      : "memory");
 }
 
@@ -161,7 +168,13 @@ static uint64_t cycle(void) {
   return value;
 }
 
+// A full-call benchmark times the setup, final fence and status checks in
+// its caller. Keep the self-test's inner timer out of that measurement.
+#ifdef BDL_EXTERNAL_TIMER
+static void execute(void) {
+#else
 static uint64_t execute(void) {
+#endif
   BDL_WRITE(0, (DMA_OP_CSRC << 6) | DMA_STATUS, DMA_STATUS_W1C_MASK);
   BDL_WRITE(0, DMA_SPM_ADDR_H, 0);
   BDL_WRITE(0, DMA_COOR_H, 0);
@@ -171,10 +184,14 @@ static uint64_t execute(void) {
   BDL_WRITE(0, DMA_BYPASS_CFG, 0);
   __asm__ volatile("csrwi 0x800, 0" ::: "memory");
   bdl_fence();
+#ifndef BDL_EXTERNAL_TIMER
   uint64_t start = cycle();
+#endif
   bdl_program();
   bdl_fence();
+#ifndef BDL_EXTERNAL_TIMER
   uint64_t elapsed = cycle() - start;
+#endif
   uintptr_t ame, dma;
   __asm__ volatile("csrr %0, 0x800" : "=r"(ame)::"memory");
   __asm__ volatile(".insn i 0x0b, 0, %0, x0, %1"
@@ -193,7 +210,9 @@ static uint64_t execute(void) {
   if ((BDL_RELU || BDL_RVV_EVENTS) &&
       (*(volatile uint32_t *)(RA_RVV_DEBUG_BASE + 0x29c) & 0xf))
     fail(0x23);
+#ifndef BDL_EXTERNAL_TIMER
   return elapsed;
+#endif
 }
 
 #endif

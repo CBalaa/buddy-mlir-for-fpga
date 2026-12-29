@@ -49,6 +49,8 @@ def _commands(plan):
             )
         elif kind in ("rvm.load", "rvm.store"):
             role = op["role"]
+            if kind == "rvm.store" and plan.get("panel_pipeline") == "overlap":
+                role = "P"
             rows = w if role == "B" else h
             row_bytes = k if role in ("A", "B") else w * 4
             yield dict(
@@ -61,7 +63,9 @@ def _commands(plan):
                 rows=rows,
                 bytes=rows * row_bytes,
             )
-        elif kind == "rvm.mma":
+        elif kind in ("rvm.mma", "rvm.mul"):
+            if kind == "rvm.mul":
+                info["overwrite"] = True
             yield dict(
                 info,
                 op="m.mma",
@@ -70,6 +74,23 @@ def _commands(plan):
                 rhs=op["rhs"],
                 work=h * w * k,
             )
+        elif kind == "rvv.add":
+            yield dict(info, op="v.setvl", work=64)
+            for offset in range(0, op["count"] * 4, 256):
+                row = dict(info, work=64, bytes=256, rows=1, stride=256)
+                yield dict(
+                    row, op="v.load", reg=8, addr=op["lhs"] + offset, role="P"
+                )
+                yield dict(
+                    row, op="v.load", reg=16, addr=op["rhs"] + offset, role="C"
+                )
+                yield dict(info, op="v.add", reg=8, lhs=8, rhs=16, work=64)
+                yield dict(
+                    row, op="v.store", reg=8, addr=op["addr"] + offset, role="D"
+                )
+        elif kind == "rvv.arrive":
+            yield dict(info, op="v.inquire", event=op["id"], master=True)
+            yield dict(info, op="v.arrive", event=op["id"])
         elif kind == "rvv.relu":
             for i in range(0, op["count"], 8):
                 vl = min(8, op["count"] - i)
@@ -112,7 +133,7 @@ def _planned(plan):
     # register allocations, spills, loop and address costs need a real dump.
     vector = plan.get("event_consumer", "rvm") == "rvv"
     for issue in _commands(plan):
-        if issue["op"] == "v.inquire":
+        if issue["op"] == "v.inquire" and not issue.get("master"):
             issue["dst"] = "ack"
         if issue["op"] == "event.unbind":
             yield {
@@ -136,7 +157,7 @@ def _operands(word, mnemonic, args, issue):
         dst = None
         if op in ("m.load", "m.store"):
             src = [REGISTERS[(word >> shift) & 31] for shift in (15, 20)]
-        elif op not in ("m.mma", "v.max", "fence", "m.csr"):
+        elif op not in ("m.mma", "v.max", "v.add", "fence", "m.csr"):
             src = [REGISTERS[(word >> 15) & 31]]
         if op in ("v.setvl", "v.inquire"):
             dst = REGISTERS[(word >> 7) & 31]

@@ -102,6 +102,7 @@ class _Events:
         self.ack = {}
         self.generation = Counter()
         self.unbound = Counter()
+        self.master = None
         for e, dates in (arrivals or {}).items():
             if (
                 type(e) is not int
@@ -127,11 +128,22 @@ class _Events:
         i["generation"] = self.generation[e]
         if self.complete and op != "event.bind" and e not in self.bound:
             raise ValueError(f"{op} on unbound Event E{e}")
+        if op == "v.inquire":
+            self.master = e, self.generation[e]
+            if i.get("master"):
+                # A query with rd=x0 only selects the producer master.
+                return
         if op == "event.bind":
             if e in self.bound or self.arrivals[e]:
                 raise ValueError("Event rebound before unbind")
             self.bound.add(e)
         elif op in ARRIVE:
+            if (
+                op == "v.arrive"
+                and self.complete
+                and self.master != (e, self.generation[e])
+            ):
+                raise ValueError("v.arrive without matching v.inquire")
             if e in self.wait:
                 raise ValueError("arrival after Event wait")
             self.arrivals[e].append(i["event_time"])
@@ -223,10 +235,14 @@ class _Resources:
         elif op in ("m.store", "v.store"):
             reads = [dest]
         elif op == "m.mma":
-            reads = [dest, i["lhs"], i["rhs"]]
+            reads = [i["lhs"], i["rhs"]]
+            if not i.get("overwrite"):
+                reads.append(dest)
             writes = [dest]
         elif op in ("v.add", "v.max"):
             reads = [i.get("lhs", dest)]
+            if "rhs" in i:
+                reads.append(i["rhs"])
             writes = [dest]
         earliest = max(i["dispatch"], self.free[unit])
         start = earliest
@@ -325,6 +341,7 @@ class _Machine:
         )
         self.issued = self.next_cycle = self.retire = self.matrix_pending = 0
         self.vector_memory_pending = self.vector_memory_gate = 0
+        self.vector_control = 0
         self.prefix = {}
         self.barrier = 0
         self.reason = "scalar_ack"
@@ -396,16 +413,26 @@ class _Machine:
         delays = Counter()
         if op in CONTROL:
             i["unit"] = engine + ".control"
-            start = max(ready, self.finish[engine])
+            # Vector event commands are ordered. Only v.arrive includes
+            # the completion of earlier vector arithmetic and memory in
+            # that dependency. A v.wfe can arm while they are in flight.
+            if engine == "rvv" and op != "v.arrive":
+                start = max(ready, self.vector_control)
+            else:
+                start = max(ready, self.finish[engine])
             if op in WAIT:
                 delays["event_wait"] = max(0, i["event_time"] - start)
                 i["finish"] = max(start, i["event_time"]) + 1
             else:
                 i["finish"] = start + 1
             i["start"] = start
+            if engine == "rvv":
+                self.vector_control = i["finish"]
             if op in ARRIVE:
                 i["covers_through"] = self.prefix.get(engine)
-            if op != "m.arrive" or self.p["drain_on_arrive"]:
+            if op not in ("m.arrive", "v.arrive") or (
+                op == "m.arrive" and self.p["drain_on_arrive"]
+            ):
                 self.dispatch[engine] = i["finish"]
                 delays[engine + "_drain"] = start - ready
             else:
@@ -423,7 +450,7 @@ class _Machine:
     def _response(self, i, engine):
         op = i["op"]
         # WFE relinquishes its CPU credit while blocking local dispatch.
-        if op in ACK or op == "fence":
+        if (op in ACK and not i.get("master")) or op == "fence":
             completed = i["finish"]
             self.barrier = completed
             self.reason = "fence" if op == "fence" else "scalar_ack"

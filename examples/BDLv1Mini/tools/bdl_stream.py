@@ -79,6 +79,7 @@ class Program:
         self.stationary = "B" if self.nm else "A"
         self.cd_bytes = 4 * tm * tn
         self.independent = bool(plan.get("drain_at"))
+        self.overlap = plan.get("panel_pipeline", "off") == "overlap"
         self.input_stages = plan.get("input_stages", 2)
         self.acc_groups = plan.get("acc_groups", 1)
         self.acc_count = (tm // 16) * (tn // 16)
@@ -92,7 +93,28 @@ class Program:
             raise ValueError(
                 "colored SPM requires three independent input stages"
             )
-        if self.independent:
+        if self.overlap:
+            if (
+                self.independent
+                or plan["pipeline"] != "both"
+                or not self.nm
+                or plan.get("event_consumer") != "rvv"
+                or plan["mode"] != "double-buffer"
+                or not plan["resident"]
+                or (tm, tn, tk, plan["k"]) != (32, 64, 256, 1024)
+                or plan["m"] % tm
+                or plan["n"] % tn
+                or not plan["nk"]
+                or not plan["init"]
+                or plan["inplace"]
+                or plan["relu"]
+            ):
+                raise ValueError("invalid panel overlap plan")
+            self.slots = {
+                (s["role"], s["slot"]): s["addr"]
+                for s in plan["resources"]["spm"]
+            }
+        elif self.independent:
             self._check_independent()
         elif (
             self.input_stages != 2
@@ -223,6 +245,8 @@ class Program:
 
     def readers(self, role, m):
         """Number of physical reads of one SPM generation, across all tiles."""
+        if self.overlap and role in ("C", "P"):
+            return self.cd_bytes // (256 * 4)
         if role == "C":
             return self.acc_count
         if role == "D":
@@ -250,25 +274,52 @@ class Program:
     def acc_base(self, tile):
         return 8 + (tile % self.acc_groups) * self.acc_count
 
+    def panel_at(self, insn):
+        """Resolve a matrix operand from the physical K256 slot it reads."""
+        role = insn["role"]
+        size = self.plan["tm" if role == "A" else "tn"] * self.plan["tk"]
+        for panel in range(self.panels):
+            offset = insn["addr"] - self.slots[role, panel]
+            if 0 <= offset < size:
+                return panel
+        raise ValueError("load outside panel allocation")
+
     def check_registers(self, owners, operands, insn, tile):
         """Follow M generations and each Acc's K position in RVM order."""
         reg = insn["reg"]
         tk = self.plan["tk"]
         row, col = divmod(reg - self.acc_base(tile), self.plan["tn"] // 16)
-        if insn["op"] == "rvm.mma":
+        if self.overlap and insn["op"] == "rvm.mul":
+            if reg in owners or not 8 <= reg < 16:
+                raise ValueError("Acc overwrite before previous store")
+            owners[reg] = tile, 0
+        if insn["op"] in ("rvm.mma", "rvm.mul"):
             owner, k = owners.get(reg, (None, None))
             if owner != tile:
                 raise ValueError("MMA uses wrong Acc generation")
             for key, role, index in (("lhs", "A", row), ("rhs", "B", col)):
-                offset = 16 * index * tk + k
-                if operands.get(insn[key]) != (tile, role, offset):
+                offset = 16 * index * tk + k % tk
+                if operands.get(insn[key]) != (tile, role, k // tk, offset):
                     raise ValueError("MMA uses stale M operand or wrong K step")
             owners[reg] = tile, k + 32
             return
         role = insn["role"]
-        offset = insn["addr"] - self.slot_base(role, tile)
+        panel = 0
+        if self.overlap:
+            if role in ("A", "B"):
+                panel = self.panel_at(insn)
+                if not 0 <= reg < 8 or insn["stride"] != tk:
+                    raise ValueError(
+                        "invalid overlap operand register or stride"
+                    )
+            elif insn["op"] != "rvm.store" or role != "D":
+                raise ValueError("invalid matrix access in overlap program")
+            base = self.slots["P" if role == "D" else role, panel]
+        else:
+            base = self.slot_base(role, tile)
+        offset = insn["addr"] - base
         if role in ("A", "B"):
-            operands[reg] = tile, role, offset
+            operands[reg] = tile, role, panel, offset
             return
         if offset != 64 * (row * self.plan["tn"] + col):
             raise ValueError("wrong Acc microtile address")
@@ -276,10 +327,15 @@ class Program:
             if reg in owners:
                 raise ValueError("Acc overwrite before previous store")
             owners[reg] = tile, 0
-        elif owners.pop(reg, None) != (tile, tk):
+        elif owners.pop(reg, None) != (
+            tile,
+            self.plan["k"] if self.overlap else tk,
+        ):
             raise ValueError("store uses wrong or incomplete Acc generation")
 
-    def dma_event(self, desc):
+    def dma_event(self, desc, panel=0):
+        if self.overlap:
+            return (panel // 2, panel // 2, 5, 2)[desc]
         return (0, 0, int(self.input_events == "split"), 3)[desc]
 
     def needs_drain(self, desc):
@@ -380,8 +436,11 @@ class Program:
                 ):
                     continue
             elif op == "event.wait" and insn["first"] and (inner or reuse_a):
-                insn = dict(insn, count=insn["count"] - 1)
-            if self.cross:
+                # Both K256 slices of the resident B half are already live.
+                insn = dict(
+                    insn, count=insn["count"] - (2 if self.overlap else 1)
+                )
+            if self.cross and not self.overlap:
                 insn = self.rotate(insn, tile, outer)
             yield pc, m, n, insn
 
@@ -403,10 +462,11 @@ class Program:
         for tile in range(self.total):
             for step in self.iteration(tile):
                 _, m, n, insn = step
-                if self.independent and insn["op"] in (
+                if (self.independent or self.overlap) and insn["op"] in (
                     "rvm.load",
                     "rvm.store",
                     "rvm.mma",
+                    "rvm.mul",
                 ):
                     self.check_registers(
                         owners, operands, insn, self.ordinal(m, n)

@@ -77,6 +77,23 @@ static void bdl_mma(unsigned r, unsigned a, unsigned b) {
         acc[r - 8][i][j] += matrices[a][i][k] * matrices[b][j][k];
 }
 
+static void bdl_mul(unsigned r, unsigned a, unsigned b) {
+  assert(r >= 8 && r < 16);
+  memset(acc[r - 8], 0, sizeof(acc[r - 8]));
+  bdl_mma(r, a, b);
+}
+
+static void bdl_v_add(unsigned dst, unsigned lhs, unsigned rhs, unsigned n) {
+  assert(n == 256);
+  for (unsigned i = 0; i < n; ++i) {
+    uint32_t a, b;
+    memcpy(&a, at(lhs + 4 * i, 4), 4);
+    memcpy(&b, at(rhs + 4 * i, 4), 4);
+    a += b;
+    memcpy(at(dst + 4 * i, 4), &a, 4);
+  }
+}
+
 static void bdl_relu(unsigned addr, unsigned n) {
   for (unsigned i = 0; i < n; i++) {
     int32_t x;
@@ -98,6 +115,8 @@ static void bdl_m_arrive(unsigned id) {
   assert(id < 64 && events[id] == BOUND);
   ++arrivals[id];
 }
+
+#define bdl_v_arrive bdl_m_arrive
 
 static void bdl_wait(unsigned id, unsigned count) {
   assert(id < 64 && events[id] == BOUND && count && arrivals[id] == count);
@@ -149,7 +168,22 @@ static void transfer(unsigned store, unsigned desc, unsigned event,
   assert(desc < 4 && heights[desc] == rows && col <= UINT16_MAX &&
          col + width <= widths[desc]);
   assert(store == (desc == 3) && event < 64 && addr % 32 == 0);
-  assert(events[event] == BOUND && descriptor_event[desc] == -1);
+  assert(events[event] == BOUND);
+#if BDL_PANEL_PIPELINE
+  // One binding covers two adjacent K256 subtiles per immutable descriptor.
+  static unsigned first[4], extent[4];
+  unsigned size = height * width * bytes[desc];
+  if (descriptor_event[desc] == -1) {
+    first[desc] = addr;
+    extent[desc] = size;
+  } else {
+    assert(desc < 2 && descriptor_event[desc] == (int)event && extent[desc]);
+    assert(addr + size <= first[desc] || first[desc] + extent[desc] <= addr);
+    extent[desc] = 0;
+  }
+#else
+  assert(descriptor_event[desc] == -1);
+#endif
   descriptor_event[desc] = (int)event;
   assert(BDL_COORD_ROW(row, rows) <= UINT16_MAX &&
          BDL_COORD_SLICE(row, rows) <= UINT16_MAX);

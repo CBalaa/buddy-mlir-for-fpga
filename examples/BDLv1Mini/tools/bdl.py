@@ -465,7 +465,7 @@ def parse_args():
     parser.add_argument(
         "--timing",
         action="store_true",
-        help="enable timing and mapping reports (defaults to --pipeline both)",
+        help="enable timing reports (defaults to --pipeline both, uses V2 for panel overlap)",
     )
     parser.add_argument(
         "--timing-v2",
@@ -533,6 +533,12 @@ def parse_args():
         "--event-consumer",
         choices=("rvm", "rvv"),
         help="issue Event waits on RVM (default) or RVV (cross-tile double-buffer GEMM)",
+    )
+    parser.add_argument(
+        "--panel-pipeline",
+        choices=("off", "overlap"),
+        default="off",
+        help="overlap K512 groups and 32x64 output tiles using RVV waits (K=1024)",
     )
     parser.add_argument(
         "--wait-placement",
@@ -627,6 +633,15 @@ def parse_args():
         parser.error("--check-bin requires --reference")
     if min(args.queue_limits) < 0:
         parser.error("queue limits must be nonnegative")
+    if args.panel_pipeline == "overlap":
+        if args.sw_pipeline != "off":
+            parser.error(
+                "--panel-pipeline=overlap conflicts with --sw-pipeline"
+            )
+        if args.physical_machine is not None:
+            parser.error("panel overlap requires --physical-machine-v2")
+        if args.timing:
+            args.timing_v2 = True
     if args.sw_pipeline != "off" and any(
         getattr(args, key) is not None
         for key in (
@@ -689,6 +704,8 @@ def compile_kernel(args):
             "input_events",
         )
     }
+    if args.panel_pipeline != "off":
+        options["panel_pipeline"] = args.panel_pipeline
     out = args.out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     # Publish only after all selected numerical and machine-code checks pass.
@@ -696,6 +713,7 @@ def compile_kernel(args):
         pipeline = Pipeline(tmp, args.build, args.llvm)
         want_schedule = (
             args.timing
+            or args.panel_pipeline != "off"
             or args.partition != "legacy"
             or args.aref_combine
             or args.aref_sw_pipeline
@@ -750,9 +768,17 @@ def compile_kernel(args):
             ideal=ideal,
         )
         if ideal is not None:
-            result["mapping"] = pipeline.timing(
-                ideal, plan, args.physical_machine
-            )
+            if args.panel_pipeline == "overlap":
+                # The V1 estimator models a single-panel drain. Use V2 for
+                # optional physical timing and retain the logical trace.
+                write_json(pipeline.out / "ideal_schedule.json", ideal)
+                write_json(
+                    pipeline.out / "ideal_metrics.json", ideal["metrics"]
+                )
+            else:
+                result["mapping"] = pipeline.timing(
+                    ideal, plan, args.physical_machine
+                )
             options["aref"] = {
                 k: ideal[k]
                 for k in (

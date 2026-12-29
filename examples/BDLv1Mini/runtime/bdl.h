@@ -63,6 +63,10 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
   __asm__ volatile(".insn r 0x2b, 0, 0x4a, x%0, x%1, x%2" ::"i"(acc), "i"(a),  \
                    "i"(b)                                                      \
                    : "memory")
+#define bdl_mul(acc, a, b)                                                     \
+  __asm__ volatile(".insn r 0x2b, 0, 0x6c, x%0, x%1, x%2" ::"i"(acc), "i"(a),  \
+                   "i"(b)                                                      \
+                   : "memory")
 
 #ifndef BDL_RVV_EVENTS
 #define BDL_RVV_EVENTS 0
@@ -80,7 +84,7 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
 #define bdl_m_arrive(id) BDL_ZERO(3, 4 * (id) + 1)
 #if BDL_RVV_EVENTS
 // RVV0 (bit 4, valid bit 14) leaves unrelated RVM work in flight.
-// m.arrive still produces the explicit E2 drain. The verifier pairs every
+// m.arrive still signals completion of the RVM prefix. The verifier pairs each
 // acknowledgement with its immediate unbind. Emit both in one asm block:
 // v.inquire returns five bits, so the dependent shift creates a real zero
 // register value for Patch15 only after the preceding v.clear has retired.
@@ -88,6 +92,13 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
 #define bdl_wait(id, count) BDL_WRITE(2, 128 + (id), count)
 #define bdl_clear(id) BDL_ZERO(2, 192 + (id))
 #define bdl_ack(id) ((void)0)
+// Manual §5.2 and §5.5. Query the bound event immediately before arrive.
+// Even with rd=x0 the RVV event queue saves masterId and orders the pair.
+#define bdl_v_arrive(id)                                                       \
+  __asm__ volatile(".insn i 0x0b, 2, x0, x0, %0\n\t"                           \
+                   ".insn i 0x0b, 2, x0, x0, %1" ::"i"(id),                    \
+                   "i"(64 + (id))                                              \
+                   : "memory")
 #define bdl_unbind(id)                                                         \
   do {                                                                         \
     uintptr_t reply;                                                           \
@@ -140,6 +151,39 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
         "r"(exec), "i"((DMA_OP_LAUNCH << 6) | DMA_EXEC)                        \
         : "memory");                                                           \
   } while (0)
+
+#ifdef BDL_PANEL_PIPELINE
+// VLEN=256, so e32,m8 holds an entire 64-column row. Each verified add
+// covers four contiguous rows. Increment the three base pointers in place,
+// freeing the scalar registers between chunks of the matrix issue stream.
+#define BDL_ADD_ROW                                                            \
+  "vle32.v v8, (%1)\n\t"                                                       \
+  "vle32.v v16, (%2)\n\t"                                                      \
+  "vadd.vv v8, v8, v16\n\t"                                                    \
+  "vse32.v v8, (%0)\n\t"
+static inline
+    __attribute__((always_inline)) void bdl_v_add4(uintptr_t dst, uintptr_t lhs,
+                                                   uintptr_t rhs) {
+  dst = bdl_spm(dst);
+  lhs = bdl_spm(lhs);
+  rhs = bdl_spm(rhs);
+  __asm__ volatile(
+      "vsetvli zero, %3, e32, m8, ta, ma\n\t" BDL_ADD_ROW ".rept 3\n\t"
+      "addi %0, %0, 256\n\t"
+      "addi %1, %1, 256\n\t"
+      "addi %2, %2, 256\n\t" BDL_ADD_ROW ".endr"
+      : "+&r"(dst), "+&r"(lhs), "+&r"(rhs)
+      : "r"(64)
+      : "memory", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16",
+        "v17", "v18", "v19", "v20", "v21", "v22", "v23");
+}
+#undef BDL_ADD_ROW
+#define bdl_v_add(dst, lhs, rhs, count)                                        \
+  do {                                                                         \
+    _Static_assert((count) == 4 * 64, "expected four 64-column rows");         \
+    bdl_v_add4(dst, lhs, rhs);                                                 \
+  } while (0)
+#endif
 
 // Only one vector group is live. The following explicit bdl_fence()
 // orders RVV stores before the DMA submit. No v.wfe drain is assumed.

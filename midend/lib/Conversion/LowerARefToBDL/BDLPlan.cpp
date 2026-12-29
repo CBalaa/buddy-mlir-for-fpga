@@ -51,7 +51,7 @@ struct Scheduler {
       wait(Drained);
   }
 
-  void dma(Descriptor desc, Event event, int64_t addr, int64_t panel = 0) {
+  void dma(Descriptor desc, int64_t event, int64_t addr, int64_t panel = 0) {
     Instruction &i = add(desc == D ? "dma.store" : "dma.load", event);
     i.desc = desc;
     i.role = "ABCD"[desc];
@@ -406,6 +406,175 @@ struct Scheduler {
     wait(Written);
   }
 };
+
+// Two K512 synchronization groups, each with two independently addressable
+// K256 transfers per operand. The guards keep the stream compact across
+// both the M backedge and the transition to a new N stripe.
+struct PanelScheduler : Scheduler {
+  enum Signal {
+    LowFull,
+    HighFull,
+    DStored,
+    HighEmpty,
+    LowEmpty,
+    CFull,
+    VectorDone = 7
+  };
+
+  explicit PanelScheduler(BDLPlan &plan)
+      : Scheduler(plan, WaitPlacement::Original) {}
+
+  void confirm(Signal id) {
+    Instruction &w = add("event.wait", id);
+    w.first = id == LowFull || id == HighFull;
+    w.count = w.first ? 4 : 1;
+    add("event.clear", id);
+    add("event.ack", id);
+    add("event.unbind", id);
+  }
+
+  void arrive(Signal id) {
+    add("event.bind", id);
+    add(id == VectorDone ? "rvv.arrive" : "rvm.arrive", id);
+  }
+
+  void inputs(Signal id) {
+    add("event.bind", id);
+    int64_t first = id == LowFull ? 0 : 2;
+    auto pair = [&](Descriptor role) {
+      for (int64_t panel = first; panel < first + 2; ++panel)
+        dma(role, id, role == A ? l.a(panel) : l.b(panel), panel);
+    };
+    pair(p.bFirst ? B : A);
+    pair(p.bFirst ? A : B);
+  }
+
+  // M0,1 and M6,7 alternate as A. Each M2..5 value has two readers,
+  // issued consecutively so its next B load can follow without a barrier.
+  void load(Descriptor role, int64_t step, int64_t index) {
+    int64_t k = step * Target::mmaK;
+    int64_t panel = k / p.tk;
+    int64_t base = role == A ? l.a(panel) : l.b(panel);
+    int64_t width = role == A ? Target::mmaM : Target::mmaN;
+    int64_t reg = role == A ? 6 * (step % 2) + index : 2 + index;
+    memory(role, reg, base + index * width * p.tk + k % p.tk, p.tk);
+  }
+
+  void column(int64_t step, int64_t col) {
+    for (int64_t row = 0; row < rows; ++row) {
+      Instruction &i = add(step ? "rvm.mma" : "rvm.mul");
+      i.reg = Target::mRegs + row * cols + col;
+      i.lhs = 6 * (step % 2) + row;
+      i.rhs = 2 + col;
+    }
+  }
+
+  void computeStep(int64_t step) {
+    for (int64_t row = 0; row < rows; ++row)
+      load(A, step, row);
+    for (int64_t col = 0; col < cols; ++col) {
+      load(B, step, col);
+      column(step, col);
+    }
+  }
+
+  void store(int64_t row, int64_t col) {
+    int64_t offset = row * Target::mmaM * p.tn + col * Target::mmaN;
+    memory(D, Target::mRegs + row * cols + col, l.product() + 4 * offset,
+           4 * p.tn);
+  }
+
+  // K0 of the successor can start as soon as its Accs are captured in
+  // stores. Keep one extra column of stores ahead of the new multiplies.
+  // In the final iteration all successor guards are false.
+  void handoff() {
+    store(0, 0);
+    tile(1, [&] { load(A, 0, 0); });
+    store(1, 0);
+    tile(1, [&] { load(A, 0, 1); });
+    for (int64_t col = 0; col < cols; ++col) {
+      tile(1, [&] { load(B, 0, col); });
+      if (col + 1 < cols) {
+        store(0, col + 1);
+        store(1, col + 1);
+      }
+      tile(1, [&] { column(0, col); });
+    }
+    arrive(HighEmpty);
+  }
+
+  // One four-row vector chunk per K32 group during the next tile's low
+  // half. The final tile emits all eight chunks in its epilogue instead.
+  void addC(int64_t chunk) {
+    Instruction &i = add("rvv.add");
+    i.count = 4 * p.tn;
+    int64_t offset = 4 * chunk * i.count;
+    i.lhs = l.product() + offset;
+    i.rhs = l.c() + offset;
+    i.addr = l.d() + offset;
+  }
+
+  void submitD() {
+    arrive(VectorDone);
+    confirm(VectorDone);
+    add("event.bind", DStored);
+    dma(D, DStored, l.d());
+  }
+
+  void run() {
+    p.program.clear();
+    p.inputsFirst = true;
+    p.retireAt = 3 * rows * cols;
+    tile(0, [&] {
+      add("rvm.config");
+      inputs(LowFull);
+      confirm(LowFull);
+      computeStep(0);
+    });
+    // For t>0 K0 was issued by the handoff. Only after K1 and K2 do we
+    // need to replace the preceding high half and read the old product.
+    computeStep(1);
+    computeStep(2);
+    tile(-1, [&] { confirm(HighEmpty); });
+    inputs(HighFull);
+    for (int64_t k = 3; k < 16; ++k) {
+      computeStep(k);
+      if (k <= 10)
+        tile(-1, [&] {
+          addC(k - 3);
+          if (k == 10)
+            submitD();
+        });
+    }
+    // E4 covers the low half. Its acknowledgement can wait until the
+    // following low prefetch, leaving the RVM free to start the high half.
+    arrive(LowEmpty);
+    confirm(HighFull);
+    for (int64_t k = 16; k < 32; ++k) {
+      computeStep(k);
+      if (k == 17) {
+        confirm(LowEmpty);
+        tile(1, [&] { inputs(LowFull); });
+      } else if (k == 19) {
+        add("event.bind", CFull);
+        dma(C, CFull, l.c());
+      } else if (k == 27) {
+        tile(-1, [&] { confirm(DStored); });
+      } else if (k == 30) {
+        confirm(CFull);
+        tile(1, [&] { confirm(LowFull); });
+      }
+    }
+    handoff();
+    tile(2, [&] {
+      confirm(HighEmpty);
+      for (int64_t chunk = 0; chunk < 8; ++chunk)
+        addC(chunk);
+      submitD();
+      confirm(DStored);
+    });
+  }
+};
 } // namespace
 
 std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
@@ -437,6 +606,31 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
   }
   if (plan.tm <= 0 || plan.tn <= 0 || plan.tk <= 0)
     return "tile dimensions must be positive";
+  if (plan.panelPipeline != "off" && !plan.overlap())
+    return "expected panel-pipeline=off or overlap";
+  if (plan.overlap()) {
+    if (plan.tm != 32 || plan.tn != 64 || plan.tk != 256 || plan.k != 1024 ||
+        plan.m <= 0 || plan.n <= 0 || plan.m % 32 || plan.n % 64 ||
+        (plan.m == 32 && plan.n == 64))
+      return "panel-pipeline=overlap requires multiple full 32x64 output "
+             "tiles, tile-k=256 and K=1024";
+    if (!plan.nk || !plan.init || plan.inplace || plan.relu)
+      return "panel-pipeline=overlap requires NK layout, separate C and D "
+             "and no ReLU";
+    if (plan.pipeline != "both" || plan.order != "nm" || !plan.resident ||
+        plan.mode != "double-buffer" || plan.depth != 2 || plan.groups != 1 ||
+        plan.banks != "split" || plan.eventConsumer != "rvv")
+      return "panel-pipeline=overlap requires pipeline=both, order=nm, "
+             "resident B, double-buffer, depth=2, groups=1, banks=split "
+             "and event-consumer=rvv";
+    if (plan.independent() || plan.deferDrain ||
+        placement != WaitPlacement::Original ||
+        swPipeline != SoftwarePipeline::Off)
+      return "panel-pipeline=overlap conflicts with independent transfers, "
+             "defer-drain, wait placement or software pipelining";
+    PanelScheduler(plan).run();
+    return verifyPlan(plan);
+  }
 
   // Restrict rows and columns to a power of two for naturally page-aligned
   // 16-row groups. A 256-byte row is the maximum for a 4 KiB translation.
@@ -571,12 +765,20 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
       // A first-only resident transfer occurs at each strip boundary
       // contained in the selected range of *target* tile ordinals.
       prologue = i.delta == 0;
+      if (p.overlap() && i.delta == 2)
+        tail = pc;
       const bool here = i.delta == 0 || i.delta == 2;
       active = here ? 1 : tiles - (i.delta == -2 ? 2 : 1);
       const int64_t lo = i.delta == 1 ? 1 : i.delta == 2 ? tiles - 1 : 0;
       first = divideCeil(lo + active, l.innerTiles()) -
               divideCeil(lo, l.innerTiles());
     } else if (i.op == "tile.end") {
+      if (p.overlap() && prologue) {
+        // K0 is peeled into the first tile guard. Each steady iteration
+        // consumes K1..31 and hands K0 to its successor when one exists.
+        steady = pc + 1;
+        repetitions = tiles;
+      }
       prologue = false;
       active = tiles;
       first = l.outerTiles();
@@ -586,12 +788,12 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
     } else if (i.op == "repeat.end") {
       tail = pc + 1;
       factor = 1;
-    } else if (steady == end &&
+    } else if (!p.overlap() && steady == end &&
                ((i.op == "event.wait" && i.id == InputsReady) ||
                 i.op == "rvm.store")) {
       steady = tail = pc;
     }
-    if (i.op == "rvm.mma")
+    if (i.op == "rvm.mma" || i.op == "rvm.mul")
       mma += factor * active;
     if (i.op == "event.wait" || i.op == "rvv.fence")
       sync += factor * active;
@@ -628,6 +830,10 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
                      {"bank", (addr - Target::engineBase) / Target::bankSize}});
   };
   if (tiles) {
+    if (p.overlap()) {
+      allocation("P", 0, l.product(), l.cdBytes());
+      spm += l.cdBytes();
+    }
     for (int64_t s = 0; s < l.cSlots(); ++s)
       allocation("C", s, l.c(s), l.cdBytes());
     for (int64_t s = 0; s < slots; ++s) {
@@ -643,7 +849,9 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
   int64_t groups = std::min(p.groups, p.tk / Target::mmaK);
   json::Object resources{
       {"spm", std::move(buffers)},
-      {"m_registers", tiles && slots ? (rows + cols) * groups : 0},
+      {"m_registers", p.overlap()      ? Target::mRegs
+                      : tiles && slots ? (rows + cols) * groups
+                                       : 0},
       {"acc_registers", tiles ? rows * cols * p.accGroups : 0},
       {"m_tiles", m},
       {"n_tiles", n},
@@ -720,6 +928,8 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
     }
     if (p.eventConsumer != "rvm")
       result["event_consumer"] = p.eventConsumer;
+    if (p.overlap())
+      result["panel_pipeline"] = p.panelPipeline;
     if (p.deferDrain)
       result["defer_drain"] = true;
   }

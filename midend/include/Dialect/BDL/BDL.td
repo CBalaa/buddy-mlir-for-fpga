@@ -47,6 +47,7 @@ def BDL_EventClearOp : BDL_Event<"event.clear">;
 def BDL_EventAckOp : BDL_Event<"event.ack">;
 def BDL_EventUnbindOp : BDL_Event<"event.unbind">;
 def BDL_RVMArriveOp : BDL_Event<"rvm.arrive">;
+def BDL_RVVArriveOp : BDL_Event<"rvv.arrive">;
 
 class BDL_DMA<string name> : BDL_Issue<name, (ins
     I64Attr:$id, I64Attr:$desc, I64Attr:$addr, I64Attr:$panel,
@@ -59,8 +60,14 @@ class BDL_RVMMemory<string name> : BDL_Issue<name, (ins
     I64Attr:$reg, I64Attr:$addr, I64Attr:$stride, StrAttr:$role)>;
 def BDL_RVMLoadOp : BDL_RVMMemory<"rvm.load">;
 def BDL_RVMStoreOp : BDL_RVMMemory<"rvm.store">;
-def BDL_RVMMMAOp : BDL_Issue<"rvm.mma", (ins
+class BDL_RVMProduct<string name> : BDL_Issue<name, (ins
     I64Attr:$reg, I64Attr:$lhs, I64Attr:$rhs)>;
+// mul initializes the accumulator and mma adds to it.
+def BDL_RVMMulOp : BDL_RVMProduct<"rvm.mul">;
+def BDL_RVMMMAOp : BDL_RVMProduct<"rvm.mma">;
+// All addresses are SPM byte addresses. Count is in i32 elements.
+def BDL_RVVAddOp : BDL_Issue<"rvv.add", (ins
+    I64Attr:$addr, I64Attr:$lhs, I64Attr:$rhs, I64Attr:$count)>;
 def BDL_RVVReluOp : BDL_Issue<"rvv.relu", (ins I64Attr:$addr, I64Attr:$count)>;
 def BDL_RVVFenceOp : BDL_Issue<"rvv.fence">;
 
