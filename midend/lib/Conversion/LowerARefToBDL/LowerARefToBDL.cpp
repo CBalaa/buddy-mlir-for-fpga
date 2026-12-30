@@ -365,12 +365,27 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
   Option<std::string> eventConsumer{
       *this, "event-consumer", llvm::cl::init("rvm"),
       llvm::cl::desc("Event consumer: rvm or rvv")};
+  Option<bool> columnTail{
+      *this, "column-tail", llvm::cl::init(false),
+      llvm::cl::desc("Retire final two K steps by column before tile handoff")};
+  Option<bool> hoistZeroSlice{
+      *this, "hoist-zero-slice", llvm::cl::init(false),
+      llvm::cl::desc("Initialize DMA slice once for all-2D descriptors")};
+  Option<bool> earlyArrival{
+      *this, "early-event-arrive", llvm::cl::init(false),
+      llvm::cl::desc("Publish matrix prefixes directly after the last access")};
+  Option<bool> reuseBRegisters{
+      *this, "reuse-b-registers", llvm::cl::init(false),
+      llvm::cl::desc("Alternate K direction and carry B across M tiles")};
   Option<std::string> panelPipeline{
       *this, "panel-pipeline", llvm::cl::init("off"),
       llvm::cl::desc("Panel pipeline: off, overlap or vector-c")};
   Option<std::string> gemmSchedule{
       *this, "gemm-schedule", llvm::cl::init("auto"),
       llvm::cl::desc("BDLv1-mini GEMM scheduling policy: auto or legacy")};
+  Option<bool> joinCProduct{
+      *this, "join-c-product", llvm::cl::init(false),
+      llvm::cl::desc("Join C DMA and product stores on E3 in panel overlap")};
   Option<bool> deferDrain{
       *this, "defer-drain", llvm::cl::init(false),
       llvm::cl::desc("Consume the pending matrix drain on the next tile")};
@@ -475,6 +490,14 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
     p.order = order.getValue();
     p.eventConsumer = eventConsumer.getValue();
     p.panelPipeline = panelPipeline.getValue();
+    p.joinCProduct = joinCProduct;
+    p.reuseBRegisters = reuseBRegisters;
+    p.hoistZeroSlice = hoistZeroSlice;
+    if ((columnTail || reuseBRegisters) && !p.overlap()) {
+      module.emitError(
+          "column-tail and reuse-b-registers require panel overlap");
+      return signalPassFailure();
+    }
     // Fill a complete Acc file while retaining a second pair of A operands.
     // Preserve explicit physical requests and fall back for partial outputs.
     const bool automaticGeometry =
@@ -647,7 +670,8 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
       module.emitError("expected sw-pipeline=off, early, middle or late");
       return signalPassFailure();
     }
-    if (std::string error = schedule(p, !resident.hasValue(), placement, sw);
+    if (std::string error = schedule(p, !resident.hasValue(), placement, sw,
+                                     earlyArrival, columnTail);
         !error.empty()) {
       module.emitError("cannot plan BDL GEMM: ") << error;
       return signalPassFailure();

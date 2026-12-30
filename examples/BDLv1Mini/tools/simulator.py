@@ -133,6 +133,7 @@ class Machine:
         self.pending_matrix = []
         self.returned_matrix = 0
         self.matrix_prefixes = {}
+        self.pending_markers = set()
         self.pending_vector = set()
         self.drain_point = None
         # Pending accesses and live generations are distinct. An idle slot
@@ -193,7 +194,7 @@ class Machine:
                     "SPM overwrite before last reader return",
                 )
         self.slots[span] = Generation(
-            role, coord, self.stream.readers(role, coord[0]), writers
+            role, coord, self.stream.readers(role, coord[0], coord[1]), writers
         )
 
     def arrive(self, eid):
@@ -220,7 +221,9 @@ class Machine:
                     and part != panel,
                     "DMA descriptor reused in flight",
                 )
-        require(eid == self.stream.dma_event(desc, panel), "wrong DMA event")
+        slot = self.stream.panel_slot(insn["role"], panel, m, n)
+        group = slot if desc == 0 else panel
+        require(eid == self.stream.dma_event(desc, group), "wrong DMA event")
         if self.stream.independent or self.stream.overlap:
             require(self.event_tiles[eid] == (m, n), "wrong DMA event tile")
         if self.stream.needs_drain(desc):
@@ -237,7 +240,7 @@ class Machine:
         span = self.span(insn, tile.nbytes)
         if self.stream.overlap:
             require(
-                insn["addr"] == self.stream.slots.get((insn["role"], panel)),
+                insn["addr"] == self.stream.slots.get((insn["role"], slot)),
                 "DMA uses wrong panel slot",
             )
         require(tile.nbytes % 16 == 0, "short DMA transaction")
@@ -350,7 +353,8 @@ class Machine:
                 role = insn["role"]
                 panel = self.panel
                 if self.stream.overlap:
-                    panel = self.stream.panel_at(insn)
+                    physical = self.stream.panel_at(insn)
+                    panel = self.stream.panel_slot(role, physical, m, n)
                 expected = {
                     "A": (m, panel),
                     "B": (n, panel),
@@ -380,6 +384,7 @@ class Machine:
         insn, span, generation = entry
         op, reg = insn["op"], insn["reg"]
         if op == "rvm.arrive":
+            self.pending_markers.remove(insn["id"])
             self.arrive(insn["id"])
             return
         if op in ("rvm.mma", "rvm.mul"):
@@ -528,8 +533,17 @@ class Machine:
             # can retire through its own marker without draining later work.
             if self.event_consumer == "rvm":
                 self.drain(self.rvm, self.complete_matrix)
+            if self.stream.join_c_product and eid == 3:
+                require(
+                    count == 2
+                    and eid in self.matrix_prefixes
+                    and self.pending_dma.get((2, 0), (None,))[0] == eid,
+                    "E3 requires both C DMA and product arrival",
+                )
             while self.arrivals[eid] < count:
-                if eid in self.matrix_prefixes:
+                # The RVM marker can finish before DMA. Keep its prefix
+                # for ack, but never drain later work to await the DMA.
+                if eid in self.pending_markers:
                     require(self.rvm, "deadlock waiting for matrix prefix")
                     self.complete_matrix(self.rvm.popleft())
                 else:
@@ -621,6 +635,7 @@ class Machine:
             self.matrix_prefixes[eid] = self.returned_matrix + len(
                 self.pending_matrix
             )
+            self.pending_markers.add(eid)
             self.submit(self.rvm, (insn, None, None), self.complete_matrix)
         elif op == "rvm.arrive":
             require(insn["id"] == 2, "wrong RVM drain event")

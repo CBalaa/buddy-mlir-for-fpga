@@ -57,6 +57,9 @@ std::string checkLayout(const BDLPlan &p) {
   if (p.kOrder != "forward" && p.kOrder != "alternating")
     return "unknown K traversal";
   bool overlap = p.panelPipeline == "overlap";
+  if ((p.reuseBRegisters || p.joinCProduct) &&
+      (!overlap || p.tk <= 0 || p.k / p.tk != 4))
+    return "join-c-product and B register reuse require four-panel overlap";
   if (!p.vectorAdd() && p.panelPipeline != "off")
     return "unknown panel pipeline";
   if (p.vectorC() &&
@@ -74,7 +77,7 @@ std::string checkLayout(const BDLPlan &p) {
        p.pipeline != "both" || p.mode != "double-buffer" ||
        p.eventConsumer != "rvv" || !p.resident || p.groups != 1 ||
        p.banks != "split" || !p.inputsFirst || p.independent() || p.deferDrain))
-    return "panel overlap requires full 32x64x256 tiles, two equal K groups "
+    return "panel overlap requires full 32x64 tiles, two equal K groups "
            "fitting one bank each, separate "
            "C/D, NK layout and resident B with RVV double buffering";
   if (p.m < 0 || p.n < 0 || p.k < 0)

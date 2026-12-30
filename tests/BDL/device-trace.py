@@ -282,3 +282,16 @@ for op, word, taken in (
     1010: 8082 ret
     """
     assert len(list(_execute(body))) == int(not taken)
+
+# With fixed slice, the coordinate is initialized once outside the loop.
+fixed = TRACE.replace(
+    " 10136: 0090000b .insn 4,0x0090000b", " 10136: 00000013 nop"
+)
+fixed = " 10108: 0090000b .insn 4,0x0090000b\n" + fixed
+assert verify_trace(fixed, dict(PLAN, hoist_zero_slice=True)) == 15
+try:
+    verify_trace(TRACE, dict(PLAN, hoist_zero_slice=True))
+except ValueError as error:
+    assert "device issue" in str(error)
+else:
+    raise AssertionError("missing slice initialization was accepted")

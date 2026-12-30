@@ -38,7 +38,7 @@ struct BDLTargetInfo {
 // event.bind(id), event.wait(id,count), event.clear(id), event.ack(id),
 // event.unbind(id), rvm.arrive(id). For a resident B, dma.load(first=true)
 // runs only at m=0. At m>0 event.wait(first=true) discounts the skipped
-// transfers (one B panel, or two in a K512 synchronization group).
+// transfers (one B panel, or two in an overlap group).
 // dma.load/dma.store(id,desc,addr,role,panel) are producer-only and submit
 // one packed padded block. role A/B/C/D maps to descriptor 0/1/2/3.
 // rvm.config, rvm.load(reg,addr,stride,role), rvm.mma(reg,lhs,rhs),
@@ -77,8 +77,12 @@ struct BDLPlan {
   int64_t retireAt = 1;
   // RVM consumes events by default. RVV requires explicit matrix drains.
   std::string eventConsumer = "rvm";
-  // Overlap groups two K256 transfers per operand under a single wait.
+  // Overlap groups two panel transfers per operand under a single wait.
   std::string panelPipeline = "off";
+  // One RVV wait for DMA(C) and the RVM product stores in the same tile.
+  bool joinCProduct = false;
+  bool reuseBRegisters = false;
+  bool hoistZeroSlice = false;
   bool overlap() const { return panelPipeline == "overlap"; }
   bool vectorC() const { return panelPipeline == "vector-c"; }
   bool vectorAdd() const { return overlap() || vectorC(); }

@@ -63,6 +63,7 @@ struct PanelVerifier {
 
   bool usesChannel(int64_t id) const {
     return id >= 0 && id < 8 && id != Reserved &&
+           !(p.joinCProduct && id == Seed) &&
            (!p.vectorC() || (id != High && id != LowRead));
   }
 
@@ -71,7 +72,19 @@ struct PanelVerifier {
     // A alternates by output tile, resident B by N stripe.
     if (p.vectorC())
       panel = (b ? tile / inner : tile) % layout.inputSlots();
-    return inputs[b][panel];
+    return inputs[b][slotFor(b, panel, tile)];
+  }
+
+  bool reverse(int64_t tile) const {
+    return p.reuseBRegisters && (tile % inner) % 2;
+  }
+
+  // Slot index is physical: lastRead follows the actual bytes when
+  // alternating stripe banks. A slots always follow execution order.
+  int64_t slotFor(bool b, int64_t panel, int64_t tile) const {
+    return b && p.reuseBRegisters && !(inner % 2) && (tile / inner) % 2
+               ? panel ^ 2
+               : panel;
   }
 
   std::string dma(const Instruction &i, int64_t tile) {
@@ -81,8 +94,9 @@ struct PanelVerifier {
       return "DMA descriptor role, direction or resident guard mismatch";
     if (i.panel < 0 || i.panel >= (i.desc < 2 ? layout.panels() : 1))
       return "DMA panel outside packed tensor";
+    int64_t seed = p.joinCProduct ? Product : Seed;
     int64_t id =
-        i.desc < 2 ? i.panel / groupSize : (i.desc == 2 ? Seed : Written);
+        i.desc < 2 ? i.panel / groupSize : (i.desc == 2 ? seed : Written);
     Event &e = events[id];
     if (i.id != id || !e.bound || e.completed != tile)
       return "DMA must produce the bound event for its tile";
@@ -135,8 +149,11 @@ struct PanelVerifier {
     }
     if (!e.bound)
       return "use of unbound event";
+    bool joined = p.joinCProduct && i.id == Product;
     if (i.op == "rvm.arrive") {
-      if ((i.id != Product && i.id != LowRead) || e.arrivals)
+      // Only the matching tile's C transfer may precede this marker on E3.
+      if ((i.id != Product && i.id != LowRead) ||
+          e.arrivals != (joined ? 1u : 0u))
         return "invalid matrix arrival";
       if (i.id == Product) {
         if (stored != 0xff)
@@ -153,7 +170,8 @@ struct PanelVerifier {
       ++e.arrivals;
     } else if (i.op == "event.wait") {
       bool full = i.id == Low || i.id == High;
-      if (i.first != full || i.count != (full ? 2 * groupSize : 1) ||
+      if (i.first != full ||
+          i.count != (full ? 2 * groupSize : (joined ? 2 : 1)) ||
           i.count - (full && tile % inner ? groupSize : 0) != e.arrivals)
         return "incorrect event arrival count or missing producer";
       if (i.id == Product && tile + 1 < tiles &&
@@ -200,14 +218,23 @@ struct PanelVerifier {
       // to its 16-row group. The column offset selects a 32-byte slice.
       if (offset / p.tk % Target::mmaM)
         return "matrix load crosses a page";
-      Input &slot = input(b, panel, tile);
-      if (events[panel / groupSize].completed != tile + 1 ||
-          slot.owner != (b ? tile - tile % inner : tile))
+      int64_t logical = panel ^ (reverse(tile) ? 3 : 0);
+      int64_t owner = b ? tile - tile % inner : tile;
+      Input &slot = input(b, b ? logical : panel, tile);
+      auto completed = events[(b ? logical : panel) / groupSize].completed;
+      bool ready = p.reuseBRegisters && b ? completed >= owner + 1
+                                          : completed == tile + 1;
+      if (!ready || slot.owner != owner)
         return "matrix load before input completion or wrong generation";
       slot.lastRead = ++issued;
+      int64_t step = (panel * p.tk + offset % p.tk) / Target::mmaK;
+      // Track both readers in this tile and, for the final B slice,
+      // two additional readers in the successor within the same stripe.
+      bool carry = b && p.reuseBRegisters && step + 1 == steps &&
+                   tile % inner + 1 < inner;
       dest = {tile, offset / p.tk / Target::mmaM,
-              (panel * p.tk + offset % p.tk) / Target::mmaK, b,
-              b ? 0x3u : 0xfu};
+              reverse(tile) ? steps - 1 - step : step, b,
+              b && !carry ? 0x3u : 0xfu};
       return {};
     }
     return "matrix load outside input panels";
@@ -218,20 +245,23 @@ struct PanelVerifier {
         i.rhs >= Target::mRegs)
       return "matrix operand outside register file";
     auto &a = operands[i.lhs], &b = operands[i.rhs];
-    if (a.isB || !b.isB || a.tile != tile || b.tile != tile ||
+    bool carry = p.reuseBRegisters && tile % inner && b.tile == tile - 1;
+    if (a.isB || !b.isB || a.tile != tile || (!carry && b.tile != tile) ||
         a.step != b.step || i.reg != Target::mRegs + 4 * a.index + b.index)
       return "matrix operand, K step or destination mismatch";
     Accumulator &out = acc[i.reg - Target::mRegs];
     // The dot products cover all K32 steps in order exactly once. The unsigned
     // single-bit shift also handles step 31 without a full-width shift.
-    uint32_t step = uint32_t{1} << a.step;
+    int64_t position = reverse(tile) ? steps - 1 - a.step : a.step;
+    uint32_t step = uint32_t{1} << position;
+    unsigned reader = 1u << (a.index + (carry ? 2 : 0));
     if (out.tile != tile || out.steps != step - 1 ||
-        (i.op == "rvm.mul") != (a.step == 0) ||
-        !(a.readers & (1u << b.index)) || !(b.readers & (1u << a.index)))
+        (i.op == "rvm.mul") != (position == 0) ||
+        !(a.readers & (1u << b.index)) || !(b.readers & reader))
       return "invalid Acc handoff, K coverage or matrix register lifetime";
     out.steps |= step;
     a.readers &= ~(1u << b.index);
-    b.readers &= ~(1u << a.index);
+    b.readers &= ~reader;
     ++products;
     return {};
   }
@@ -269,7 +299,7 @@ struct PanelVerifier {
 
   std::string add(const Instruction &i, int64_t tile) {
     if (events[Product].completed != tile + 1 ||
-        events[Seed].completed < tile + 1 ||
+        (!p.joinCProduct && events[Seed].completed < tile + 1) ||
         events[Written].completed != tile || events[Added].completed != tile)
       return "vector add before product, C or D buffer is ready";
     unsigned chunk = 1u << ((i.addr - layout.d()) / 1024);
@@ -333,6 +363,9 @@ struct PanelVerifier {
           continue;
         } else {
           int64_t owner = t + (guard == 1) - (guard == -1);
+          if (p.reuseBRegisters && guard == 1 && owner % inner &&
+              i.op == "rvm.load" && i.role == "B")
+            continue;
           if (auto error = issue(i, owner); !error.empty())
             return "panel tile " + std::to_string(t) + " issue " +
                    std::to_string(pc) + " (" + i.op + "): " + error;

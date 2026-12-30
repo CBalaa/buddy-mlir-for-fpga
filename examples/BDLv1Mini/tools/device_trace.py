@@ -256,8 +256,11 @@ def _expected(plan, spm_base=0x10000000):
     direct = plan.get("direct_cd", False)
     cd_rows = plan["m"] if direct else mt * tm * nt
     rows = (mt * tm * panels, nt * tn * panels, cd_rows, cd_rows)
+    fixed_slice = plan.get("hoist_zero_slice") and max(rows) <= 65536
     if not mt or not nt:
         return
+    if fixed_slice:
+        yield 0x0090000B, 0
 
     for _, m, n, insn in dynamic_issues(plan):
         op, eid = insn["op"], insn["id"]
@@ -299,7 +302,8 @@ def _expected(plan, spm_base=0x10000000):
             yield 0x0060000B, insn["addr"] + delta
             yield 0x0030000B, (h << 16) | w
             yield 0x0080000B, (y << 16) | x
-            yield 0x0090000B, z
+            if not fixed_slice:
+                yield 0x0090000B, z
             yield 0x1800000B | (eid << 20), 0
             yield (
                 0x0CB0000B,

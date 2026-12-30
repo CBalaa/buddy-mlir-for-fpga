@@ -160,3 +160,30 @@ assert _expected_sites(KERNEL + plain) == {("load_a", 0), ("load_a", 1)}
 assert _expected_sites("bdl_mload_b_k(2, baseB, mask, 0, 256);\n") == {
     ("load_b", 2)
 }
+
+# A four-panel load uses the aligned row XORed with the direction bit
+# mask. Only the immediate XOR remains adjacent to the matrix load.
+for tk in (64, 128, 256):
+    definitions = (
+        "#define BDL_PANEL_PIPELINE 1\n"
+        f"#define BDL_TK {tk}\n#define BDL_K {4 * tk}\n"
+    )
+    for role, matrix, register in (("a", 0, 0), ("b", 18, 2)):
+        for offset in range(0, tk, 32):
+            source = definitions + (
+                f"bdl_mload_{role}_k({register}, base, mask, {offset}, {tk});\n"
+            )
+            pair = (xori(immediate=offset), load(matrix=matrix))
+            assert inspect_xor_k_loads(disassembly(pair), source) == 1
+            with CHECK.assertRaisesRegex(ValueError, "noncontiguous"):
+                inspect_xor_k_loads(disassembly(pair, gap=2), source)
+            for base in (0xA00000, 0x10000000):
+                for mask in (0, tk - 32):
+                    assert (base ^ mask ^ offset) == base + (mask ^ offset)
+
+with CHECK.assertRaisesRegex(ValueError, "dependency"):
+    inspect_xor_k_loads(
+        disassembly((xori(), load(address=13))), definitions + KERNEL
+    )
+with CHECK.assertRaisesRegex(ValueError, "missing"):
+    inspect_xor_k_loads(disassembly((xori(), load())), KERNEL)

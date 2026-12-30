@@ -82,7 +82,14 @@ for m, n, k in ((64, 64, 64), (96, 64, 64), (64, 128, 64), (64, 64, 128)):
     assert c.count("bdl_config();") == 1
     if (m, n, k) != (64, 64, 64):
         assert "#pragma GCC unroll" not in c
-        assert c.index("bdl_config();") < c.index("bdl_bind(0)")
+        # The noinline steady-state body can be defined before the entry.
+        # Check execution order starting from the public entry point.
+        entry = c.split("void bdl_program(void) {", 1)[1]
+        assert entry.index("bdl_config();") < entry.index("bdl_bind(0)")
+        if "void bdl_program_body(void)" in c:
+            assert entry.index("bdl_bind(0)") < entry.index(
+                "bdl_program_body();"
+            )
         continue
     assert "#pragma GCC unroll 2\n    for (uintptr_t m" in c
     for role in "cab":

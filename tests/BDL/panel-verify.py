@@ -27,6 +27,25 @@ ir = subprocess.check_output(
     input=source.replace("x1024xi8", f"x{k}xi8"),
     text=True,
 )
+
+
+def lower(options):
+    return subprocess.check_output(
+        [
+            opt,
+            Path(__file__).with_name("panel-pipeline.mlir"),
+            "--aref-tile-gemm",
+            "--kernel-contract-annotate",
+            "--convert-contract-to-aref=pipeline=both order=nm depth=2 reuse=true",
+            "--aref-verify",
+            "--bdl-map=panel-pipeline=overlap " + options,
+            "--bdl-emit",
+            "--bdl-verify",
+        ],
+        text=True,
+    )
+
+
 lines = ir.splitlines(keepends=True)
 
 
@@ -172,3 +191,66 @@ for pos, size in ((handoff, 2), (low_wait, 4), (low, 2)):
 after_e3 = lines.index(close, first("event.wait <id = 3,")) + 1
 broken[after_e3:after_e3] = [final, *lines[handoff : handoff + 2], close]
 reject(broken, "panel tile 1", "matrix arrival before all product stores")
+
+
+# One DMA and one RVM arrival are required per E3 generation.
+ir = lower("join-c-product")
+lines = ir.splitlines(keepends=True)
+assert ir.count("event.wait <id = 3, count = 2") == 2
+assert "event.bind <id = 5>" not in ir
+edit("id = 3, count = 2", "id = 3, count = 1", "incorrect event arrival")
+edit(r"bdl\.dma\.load <id = 3, .*", "", "invalid matrix arrival")
+edit(r"bdl\.rvm\.arrive <id = 3>", "", "incorrect event arrival")
+edit("id = 3, desc = 2", "id = 5, desc = 2", "DMA must produce")
+edit("event.bind <id = 3>", "event.bind <id = 5>", "event outside")
+edit('panel_pipeline = "overlap"', 'panel_pipeline = "off"', "join-c-product")
+for op, reason in (
+    ("dma.load <id = 3,", "duplicate or misplaced"),
+    ("rvm.arrive <id = 3>", "invalid matrix arrival"),
+    ("event.bind <id = 3>", "event rebound"),
+):
+    pos = first(op)
+    reject(lines[: pos + 1] + lines[pos:], reason)
+
+marker = first("rvm.arrive <id = 3>")
+last_store = max(i for i, line in enumerate(lines) if "bdl.rvm.store" in line)
+broken = lines.copy()
+broken.insert(last_store, broken.pop(marker))
+reject(broken, "matrix arrival before all product stores")
+
+# With both optimizations enabled, each Event is at the first legal
+# position. Moving it before the load/store must still be rejected.
+ir = subprocess.check_output(
+    [
+        opt,
+        Path(__file__).with_name("panel-pipeline.mlir"),
+        "--aref-tile-gemm",
+        "--kernel-contract-annotate",
+        "--convert-contract-to-aref=pipeline=both order=nm depth=2 reuse=true",
+        "--aref-verify",
+        "--bdl-map=panel-pipeline=overlap early-event-arrive=true reuse-b-registers=true",
+        "--bdl-emit",
+        "--bdl-verify",
+    ],
+    text=True,
+)
+lines = ir.splitlines(keepends=True)
+for eid, reason in (
+    (4, "SPM overwrite before matrix readers completed"),
+    (3, "matrix arrival before all product stores"),
+):
+    i = first(f"event.bind <id = {eid}>")
+    broken = lines.copy()
+    broken[i - 1 : i + 2] = lines[i : i + 2] + lines[i - 1 : i]
+    reject(broken, reason)
+
+# Suppressing a stripe head load would carry B into the wrong N stripe.
+i = max(
+    n
+    for n, line in enumerate(lines)
+    if "rvm.load" in line and 'role = "B"' in line
+)
+reject(
+    lines[: i - 1] + lines[i + 2 :],
+    "matrix operand, K step or destination mismatch",
+)

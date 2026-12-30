@@ -409,7 +409,11 @@ def verify_xor_k_chain(xori, add, load):
     if xori & 0x707F != 0x4013 or xori >> 31:
         raise ValueError("K load requires a nonnegative xori immediate")
     temporary, mask = (xori >> 7) & 31, (xori >> 15) & 31
-    if add & 0xFE00707F == 0x33:
+    if add is None:
+        # The four-panel path has already combined the row and direction.
+        destination = left = temporary
+        base = mask
+    elif add & 0xFE00707F == 0x33:
         destination = (add >> 7) & 31
         left, base = (add >> 15) & 31, (add >> 20) & 31
     elif add <= 0xFFFF and add & 0xF003 == 0x9002:
@@ -454,6 +458,11 @@ def inspect_xor_k_loads(dump, kernel):
         raise ValueError("invalid K load HAL operands")
     if not expected:
         return 0
+    folded = "#define BDL_PANEL_PIPELINE 1" in kernel and any(
+        f"#define BDL_TK {tk}\n" in kernel
+        and f"#define BDL_K {4 * tk}\n" in kernel
+        for tk in (64, 128, 256)
+    )
     plain = set(re.findall(r"\bbdl_mload_([ab])\((\d+),", kernel))
     found, count = set(), 0
     pattern = r"^\s*([0-9a-f]+):\s+([0-9a-f]{4,8})\s+"
@@ -469,20 +478,22 @@ def inspect_xor_k_loads(dump, kernel):
             if 8 <= matrix < 16:
                 continue
             role, register = ("a", matrix) if matrix < 8 else ("b", matrix - 16)
-            prefix = code[index - 2 : index] if index >= 2 else []
-            candidate = len(prefix) == 2 and prefix[0][1] & 0x707F == 0x4013
+            depth = 1 if folded else 2
+            prefix = code[index - depth : index] if index >= depth else []
+            candidate = len(prefix) == depth and prefix[0][1] & 0x707F == 0x4013
             if not candidate:
                 if (role, str(register)) not in plain:
                     raise ValueError(
                         "missing xori/add dependency before K load"
                     )
                 continue
-            if (
-                prefix[0][0] + prefix[0][2] != prefix[1][0]
-                or prefix[1][0] + prefix[1][2] != pc
+            if prefix[-1][0] + prefix[-1][2] != pc or (
+                not folded and prefix[0][0] + prefix[0][2] != prefix[1][0]
             ):
                 raise ValueError("noncontiguous K load address dependency")
-            site = verify_xor_k_chain(prefix[0][1], prefix[1][1], word)
+            site = verify_xor_k_chain(
+                prefix[0][1], None if folded else prefix[1][1], word
+            )
             if site not in expected:
                 raise ValueError(
                     "K load role, register or offset differs from HAL"

@@ -106,6 +106,11 @@ template <typename IO, typename P> void config(IO &io, P &p) {
   } else if (p.kOrder != "forward") {
     io("k_order", p.kOrder);
   }
+  if constexpr (std::is_same_v<IO, Reader>) {
+    if (io.dict.get("hoist_zero_slice"))
+      io("hoist_zero_slice", p.hoistZeroSlice);
+  } else if (p.hoistZeroSlice)
+    io("hoist_zero_slice", p.hoistZeroSlice);
   bool v2;
   if constexpr (std::is_same_v<IO, Reader>)
     v2 = bool(io.dict.get("pipeline"));
@@ -122,6 +127,10 @@ template <typename IO, typename P> void config(IO &io, P &p) {
         io("event_consumer", p.eventConsumer);
       if (io.dict.get("panel_pipeline"))
         io("panel_pipeline", p.panelPipeline);
+      if (io.dict.get("reuse_b_registers"))
+        io("reuse_b_registers", p.reuseBRegisters);
+      if (io.dict.get("join_c_product"))
+        io("join_c_product", p.joinCProduct);
       if (io.dict.get("defer_drain"))
         io("defer_drain", p.deferDrain);
     } else {
@@ -129,6 +138,10 @@ template <typename IO, typename P> void config(IO &io, P &p) {
         io("event_consumer", p.eventConsumer);
       if (p.panelPipeline != "off")
         io("panel_pipeline", p.panelPipeline);
+      if (p.reuseBRegisters)
+        io("reuse_b_registers", p.reuseBRegisters);
+      if (p.joinCProduct)
+        io("join_c_product", p.joinCProduct);
       if (p.deferDrain)
         io("defer_drain", p.deferDrain);
     }

@@ -22,7 +22,7 @@ BUILD = Path(os.environ["BUDDY_OPT"]).resolve().parents[1]
 LLVM = Path(os.environ["LLVM_LIBS_DIR"]).resolve().parent
 
 
-def compile_case(out, m, *options):
+def compile_case(out, m, *options, k=1024):
     subprocess.run(
         [
             sys.executable,
@@ -36,7 +36,7 @@ def compile_case(out, m, *options):
             "--shape",
             str(m),
             "128",
-            "1024",
+            str(k),
             "--layout",
             "nk",
             "--initial",
@@ -73,7 +73,8 @@ def check_stream(plan):
     # A is loaded per output, B once per stripe, C and D once per output.
     assert stats["dma_bytes"] == tiles * (32 * 1024 + 2 * 8192) + 128 * 1024
     assert stats["mma"] == 8 * 32 * tiles
-    assert stats["sync"] == 7 * tiles
+    joined = plan.get("join_c_product", False)
+    assert stats["sync"] == (6 if joined else 7) * tiles
     waits, dma, products, stores = Counter(), Counter(), Counter(), set()
     vectors = Counter()
     for _, m, n, op in stream:
@@ -83,7 +84,11 @@ def check_stream(plan):
             waits[tile, op["id"]] += 1
             if op["id"] in (0, 1):
                 assert op["count"] == (4 if m == 0 else 2)
+            elif op["id"] == 3:
+                assert op["count"] == (2 if joined else 1)
         elif name.startswith("dma."):
+            if op["role"] == "C":
+                assert op["id"] == (3 if joined else 5)
             dma[tile, op["role"], op["panel"]] += 1
         elif name in ("rvm.mul", "rvm.mma"):
             if name == "rvm.mul" and tile:
@@ -96,7 +101,8 @@ def check_stream(plan):
         elif name == "rvv.add":
             vectors[tile] += op["count"]
     for t in range(tiles):
-        assert all(waits[t, i] == 1 for i in (0, 1, 2, 3, 4, 5, 7))
+        assert all(waits[t, i] == 1 for i in (0, 1, 2, 3, 4, 7))
+        assert waits[t, 5] == int(not joined)
         assert vectors[t] == 32 * 64
         assert all((t, r) in stores for r in range(8, 16))
         assert dma[t, "C", 0] == dma[t, "D", 0] == 1
@@ -161,3 +167,116 @@ with tempfile.TemporaryDirectory(prefix="bdl-overlap-") as tmp:
     baseline = compile_case(out, 64, "--panel-pipeline=off")
     assert "panel_pipeline" not in baseline["plan"]
     assert result["result_sha256"] == baseline["result_sha256"]
+
+    joined = compile_case(
+        out, 64, "--panel-pipeline=overlap", "--join-c-product", "--timing-v2"
+    )
+    assert joined["result_sha256"] == baseline["result_sha256"]
+    plan = json.loads((out / "plan.json").read_text())
+    assert plan["join_c_product"]
+    check_stream(plan)
+
+    # Exercise a stripe transition with even and odd row counts. The last
+    # row of an even stripe reads B in reverse, so prefetch must swap banks.
+    for m in (64, 96):
+        result = compile_case(
+            out,
+            m,
+            "--panel-pipeline=overlap",
+            "--early-event-arrive",
+            "--reuse-b-registers",
+        )
+        if m == 64:
+            assert result["result_sha256"] == baseline["result_sha256"]
+        plan = json.loads((out / "plan.json").read_text())
+        assert plan["reuse_b_registers"]
+        stream = Program(plan)
+        loads = Counter()
+        arrivals = Counter()
+        last = {}
+        steps = 0
+        for _, _, _, i in stream:
+            op = i["op"]
+            if op == "rvm.load":
+                loads[i["role"]] += 1
+                last[4] = steps
+            elif op == "rvm.store":
+                last[3] = steps
+            elif op in ("rvm.mul", "rvm.mma"):
+                steps += 1
+            elif op == "rvm.arrive":
+                assert steps == last[i["id"]]
+                arrivals[i["id"]] += 1
+        tiles = stream.total
+        assert arrivals == {3: tiles, 4: tiles}
+        assert loads == {"A": 64 * tiles, "B": 128 * tiles - 4 * (tiles - 2)}
+        assert steps == 256 * tiles
+
+    # Same lowering rules for short and long reductions. Check odd row
+    # counts, both sides of a stripe boundary and the final tile.
+    for k in (256, 512, 1024):
+        compile_case(
+            out,
+            96,
+            "--panel-pipeline=overlap",
+            f"--panel-k={k // 4}",
+            f"--tile-k={k // 4}",
+            "--column-tail",
+            "--join-c-product",
+            "--reuse-b-registers",
+            "--early-event-arrive",
+            "--hoist-zero-slice",
+            k=k,
+        )
+        plan = json.loads((out / "plan.json").read_text())
+        assert plan["hoist_zero_slice"]
+        assert plan["tk"] == k // 4
+        assert plan["stats"]["sync"] == 36
+        counts = Counter()
+        for _, _, _, i in Program(plan):
+            counts[i["op"], i["role"]] += 1
+            if i["op"] == "event.wait" and i["id"] == 3:
+                assert i["count"] == 2
+        assert counts["rvm.load", "B"] == 6 * (k // 32) * 4 - 16
+
+    # One M tile per stripe means there is no B register to inherit.
+    compile_case(
+        out,
+        32,
+        "--panel-pipeline=overlap",
+        "--panel-k=64",
+        "--tile-k=64",
+        "--column-tail",
+        "--join-c-product",
+        "--reuse-b-registers",
+        "--early-event-arrive",
+        "--hoist-zero-slice",
+        k=256,
+    )
+    plan = json.loads((out / "plan.json").read_text())
+    assert (
+        sum(
+            i["op"] == "rvm.load" and i["role"] == "B"
+            for *_, i in Program(plan)
+        )
+        == 64
+    )
+
+    # Early release and the invariant slice also work with two panels.
+    compile_case(
+        out,
+        64,
+        "--panel-pipeline=overlap",
+        "--early-event-arrive",
+        "--hoist-zero-slice",
+        k=512,
+    )
+    plan = json.loads((out / "plan.json").read_text())
+    assert plan["tk"] == 256 and plan["hoist_zero_slice"]
+    assert plan["stats"]["sync"] == 4 * 7
+    previous = None
+    for *_, i in Program(plan):
+        if i["op"] == "rvm.arrive":
+            assert previous == {4: "rvm.load", 3: "rvm.store"}[i["id"]]
+        if i["op"].startswith("rvm."):
+            previous = i["op"]
