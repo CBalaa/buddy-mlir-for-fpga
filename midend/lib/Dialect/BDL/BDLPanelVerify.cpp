@@ -44,9 +44,9 @@ struct Accumulator {
 struct PanelVerifier {
   const BDLPlan &p;
   Layout layout;
-  const int64_t inner, tiles;
+  const int64_t inner, tiles, groupSize, steps, productsPerTile;
   Event events[8];
-  Input inputs[2][4];
+  Input inputs[2][4]; // Up to four fixed panels or two rotating slots per role.
   Operand operands[Target::mRegs];
   Accumulator acc[Target::accRegs];
   int64_t issued = 0, retired = 0, products = 0;
@@ -56,25 +56,45 @@ struct PanelVerifier {
   bool configured = false;
 
   explicit PanelVerifier(const BDLPlan &p)
-      : p(p), layout(p), inner(layout.innerTiles()), tiles(layout.tiles()) {}
+      : p(p), layout(p), inner(layout.innerTiles()), tiles(layout.tiles()),
+        groupSize(layout.panelsPerGroup()),
+        steps((p.vectorC() ? p.tk : p.k) / Target::mmaK),
+        productsPerTile(steps * Target::accRegs) {}
+
+  bool usesChannel(int64_t id) const {
+    return id >= 0 && id < 8 && id != Reserved &&
+           (!p.vectorC() || (id != High && id != LowRead));
+  }
+
+  Input &input(bool b, int64_t panel, int64_t tile) {
+    // In a single-panel stream the encoded base always names slot zero.
+    // A alternates by output tile, resident B by N stripe.
+    if (p.vectorC())
+      panel = (b ? tile / inner : tile) % layout.inputSlots();
+    return inputs[b][panel];
+  }
 
   std::string dma(const Instruction &i, int64_t tile) {
     if (i.desc < 0 || i.desc > 3 || i.role.size() != 1 ||
         i.role[0] != "ABCD"[i.desc] || (i.op == "dma.store") != (i.desc == 3) ||
         i.first != (i.desc == 1))
       return "DMA descriptor role, direction or resident guard mismatch";
-    if (i.panel < 0 || i.panel >= (i.desc < 2 ? 4 : 1))
+    if (i.panel < 0 || i.panel >= (i.desc < 2 ? layout.panels() : 1))
       return "DMA panel outside packed tensor";
-    int64_t id = i.desc < 2 ? i.panel / 2 : (i.desc == 2 ? Seed : Written);
+    int64_t id =
+        i.desc < 2 ? i.panel / groupSize : (i.desc == 2 ? Seed : Written);
     Event &e = events[id];
     if (i.id != id || !e.bound || e.completed != tile)
       return "DMA must produce the bound event for its tile";
     if (i.desc >= 2) {
       if (e.arrivals || i.addr != (i.desc == 2 ? layout.c() : layout.d()))
         return "duplicate or misplaced C/D transfer";
-      // The single C buffer is reusable only when RVV has finished reading
-      // it. The same arrival makes all rows of the new D visible to DMA.
-      if (events[Added].completed != tile + (i.desc == 3))
+      // A C slot is reusable after its previous reader's E7. DMA can
+      // read D only after this tile's E7, even with two output slots.
+      int64_t ready = events[Added].completed;
+      bool released =
+          i.desc == 2 ? ready >= tile + 1 - layout.cSlots() : ready == tile + 1;
+      if (!released)
         return "C/D DMA before vector completion";
       ++e.arrivals;
       return {};
@@ -84,16 +104,16 @@ struct PanelVerifier {
       return "input DMA outside assigned SPM panel";
     if (b && !head)
       return {};
-    // The same immutable descriptor can serve two disjoint subpanels of a
-    // group. Both launches must be acknowledged before the next group.
+    // An immutable descriptor can serve all disjoint panels in one group.
+    // Acknowledge every launch before submitting the next group.
     if (inputGroup != -1 && inputGroup != id)
       return "DMA descriptor reused across outstanding input groups";
     inputGroup = id;
-    if (e.arrivals >= (head ? 4u : 2u) ||
-        b != (head && ((e.arrivals < 2) == p.bFirst)) ||
-        i.panel % 2 != e.arrivals % 2)
+    if (e.arrivals >= (head ? 2 : 1) * groupSize ||
+        b != (head && ((e.arrivals < groupSize) == p.bFirst)) ||
+        i.panel % groupSize != e.arrivals % groupSize)
       return "input group repeats or skips a panel or violates b_first";
-    Input &slot = inputs[i.desc][i.panel];
+    Input &slot = input(b, i.panel, tile);
     if (slot.lastRead > retired)
       return "SPM overwrite before matrix readers completed";
     slot = {tile, 0};
@@ -102,7 +122,7 @@ struct PanelVerifier {
   }
 
   std::string event(const Instruction &i, int64_t tile) {
-    if (i.id < 0 || i.id >= 8 || i.id == Reserved)
+    if (!usesChannel(i.id))
       return "event outside allocated panel channels";
     Event &e = events[i.id];
     if (e.completed != tile)
@@ -133,11 +153,11 @@ struct PanelVerifier {
       ++e.arrivals;
     } else if (i.op == "event.wait") {
       bool full = i.id == Low || i.id == High;
-      if (i.first != full || i.count != (full ? 4 : 1) ||
-          i.count - (full && tile % inner ? 2 : 0) != e.arrivals)
+      if (i.first != full || i.count != (full ? 2 * groupSize : 1) ||
+          i.count - (full && tile % inner ? groupSize : 0) != e.arrivals)
         return "incorrect event arrival count or missing producer";
       if (i.id == Product && tile + 1 < tiles &&
-          products != (tile + 1) * 256 + p.retireAt)
+          products != (tile + 1) * productsPerTile + p.retireAt)
         return "product wait disagrees with retire_at";
       port = i.id;
       required = "event.clear";
@@ -172,16 +192,16 @@ struct PanelVerifier {
     if (dest.readers)
       return "overwriting a live matrix register";
     bool b = i.role == "B";
-    for (int panel = 0; panel < 4; ++panel) {
+    for (int64_t panel = 0; panel < layout.panels(); ++panel) {
       int64_t offset = i.addr - (b ? layout.b(panel) : layout.a(panel));
       if (offset < 0 || offset >= (b ? layout.bBytes() : layout.aBytes()))
         continue;
-      // 16 rows at stride 256 fit one page if the first row is aligned
+      // 16 rows at stride <= 256 fit one page if the first row is aligned
       // to its 16-row group. The column offset selects a 32-byte slice.
       if (offset / p.tk % Target::mmaM)
         return "matrix load crosses a page";
-      Input &slot = inputs[b][panel];
-      if (events[panel / 2].completed != tile + 1 ||
+      Input &slot = input(b, panel, tile);
+      if (events[panel / groupSize].completed != tile + 1 ||
           slot.owner != (b ? tile - tile % inner : tile))
         return "matrix load before input completion or wrong generation";
       slot.lastRead = ++issued;
@@ -202,7 +222,7 @@ struct PanelVerifier {
         a.step != b.step || i.reg != Target::mRegs + 4 * a.index + b.index)
       return "matrix operand, K step or destination mismatch";
     Accumulator &out = acc[i.reg - Target::mRegs];
-    // The dot products cover K32 steps 0..31 exactly once. The unsigned
+    // The dot products cover all K32 steps in order exactly once. The unsigned
     // single-bit shift also handles step 31 without a full-width shift.
     uint32_t step = uint32_t{1} << a.step;
     if (out.tile != tile || out.steps != step - 1 ||
@@ -225,7 +245,8 @@ struct PanelVerifier {
         reg / 4 * Target::mmaM * i.stride + reg % 4 * Target::mmaN * 4;
     Accumulator &src = acc[reg];
     if (i.addr != layout.product() + offset || src.tile != tile ||
-        src.steps != UINT32_MAX || events[Added].completed != tile)
+        src.steps != llvm::maskTrailingOnes<uint32_t>(steps) ||
+        events[Added].completed != tile)
       return "product store before K completion or vector release, or wrong "
              "address";
     stored |= 1u << reg;
@@ -234,21 +255,27 @@ struct PanelVerifier {
     return {};
   }
 
-  std::string add(const Instruction &i, int64_t tile) {
-    if (events[Product].completed != tile + 1 ||
-        events[Seed].completed != tile + 1 ||
-        events[Written].completed != tile || events[Added].completed != tile)
-      return "vector add before product, C or D buffer is ready";
-    // Each chunk is four rows of 64 i32 elements. Check all three
-    // addresses against the same row group and add C exactly once.
+  std::string checkAddFields(const Instruction &i) const {
+    // A chunk is four rows of 64 i32 elements in each of P, C and D.
     if (i.count != 256 || i.addr < layout.d() ||
         i.addr >= layout.d() + layout.cdBytes())
       return "invalid vector add size or destination";
     int64_t offset = i.addr - layout.d();
     if (offset % 1024 || i.lhs != layout.product() + offset ||
-        i.rhs != layout.c() + offset || (added & (1u << (offset / 1024))))
-      return "wrong or duplicate vector add row group";
-    added |= 1u << (offset / 1024);
+        i.rhs != layout.c() + offset)
+      return "wrong vector add row group";
+    return {};
+  }
+
+  std::string add(const Instruction &i, int64_t tile) {
+    if (events[Product].completed != tile + 1 ||
+        events[Seed].completed < tile + 1 ||
+        events[Written].completed != tile || events[Added].completed != tile)
+      return "vector add before product, C or D buffer is ready";
+    unsigned chunk = 1u << ((i.addr - layout.d()) / 1024);
+    if (added & chunk)
+      return "duplicate vector add row group";
+    added |= chunk;
     return {};
   }
 
@@ -256,7 +283,11 @@ struct PanelVerifier {
     StringRef op = i.op;
     if (!required.empty() && (op != required || i.id != port))
       return "incomplete event handshake, expected " + required.str();
-    if (!configured) {
+    // The single-panel prologue starts its input DMA before configuring
+    // the matrix unit. No matrix issue or wait can precede configuration.
+    bool initialDMA = p.vectorC() && tile == 0 && i.id == Low &&
+                      (op == "event.bind" || op == "dma.load");
+    if (!configured && !initialDMA) {
       if (op != "rvm.config")
         return "missing initial RVM configuration";
       configured = true;
@@ -278,6 +309,13 @@ struct PanelVerifier {
   }
 
   std::string run() {
+    // C translation emits the HAL call even when a one-tile grid never
+    // enters the previous/next tile guard. Check its operands statically.
+    for (auto [pc, i] : llvm::enumerate(p.program))
+      if (i.op == "rvv.add")
+        if (auto error = checkAddFields(i); !error.empty())
+          return "panel issue " + std::to_string(pc) + " (rvv.add): " + error;
+
     for (int64_t t = 0; t < tiles; ++t) {
       std::optional<int64_t> guard;
       for (auto [pc, i] : llvm::enumerate(p.program)) {
@@ -304,12 +342,12 @@ struct PanelVerifier {
         return "incomplete panel tile or event handshake";
     }
     for (auto [id, e] : llvm::enumerate(events))
-      if (id != Reserved && (e.bound || e.completed != tiles))
+      if (usesChannel(id) && (e.bound || e.completed != tiles))
         return "incomplete panel event or missing final writeback";
     for (const Operand &operand : operands)
       if (operand.readers)
         return "return with live matrix operands";
-    if (retired != issued || products != tiles * 256)
+    if (retired != issued || products != tiles * productsPerTile)
       return "incomplete matrix computation or outstanding readers";
     return {};
   }

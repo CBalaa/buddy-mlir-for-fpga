@@ -6,6 +6,11 @@ add_llvm_executable(buddy-kernel-contract-policy-test
 target_link_libraries(buddy-kernel-contract-policy-test PRIVATE
   BuddyKernelContract MLIRParser MLIRFuncDialect MLIRMemRefDialect)
 
+# Pure low-level BDL scheduling tests must bypass ARef protocol execution.
+add_llvm_executable(buddy-bdl-schedule-test BDL/Inputs/schedule-driver.cpp)
+target_link_libraries(buddy-bdl-schedule-test PRIVATE
+  LowerARefToBDLPass BuddyBDL MLIRParser)
+
 configure_lit_site_cfg(
   ${CMAKE_CURRENT_SOURCE_DIR}/lit.site.cfg.py.in
   ${CMAKE_CURRENT_BINARY_DIR}/lit.site.cfg.py
@@ -17,6 +22,7 @@ set(BUDDY_TEST_DEPENDS
   FileCheck count not
   buddy-opt
   buddy-kernel-contract-policy-test
+  buddy-bdl-schedule-test
   buddy-translate
   buddy-llc
   buddy-container-test

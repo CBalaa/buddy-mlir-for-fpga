@@ -1,4 +1,5 @@
-# RUN: %PYTHON %s
+# RUN: %PYTHON %s 1024
+# RUN: %PYTHON %s 512
 #
 # Licensed under the Apache License, Version 2.0. See LICENSE for details.
 """Check hazards in a lowered multi-panel GEMM, including the stripe edge."""
@@ -6,13 +7,15 @@
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 opt = os.environ["BUDDY_OPT"]
+k = int(sys.argv[1])
+source = Path(__file__).with_name("panel-pipeline.mlir").read_text()
 ir = subprocess.check_output(
     [
         opt,
-        Path(__file__).with_name("panel-pipeline.mlir"),
         "--aref-tile-gemm",
         "--kernel-contract-annotate",
         "--convert-contract-to-aref=pipeline=both order=nm depth=2 reuse=true",
@@ -21,6 +24,7 @@ ir = subprocess.check_output(
         "--bdl-emit",
         "--bdl-verify",
     ],
+    input=source.replace("x1024xi8", f"x{k}xi8"),
     text=True,
 )
 lines = ir.splitlines(keepends=True)
@@ -57,7 +61,12 @@ edit("retire_at = 24", "retire_at = 12", "disagrees with retire_at")
 edit(r"\bm = 64 :", f"m = {2**63 - 32} :", "packed DMA tensor exceeds DDR")
 edit("delta = 1>", "delta = 3>", "invalid panel tile guard")
 edit("bdl.rvv.arrive <id = 7>", "bdl.rvv.arrive <id = 8>", "event outside")
-edit("id = 1, count = 4", "id = 1, count = 3", "incorrect event arrival")
+edit(
+    f"id = 1, count = {k // 256}",
+    "id = 1, count = 3",
+    "incorrect event arrival",
+)
+edit("panel = 1,", f"panel = {k // 256},", "DMA panel outside packed tensor")
 edit('role = "B", first = true', 'role = "B", first = false', "resident guard")
 edit(r"bdl\.event\.ack <id = 0>", "", "incomplete event handshake")
 edit("bdl.rvm.arrive <id = 4>", "", "incorrect event arrival")
@@ -101,8 +110,8 @@ for role, tile in (("A", 0), ("B", 1)):
         "SPM overwrite before matrix readers completed",
     )
 
-# Move the next A submits before confirming the high-half DMA. The two
-# launches in the same group are legal, overlapping generations are not.
+# Move the next A submits before confirming the high-half DMA. Overlapping
+# generations of the same descriptor are illegal.
 high_wait = first("event.wait <id = 1,")
 low_wait = first("event.wait <id = 4,")
 end = lines.index("    bdl.tile.end\n", low_wait) + 1
@@ -118,7 +127,7 @@ broken.insert(handoff, broken.pop(store))
 reject(broken, "invalid Acc handoff")
 
 # Remove all of the last K32 group, so no live operand reader exposes
-# the omission. Only bit 31 in each Acc's coverage is missing.
+# the omission. Only the last bit in each Acc's coverage is missing.
 start = max(
     i
     for i, line in enumerate(lines[:store])
@@ -132,6 +141,14 @@ ready = first("event.wait <id = 7,")
 broken = lines.copy()
 del broken[ready : ready + 4]
 reject(broken, "C/D DMA before vector completion")
+
+# The matrix handoff does not prove C ready or D reusable by RVV. Remove
+# each complete handshake (including the preceding-tile guard for D).
+for event, tile in ((2, 2), (5, 1)):
+    wait = first(f"event.wait <id = {event},")
+    guard = int(event == 2)
+    broken = lines[: wait - guard] + lines[wait + 4 + guard :]
+    reject(broken, f"panel tile {tile} ", "vector add before product, C or D")
 
 # Drop the complete final wait/clear/ack/unbind group.
 last = max(

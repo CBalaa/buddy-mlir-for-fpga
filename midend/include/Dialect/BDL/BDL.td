@@ -58,7 +58,11 @@ def BDL_DMAStoreOp : BDL_DMA<"dma.store">;
 def BDL_RVMConfigOp : BDL_Issue<"rvm.config">;
 class BDL_RVMMemory<string name> : BDL_Issue<name, (ins
     I64Attr:$reg, I64Attr:$addr, I64Attr:$stride, StrAttr:$role)>;
-def BDL_RVMLoadOp : BDL_RVMMemory<"rvm.load">;
+// With first=true a leading B load executes only at a stripe head.
+// Other tiles inherit the proven payload already present in this register.
+def BDL_RVMLoadOp : BDL_Issue<"rvm.load", (ins
+    I64Attr:$reg, I64Attr:$addr, I64Attr:$stride, StrAttr:$role,
+    OptionalAttr<BoolAttr>:$first)>;
 def BDL_RVMStoreOp : BDL_RVMMemory<"rvm.store">;
 class BDL_RVMProduct<string name> : BDL_Issue<name, (ins
     I64Attr:$reg, I64Attr:$lhs, I64Attr:$rhs)>;

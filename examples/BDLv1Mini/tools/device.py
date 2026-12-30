@@ -170,11 +170,11 @@ def _expected_sites(kernel):
         sites.update(("config", i) for i in (0, 1, 2, 4))
         sites.update(("set_type", i) for i in range(16))
     for name, reg in re.findall(
-        r"bdl_(mload_[abc]|mstore|bind|unbind|[mv]_arrive|wait|clear)\((\d+)",
+        r"bdl_(mload_[abc](?:_k)?|mstore|bind|unbind|[mv]_arrive|wait|clear)\((\d+)",
         kernel,
     ):
         kind = {"mstore": "store_d", "m_arrive": "arrive"}.get(
-            name, name.removeprefix("m")
+            name, name.removeprefix("m").removesuffix("_k")
         )
         sites.add((kind, int(reg)))
     for name, *args in re.findall(
@@ -218,6 +218,117 @@ def _program(dump):
     if not body:
         raise ValueError("missing bdl_program in device ELF")
     return body[1]
+
+
+def _program_parts(dump):
+    """Return the entry and its optional generated body for static checks.
+
+    Dynamic scalar tracing still uses the single-function _program reader.
+    The split body must be reached once from straight-line entry code, with
+    no extra callees. Decode the transfer instead of trusting its annotation.
+    """
+    functions = {}
+    pattern = r"(?ms)^([0-9a-f]+) <([^>]+)>:\n(.*?)(?=^[0-9a-f]+ <|\Z)"
+    for address, name, body in re.findall(pattern, dump):
+        if name.startswith("bdl_program"):
+            if (
+                name not in ("bdl_program", "bdl_program_body")
+                or name in functions
+            ):
+                raise ValueError(f"unexpected generated kernel function {name}")
+            functions[name] = (int(address, 16), body)
+    if "bdl_program" not in functions:
+        raise ValueError("missing bdl_program in device ELF")
+    if "bdl_program_body" not in functions:
+        if "<bdl_program_body" in functions["bdl_program"][1]:
+            raise ValueError("missing generated kernel body")
+        return [("bdl_program", *functions["bdl_program"])]
+
+    instructions = r"^\s*([0-9a-f]+):\s+([0-9a-f]{4,8})\s+(\S+)([^\n]*)"
+    transfers = 0
+    for name in ("bdl_program", "bdl_program_body"):
+        start, body = functions[name]
+        code = [
+            (int(pc, 16), int(bits, 16), len(bits) // 2, op, args)
+            for pc, bits, op, args in re.findall(instructions, body, re.M)
+        ]
+        if not code or code[0][0] != start:
+            raise ValueError(f"missing instructions for {name}")
+        own = {pc for pc, *_ in code}
+        for index, (pc, word, width, op, args) in enumerate(code):
+            if op == "ret":
+                if name == "bdl_program" and not transfers:
+                    raise ValueError(
+                        "entry returns before generated kernel body"
+                    )
+                continue
+            branch = word & 0x7F == 0x63 or (
+                width == 2 and word & 0xE003 in (0xC001, 0xE001)
+            )
+            jump = word & 0x7F in (0x67, 0x6F) or (
+                width == 2
+                and (
+                    word & 0xE003 == 0xA001 or word & 0xF07F in (0x8002, 0x9002)
+                )
+            )
+            if not branch and not jump:
+                continue
+            if branch:
+                if name == "bdl_program":
+                    raise ValueError(
+                        "conditional path before generated kernel body"
+                    )
+                target = re.search(r"\b([0-9a-f]+) <", args)
+                if not target or int(target[1], 16) not in own:
+                    raise ValueError("branch outside generated kernel body")
+                continue
+            if name == "bdl_program_body":
+                target = re.search(r"\b([0-9a-f]+) <", args)
+                if op != "j" or not target or int(target[1], 16) not in own:
+                    raise ValueError(
+                        "unexpected callee in generated kernel body"
+                    )
+                continue
+            target = None
+            if width == 4 and word & 0x7F == 0x6F:
+                immediate = (
+                    ((word >> 31) << 20)
+                    | (((word >> 12) & 255) << 12)
+                    | (((word >> 20) & 1) << 11)
+                    | (((word >> 21) & 1023) << 1)
+                )
+                target = pc + ((immediate ^ (1 << 20)) - (1 << 20))
+            elif width == 4 and word & 0x707F == 0x67 and index:
+                previous_pc, previous, previous_width, _, _ = code[index - 1]
+                if (
+                    previous_width == 4
+                    and previous_pc + 4 == pc
+                    and previous & 0x7F == 0x17
+                    and (previous >> 7) & 31 == (word >> 15) & 31
+                ):
+                    upper = previous & 0xFFFFF000
+                    lower = word >> 20
+                    target = (
+                        previous_pc
+                        + ((upper ^ (1 << 31)) - (1 << 31))
+                        + ((lower ^ (1 << 11)) - (1 << 11))
+                    ) & ~1
+            if target != functions["bdl_program_body"][0] or (
+                word >> 7
+            ) & 31 not in (0, 1):
+                raise ValueError(
+                    "entry does not transfer to generated kernel body"
+                )
+            transfers += 1
+    if transfers != 1:
+        raise ValueError("entry must transfer once to generated kernel body")
+    return [
+        (name, *functions[name]) for name in ("bdl_program", "bdl_program_body")
+    ]
+
+
+def _static_program(dump):
+    return "\n".join(body for _, _, body in _program_parts(dump))
 
 
 def _rvv_events(kernel):
@@ -280,7 +391,7 @@ def inspect_kernel_setup(dump, kernel, cfg, plan):
     if panel and (not rvv_events or cfg["RELU"]):
         raise ValueError("panel pipeline requires RVV events without ReLU")
     if plan is not None:
-        if panel != (plan.get("panel_pipeline") == "overlap"):
+        if panel != (plan.get("panel_pipeline") in ("overlap", "vector-c")):
             raise ValueError("kernel.c panel pipeline differs from plan.json")
         consumer = "rvv" if rvv_events else "rvm"
         if plan.get("event_consumer", "rvm") != consumer:
@@ -293,10 +404,101 @@ def inspect_kernel_setup(dump, kernel, cfg, plan):
     )
 
 
+def verify_xor_k_chain(xori, add, load):
+    """Check the real early-clobber address dependency of one K load."""
+    if xori & 0x707F != 0x4013 or xori >> 31:
+        raise ValueError("K load requires a nonnegative xori immediate")
+    temporary, mask = (xori >> 7) & 31, (xori >> 15) & 31
+    if add & 0xFE00707F == 0x33:
+        destination = (add >> 7) & 31
+        left, base = (add >> 15) & 31, (add >> 20) & 31
+    elif add <= 0xFFFF and add & 0xF003 == 0x9002:
+        destination = left = (add >> 7) & 31
+        base = (add >> 2) & 31
+    else:
+        raise ValueError("K load requires an immediately dependent add")
+    if load & 0xFE00707F != 0xA800002B:
+        raise ValueError("K address must feed a matrix load")
+    address, stride = (load >> 15) & 31, (load >> 20) & 31
+    matrix = (load >> 7) & 31
+    if (
+        not temporary
+        or not base
+        or not stride
+        or temporary in (mask, base, stride)
+        or (destination, left, address) != (temporary,) * 3
+        or 8 <= matrix < 16
+    ):
+        raise ValueError(
+            "K load address aliases an input or breaks its dependency"
+        )
+    role, register = ("a", matrix) if matrix < 8 else ("b", matrix - 16)
+    return role, register, xori >> 20
+
+
+def inspect_xor_k_loads(dump, kernel):
+    """Require static K load sites and their contiguous scalar dependencies."""
+    calls = re.findall(
+        r"\bbdl_mload_([ab])_k\((\d+), [^,\n]+, [^,\n]+, (\d+), (\d+)\)",
+        kernel,
+    )
+    if len(calls) != len(re.findall(r"\bbdl_mload_[ab]_k\(", kernel)):
+        raise ValueError("unrecognized K load HAL operands")
+    expected = {(role, int(reg), int(offset)) for role, reg, offset, _ in calls}
+    if any(
+        not 0 <= int(offset) <= 2047
+        or not 0 <= int(reg) < 8
+        or int(stride) <= 0
+        for _, reg, offset, stride in calls
+    ):
+        raise ValueError("invalid K load HAL operands")
+    if not expected:
+        return 0
+    plain = set(re.findall(r"\bbdl_mload_([ab])\((\d+),", kernel))
+    found, count = set(), 0
+    pattern = r"^\s*([0-9a-f]+):\s+([0-9a-f]{4,8})\s+"
+    for _, _, body in _program_parts(dump):
+        code = [
+            (int(pc, 16), int(bits, 16), len(bits) // 2)
+            for pc, bits in re.findall(pattern, body, re.M)
+        ]
+        for index, (pc, word, _) in enumerate(code):
+            if word & 0xFE00707F != 0xA800002B:
+                continue
+            matrix = (word >> 7) & 31
+            if 8 <= matrix < 16:
+                continue
+            role, register = ("a", matrix) if matrix < 8 else ("b", matrix - 16)
+            prefix = code[index - 2 : index] if index >= 2 else []
+            candidate = len(prefix) == 2 and prefix[0][1] & 0x707F == 0x4013
+            if not candidate:
+                if (role, str(register)) not in plain:
+                    raise ValueError(
+                        "missing xori/add dependency before K load"
+                    )
+                continue
+            if (
+                prefix[0][0] + prefix[0][2] != prefix[1][0]
+                or prefix[1][0] + prefix[1][2] != pc
+            ):
+                raise ValueError("noncontiguous K load address dependency")
+            site = verify_xor_k_chain(prefix[0][1], prefix[1][1], word)
+            if site not in expected:
+                raise ValueError(
+                    "K load role, register or offset differs from HAL"
+                )
+            found.add(site)
+            count += 1
+    if found != expected:
+        raise ValueError("missing K load address sites")
+    return count
+
+
 def inspect_dump(dump: str, kernel: str) -> dict:
     """Check static issue sites in the ELF, excluding vendor command dispatch."""
     cfg = selftest_config(kernel)
-    body = _program(dump)
+    inspect_xor_k_loads(dump, kernel)
+    body = _static_program(dump)
     code = [
         (int(bits, 16), mnemonic)
         for bits, mnemonic in re.findall(
@@ -518,7 +720,7 @@ def check_bin(exe, image, plan, clock_hz=DEFAULT_UART_CLOCK):
     # 1024^3 GEMM exceeds the standalone interpreter's 2^32-step limit.
     macs = plan["m"] * plan["n"] * plan["k"]
     limit = max(1 << 32, 16 * macs)
-    overlap = plan.get("panel_pipeline") == "overlap"
+    overlap = plan.get("panel_pipeline") in ("overlap", "vector-c")
     mode = "0" if overlap else "1"
     report = json.loads(
         subprocess.check_output([exe, image, str(limit), mode], text=True)

@@ -57,6 +57,25 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
 // B role occupies bit 11 of the instruction, bit 4 of the rd field.
 #define bdl_mload_b(reg, address, stride)                                      \
   BDL_MEMORY(0x54, (16 + (reg)), address, stride)
+// Calculate the K-direction offset in the same asm as its matrix load.
+// Only the row base and direction mask stay live between hardware issues.
+#define BDL_LOAD_XOR_K(reg, base, mask, offset, stride)                        \
+  do {                                                                         \
+    _Static_assert((offset) >= 0 && (offset) <= 2047,                          \
+                   "K offset must fit a nonnegative xori immediate");          \
+    uintptr_t bdlKAddress;                                                     \
+    __asm__ volatile("xori %0, %2, %3\n\t"                                     \
+                     "add %0, %0, %1\n\t"                                      \
+                     ".insn r 0x2b, 0, 0x54, x%4, %0, %5"                      \
+                     : "=&r"(bdlKAddress)                                      \
+                     : "r"(bdl_spm(base)), "r"((uintptr_t)(mask)),             \
+                       "I"(offset), "i"(reg), "r"((uintptr_t)(stride))         \
+                     : "memory");                                              \
+  } while (0)
+#define bdl_mload_a_k(reg, base, mask, offset, stride)                         \
+  BDL_LOAD_XOR_K(reg, base, mask, offset, stride)
+#define bdl_mload_b_k(reg, base, mask, offset, stride)                         \
+  BDL_LOAD_XOR_K((16 + (reg)), base, mask, offset, stride)
 #define bdl_mload_c(acc, address, stride) BDL_MEMORY(0x54, acc, address, stride)
 #define bdl_mstore(acc, address, stride) BDL_MEMORY(0x56, acc, address, stride)
 #define bdl_mma(acc, a, b)                                                     \
@@ -205,4 +224,12 @@ static inline __attribute__((always_inline)) void bdl_relu(uintptr_t spm,
 }
 
 #endif // BDL_HOST_DEVICE
+
+#ifdef BDL_HOST_DEVICE
+// Reuse the host's matrix-load checks with the identical effective address.
+#define bdl_mload_a_k(reg, base, mask, offset, stride)                         \
+  bdl_mload_a(reg, (base) + ((mask) ^ (offset)), stride)
+#define bdl_mload_b_k(reg, base, mask, offset, stride)                         \
+  bdl_mload_b(reg, (base) + ((mask) ^ (offset)), stride)
+#endif
 #endif // BUDDY_BDL_H

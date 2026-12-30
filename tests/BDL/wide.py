@@ -25,6 +25,7 @@ from simulator import Machine
 OPT = Path(os.environ["BUDDY_OPT"])
 EXAMPLE = Path(gemm.__file__).resolve().parents[1]
 OPTIONS = {
+    "gemm_schedule": "legacy",
     "event_consumer": "rvv",
     "defer_drain": "true",
     "resident": "true",

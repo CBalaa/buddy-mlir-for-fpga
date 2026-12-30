@@ -22,11 +22,21 @@ class Issue:
     args: str
 
 
-def buffer_name(buf):
+def buffer_name(buf, *, vector_c=False):
     role = buf["role"]
+    if vector_c and role in ("C", "D"):
+        return role + str(buf["slot"])
     return (
         role + str(buf["slot"]) if role in ("A", "B") or buf["slot"] else role
     )
+
+
+def spm_operand(plan, addr):
+    vector_c = plan.get("panel_pipeline") == "vector-c"
+    for buf in plan["resources"]["spm"]:
+        if buf["addr"] <= addr < buf["addr"] + buf["bytes"]:
+            return f"{buffer_name(buf, vector_c=vector_c)} @0x{addr:08x}"
+    raise ValueError(f"no SPM allocation at {addr:#x}")
 
 
 def operands(plan, ins, m, n, panel):
@@ -50,13 +60,7 @@ def operands(plan, ins, m, n, panel):
         return f"Acc{reg} {assign} M{ins['lhs']} * M{ins['rhs']}"
     if op in ("rvm.config", "rvv.fence"):
         return ""
-    addr = ins["addr"]
-    for buf in plan["resources"]["spm"]:
-        if buf["addr"] <= addr < buf["addr"] + buf["bytes"]:
-            spm = f"{buffer_name(buf)} @0x{addr:08x}"
-            break
-    else:
-        raise ValueError(f"no SPM allocation at {addr:#x}")
+    spm = spm_operand(plan, ins["addr"])
     if op.startswith("dma."):
         k = ins["panel"]
         coords = {"A": (m, k), "B": (n, k), "C": (m, n), "D": (m, n)}
@@ -71,6 +75,10 @@ def operands(plan, ins, m, n, panel):
     if op == "rvv.relu":
         return f"{spm} count={ins['count']}"
     if op == "rvv.add":
+        if plan.get("panel_pipeline") == "vector-c":
+            lhs = spm_operand(plan, ins["lhs"])
+            rhs = spm_operand(plan, ins["rhs"])
+            return f"{spm} = {lhs} + {rhs} count={ins['count']}"
         return (
             f"{spm} = i32[0x{ins['lhs']:08x}] + "
             f"i32[0x{ins['rhs']:08x}] count={ins['count']}"
@@ -102,7 +110,7 @@ def window(plan, m, n, panel, count):
     if not (0 <= panel < max(1, panels) and 1 <= count <= 32):
         raise ValueError("panel outside the reduction or count outside 1..32")
     end = min(panels, panel + count)
-    if plan.get("panel_pipeline") == "overlap":
+    if plan.get("panel_pipeline") in ("overlap", "vector-c"):
         yield from panel_window(plan, m, n, panel, end)
         return
     begin, tail = phases["steady"]
@@ -200,10 +208,9 @@ def window(plan, m, n, panel, count):
 
 
 def panel_window(plan, m, n, begin, end):
-    """Inspect the fixed-size K1024 schedule, preserving relative owners."""
+    """Inspect a vector-add pipeline, preserving relative tile owners."""
     stream = Program(plan)
     tile = stream.ordinal(m, n)
-    inputs = [s for s in plan["resources"]["spm"] if s["role"] in "AB"]
     kstep = {}
     seq = 0
     for part in stream.sections:
@@ -213,15 +220,10 @@ def panel_window(plan, m, n, begin, end):
             label = {-2: "prev2", -1: "prev", 1: "next"}.get(part.delta, "tile")
             panel = None
             if op == "rvm.load" and ins["role"] in "AB":
-                for buf in inputs:
-                    offset = ins["addr"] - buf["addr"]
-                    if (
-                        buf["role"] == ins["role"]
-                        and 0 <= offset < buf["bytes"]
-                    ):
-                        panel = buf["slot"]
-                        kstep[ins["reg"]] = panel
-                        break
+                # A and B rotate by output tile and stripe in vector-c.
+                # Both physical slots represent the same logical K panel.
+                panel = 0 if stream.vector_c else stream.panel_at(ins)
+                kstep[ins["reg"]] = panel
             elif op in ("rvm.mul", "rvm.mma"):
                 panel = kstep.get(ins["lhs"])
             if panel is None or begin <= panel < end:
@@ -289,10 +291,11 @@ HEADER = f"{'Issue':17} {'PC':8} {'Phase':14} {'Step':9} BDL operation"
 
 def summary(p, m, n):
     r, s, t = p["resources"], p["stats"], p["target"]
+    vector_c = p.get("panel_pipeline") == "vector-c"
     yield f"BDLv1-mini   {p['m']}x{p['n']}x{p['k']}   {p['mode']}   B={'NK' if p['nk'] else 'KN'}   ReLU={p['relu']}"
     repeats = (
         "output iterations"
-        if p.get("panel_pipeline") == "overlap"
+        if vector_c or p.get("panel_pipeline") == "overlap"
         else "steady pairs"
     )
     yield f"Grid {r['m_tiles']}x{r['n_tiles']}   tile {p['tm']}x{p['tn']}x{p['tk']}   K panels={r['k_panels']}   {repeats}={p['phases']['repetitions']}"
@@ -306,9 +309,13 @@ def summary(p, m, n):
     yield f"Kernel totals   {s['mma']} MMA   {s['dma_bytes']} B DMA   {s['sync']} sync   {conflicts}"
     yield f"Registers   M {r['m_registers']}/{t['m_registers']}   Acc {r['acc_registers']}/{t['acc_registers']}   SPM {s['spm_bytes']} B   {p['banks']}"
     if p.get("event_consumer") == "rvv":
-        if p.get("panel_pipeline") == "overlap":
-            yield "RVV consumes E0-E5/E7   E4 releases low K512   E3 releases high K512 and product stores"
-            yield "Two K512 sync groups, four K256 DMA subtiles, resident B across M"
+        if vector_c:
+            yield "vector-c   RVV consumes E0 A/B ready, E5 C ready, E3 product ready, E7 D ready, E2 writeback complete"
+            yield "A, C and D rotate by output tile, B by N stripe. P stays in one slot."
+        elif p.get("panel_pipeline") == "overlap":
+            half = p["k"] // 2
+            yield f"RVV consumes E0-E5/E7   E4 releases low K{half}   E3 releases high K{half} and product stores"
+            yield f"Two K{half} sync groups, {r['k_panels']} K{p['tk']} DMA subtiles, resident B across M"
         else:
             events = (
                 "E0/E2/E3" if p.get("input_events") == "merged" else "E0-E3"
@@ -334,7 +341,8 @@ def summary(p, m, n):
         )
     yield f"SPM base   default {t['default_base']:#010x}   engine {t['engine_base']:#010x}   bank size {t['bank_bytes']} B"
     for buf in r["spm"]:
-        yield f"Bank {buf['bank']}   {buffer_name(buf):2}   0x{buf['addr']:08x}   {buf['bytes']:>6} B"
+        name = buffer_name(buf, vector_c=vector_c)
+        yield f"Bank {buf['bank']}   {name:2}   0x{buf['addr']:08x}   {buf['bytes']:>6} B"
     if not p["program"]:
         yield "Empty output. No device operations."
         return

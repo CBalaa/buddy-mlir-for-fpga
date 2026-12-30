@@ -367,7 +367,10 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
       llvm::cl::desc("Event consumer: rvm or rvv")};
   Option<std::string> panelPipeline{
       *this, "panel-pipeline", llvm::cl::init("off"),
-      llvm::cl::desc("Overlap K512 groups and output tiles: off or overlap")};
+      llvm::cl::desc("Panel pipeline: off, overlap or vector-c")};
+  Option<std::string> gemmSchedule{
+      *this, "gemm-schedule", llvm::cl::init("auto"),
+      llvm::cl::desc("BDLv1-mini GEMM scheduling policy: auto or legacy")};
   Option<bool> deferDrain{
       *this, "defer-drain", llvm::cl::init(false),
       llvm::cl::desc("Consume the pending matrix drain on the next tile")};
@@ -462,12 +465,37 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
     p.groups = groups;
     p.depth = depth;
     p.banks = banks.getValue();
+    p.gemmSchedule = gemmSchedule.getValue();
+    if (p.gemmSchedule != "auto" && p.gemmSchedule != "legacy") {
+      module.emitError("expected gemm-schedule=auto or legacy");
+      return signalPassFailure();
+    }
     auto fn = cast<func::FuncOp>(module.getBody()->front());
     p.pipeline = pipeline.getValue();
     p.order = order.getValue();
     p.eventConsumer = eventConsumer.getValue();
     p.panelPipeline = panelPipeline.getValue();
-    if (p.panelPipeline == "overlap") {
+    // Fill a complete Acc file while retaining a second pair of A operands.
+    // Preserve explicit physical requests and fall back for partial outputs.
+    const bool automaticGeometry =
+        p.gemmSchedule == "auto" && p.nk && p.init && !p.inplace && !p.relu &&
+        p.m > 0 && p.n > 0 && p.k > BDLTargetInfo::mmaK &&
+        p.m % (2 * BDLTargetInfo::mmaM) == 0 &&
+        p.n % (4 * BDLTargetInfo::mmaN) == 0 &&
+        (p.m > 2 * BDLTargetInfo::mmaM || p.n > 4 * BDLTargetInfo::mmaN);
+    if (automaticGeometry || p.vectorC()) {
+      if (!tn.hasValue() && (!groups.hasValue() || p.groups == 1))
+        p.tn = 4 * BDLTargetInfo::mmaN;
+      if (!groups.hasValue())
+        p.groups = 1;
+      if (!tk.hasValue()) {
+        p.tk = BDLTargetInfo::mmaK;
+        while (p.tk < p.k &&
+               p.tk < BDLTargetInfo::pageSize / BDLTargetInfo::mmaM)
+          p.tk *= 2;
+      }
+    }
+    if (p.vectorAdd()) {
       // Apply physical defaults before projecting the logical schedule.
       // Keep explicit overrides for the scheduler's legality checks.
       if (!tn.hasValue())
@@ -479,7 +507,7 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
       if (!strict && !pipeline.hasValue())
         p.pipeline = "both";
     } else if (p.panelPipeline != "off") {
-      module.emitError("expected panel-pipeline=off or overlap");
+      module.emitError("expected panel-pipeline=off, overlap or vector-c");
       return signalPassFailure();
     }
 
@@ -553,6 +581,49 @@ struct PlanPass : PassWrapper<PlanPass<strict>, OperationPass<ModuleOp>> {
       p.directCD = directCD;
       p.lastUse = lastUse;
       p.accHandoff = accHandoff;
+    }
+    const bool explicitSchedule =
+        drainAt.hasValue() || prefetchAt.hasValue() || writebackAt.hasValue() ||
+        writebackWaitAt.hasValue() || inputStages.hasValue() ||
+        accGroups.hasValue() || interleaveCD.hasValue() ||
+        inputEvents.hasValue() || pinFirstA.hasValue() || directCD.hasValue() ||
+        lastUse.hasValue() || accHandoff.hasValue() || deferDrain.hasValue() ||
+        waitPlacement.hasValue() || swPipeline.hasValue();
+    const bool automaticPipeline =
+        automaticGeometry && !explicitSchedule && !p.vectorAdd() &&
+        p.pipeline == "both" && p.order == "nm" && p.resident &&
+        p.mode == "double-buffer" && p.depth == 2 && p.groups == 1 &&
+        p.tk > 0 && p.tm == 2 * BDLTargetInfo::mmaM &&
+        p.tn == 4 * BDLTargetInfo::mmaN &&
+        (!eventConsumer.hasValue() || p.eventConsumer == "rvv");
+    if (automaticPipeline) {
+      BDLPlan candidate = p;
+      candidate.eventConsumer = "rvv";
+      Layout layout(candidate);
+      if (!panelPipeline.hasValue() && layout.supportsPanelGroups() &&
+          candidate.banks == "split") {
+        candidate.panelPipeline = "overlap";
+      } else if (layout.panels() == 1 &&
+                 (!banks.hasValue() || candidate.banks == "colored")) {
+        const int64_t rows = candidate.tm / BDLTargetInfo::mmaM;
+        const int64_t cols = candidate.tn / BDLTargetInfo::mmaN;
+        const int64_t steps = candidate.tk / BDLTargetInfo::mmaK;
+        const int64_t accs = rows * cols;
+        candidate.deferDrain = true;
+        candidate.inputStages = 3;
+        candidate.banks = "colored";
+        candidate.inputEvents = "merged";
+        candidate.lastUse = true;
+        candidate.accHandoff = rows;
+        candidate.drainAt = std::min(3 * accs, accs * (steps - 1));
+        candidate.prefetchAt = cols;
+        candidate.writebackAt = candidate.drainAt;
+        candidate.writebackWaitAt = cols;
+      }
+      // Accept a default only after the same resource and lifetime proof
+      // used for explicitly requested schedules has succeeded.
+      if (selectAutomaticGemmSchedule(candidate, !resident.hasValue()))
+        p = std::move(candidate);
     }
     WaitPlacement placement = WaitPlacement::Original;
     if (waitPlacement == "early-input")

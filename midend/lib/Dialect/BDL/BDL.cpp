@@ -94,6 +94,18 @@ template <typename IO, typename P> void config(IO &io, P &p) {
   io("resident", p.resident);
   io("mode", p.mode);
   io("banks", p.banks);
+  if constexpr (std::is_same_v<IO, Reader>) {
+    if (io.dict.get("gemm_schedule"))
+      io("gemm_schedule", p.gemmSchedule);
+  } else if (p.gemmSchedule != "legacy") {
+    io("gemm_schedule", p.gemmSchedule);
+  }
+  if constexpr (std::is_same_v<IO, Reader>) {
+    if (io.dict.get("k_order"))
+      io("k_order", p.kOrder);
+  } else if (p.kOrder != "forward") {
+    io("k_order", p.kOrder);
+  }
   bool v2;
   if constexpr (std::is_same_v<IO, Reader>)
     v2 = bool(io.dict.get("pipeline"));
@@ -144,9 +156,19 @@ template <typename IO, typename P> void config(IO &io, P &p) {
         }
       };
       optional("last_use", p.lastUse);
+      optional("retain_b", p.retainB);
       optional("acc_handoff", p.accHandoff);
+      if constexpr (std::is_same_v<IO, Reader>) {
+        if (io.dict.get("handoff_steps"))
+          io("handoff_steps", p.handoffSteps);
+      } else if (p.handoffSteps != 1) {
+        io("handoff_steps", p.handoffSteps);
+      }
       optional("pin_first_a", p.pinFirstA);
       optional("direct_cd", p.directCD);
+      if constexpr (std::is_same_v<IO, Reader>)
+        io.bad |= p.handoffSteps != 1 &&
+                  (p.handoffSteps != 2 || !supportsTwoStepHandoff(p));
     }
     if constexpr (std::is_same_v<IO, Reader>)
       io.bad |= p.pipeline.empty() || independent != p.independent();
@@ -174,6 +196,14 @@ template <typename IO, typename I> bool issue(IO &io, I &i) {
     io("addr", i.addr);
     io("stride", i.stride);
     io("role", i.role);
+    if (op == "rvm.load") {
+      if constexpr (std::is_same_v<IO, Reader>) {
+        if (io.dict.get("first"))
+          io("first", i.first);
+      } else if (i.first) {
+        io("first", i.first);
+      }
+    }
   } else if (op == "rvm.mma" || op == "rvm.mul") {
     io("reg", i.reg);
     io("lhs", i.lhs);

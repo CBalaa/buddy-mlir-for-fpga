@@ -80,7 +80,8 @@ proc = subprocess.run(
         "--kernel-contract-annotate",
         "--convert-contract-to-aref=pipeline=both order=nm",
         "--aref-verify",
-        "--bdl-map=event-consumer=rvm",
+        # The archived fixture uses a grid of 64 output tiles.
+        "--bdl-map=event-consumer=rvm gemm-schedule=legacy",
         "--bdl-plan-verify",
         "--bdl-emit",
         "--bdl-verify",

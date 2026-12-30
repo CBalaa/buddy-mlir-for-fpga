@@ -64,6 +64,13 @@ struct BDLPlan {
   bool nk = false, init = false, inplace = false, relu = false,
        resident = false;
   std::string mode = BDLTargetInfo::mode, banks = BDLTargetInfo::banks;
+  // Missing policy metadata denotes an older, explicitly scheduled program.
+  // New lowering requests select the target schedule automatically.
+  std::string gemmSchedule = "legacy";
+  // The K address map is explicit. Missing metadata preserves the original
+  // forward traversal, including when reading an existing issue stream.
+  std::string kOrder = "forward";
+  bool retainB = false;
   // Empty denotes an existing single-tile v1 program.
   std::string pipeline, order = "nm";
   bool bFirst = false, inputsFirst = false;
@@ -73,6 +80,8 @@ struct BDLPlan {
   // Overlap groups two K256 transfers per operand under a single wait.
   std::string panelPipeline = "off";
   bool overlap() const { return panelPipeline == "overlap"; }
+  bool vectorC() const { return panelPipeline == "vector-c"; }
+  bool vectorAdd() const { return overlap() || vectorC(); }
   // Carry the outstanding E2 from the final m.arrive to the next tile.
   bool deferDrain = false;
   // Independent issue points count MMAs of the current output tile. The
@@ -85,6 +94,9 @@ struct BDLPlan {
   // accHandoff MMAs of t precede the E2 arrival covering D(t-1).
   bool lastUse = false;
   int64_t accHandoff = 0;
+  // Older streams carry one final K step. Extended schedules record their
+  // ownership protocol explicitly so reading never reschedules a program.
+  int64_t handoffSteps = 1;
   // In nm order retain the first A tile in a dedicated slot for all stripes.
   bool pinFirstA = false;
   // Use row-major C/D coordinates with distinct, full-tile DMA descriptors.

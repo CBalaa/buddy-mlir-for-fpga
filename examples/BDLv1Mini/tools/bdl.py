@@ -226,6 +226,7 @@ class Pipeline:
 
     def lower(self, options, scheduled=False, sw_pipeline="off", machine=None):
         plan_pass = "bdl-map" if scheduled else "bdl-plan"
+        searched = sw_pipeline == "auto"
         if sw_pipeline == "auto":
             candidates = []
             for mode in ("off", "early", "middle", "late"):
@@ -253,7 +254,7 @@ class Pipeline:
                     "candidates": candidates,
                 },
             )
-        if sw_pipeline != "off":
+        if searched or sw_pipeline != "off":
             options["sw_pipeline"] = sw_pipeline
         before = self.run(
             "kernel.aref.mlir",
@@ -535,10 +536,14 @@ def parse_args():
         help="issue Event waits on RVM (default) or RVV (cross-tile double-buffer GEMM)",
     )
     parser.add_argument(
+        "--gemm-schedule",
+        choices=("auto", "legacy"),
+        help="select the BDLv1-mini target schedule (defaults to auto)",
+    )
+    parser.add_argument(
         "--panel-pipeline",
         choices=("off", "overlap"),
-        default="off",
-        help="overlap K512 groups and 32x64 output tiles using RVV waits (K=1024)",
+        help="override automatic cross-panel scheduling using RVV waits",
     )
     parser.add_argument(
         "--wait-placement",
@@ -702,9 +707,10 @@ def compile_kernel(args):
             "direct_cd",
             "acc_handoff",
             "input_events",
+            "gemm_schedule",
         )
     }
-    if args.panel_pipeline != "off":
+    if args.panel_pipeline is not None:
         options["panel_pipeline"] = args.panel_pipeline
     out = args.out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -713,7 +719,7 @@ def compile_kernel(args):
         pipeline = Pipeline(tmp, args.build, args.llvm)
         want_schedule = (
             args.timing
-            or args.panel_pipeline != "off"
+            or args.panel_pipeline == "overlap"
             or args.partition != "legacy"
             or args.aref_combine
             or args.aref_sw_pipeline
@@ -755,6 +761,11 @@ def compile_kernel(args):
             sw_pipeline=args.sw_pipeline,
             machine=args.physical_machine_v2,
         )
+        if plan.get("panel_pipeline") == "overlap":
+            if args.physical_machine is not None:
+                raise ValueError("panel overlap requires --physical-machine-v2")
+            if args.timing:
+                args.timing_v2 = True
         if args.reference or args.check_c:
             # The board self-test also needs the original tensors, guards
             # and alignment gaps. Reject over-budget images before allocating
@@ -768,7 +779,7 @@ def compile_kernel(args):
             ideal=ideal,
         )
         if ideal is not None:
-            if args.panel_pipeline == "overlap":
+            if plan.get("panel_pipeline") == "overlap":
                 # The V1 estimator models a single-panel drain. Use V2 for
                 # optional physical timing and retain the logical trace.
                 write_json(pipeline.out / "ideal_schedule.json", ideal)

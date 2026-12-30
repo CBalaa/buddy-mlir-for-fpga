@@ -73,6 +73,12 @@ BDL 根据 `--tile-m`、`--tile-n`、`--tile-k` 独立选择物理分块。目�
 
 编译器保留 [BOSCAME 和原有 Contract 路径](../KernelContract.md)。新增 Pass 只在显式调用时生效。ARef 的算法借鉴 Triton 历史 ARef 分支和 NVWS，具体实现使用 Buddy 的 MemRef、SCF 和 Linalg，无需链接 Triton 或更改 LLVM 子模块。
 
+## 当前 GEMM 自动排程
+
+`gemm-schedule=auto` 在支持的整数路径上先构建并验证物理计划。完整单面板 Handoff 在同一 N 列带包含多个 M 块时，进一步尝试交替 K 方向并继承前一块末组 B 寄存器，省去下一块首组的重复 B Load。只有资源、生命周期和模 2³² 整数等价检查通过才采用，验证失败时保留已证明的正序计划。条件使用 K 覆盖、行列块数和物理资源，没有按总矩阵尺寸写专用分支。`suffix-row` 在此路径提前首 K 步之后的 A 预载，K512 与 K1024 的[跨面板流水](PanelPipeline.md)选择保持。
+
+当前生产默认包含就地 K 地址宏，减少标量活跃值和栈访问，矩阵指令次序与有效地址保持。256³ 在 Patch15 的四次完整调用为 41,487、41,485、41,484、41,488 拍，均低于各自配对官方的 1.05 倍。官方均值为 40,084.75 拍，Buddy 为 41,486 拍，周期比 1.034957×，三对跨板。历史 `suffix-row` BIN 平均 1.043885×，其中一次 1.051120× 超线，原记录保留。生产自动选择从正序 `forward.mlir` 生成的低层 IR、C 与实板打包版本一致，13 项相关 lit、原始输入与 Tile、Contract 三阶段各 65,536 项主机逐位及护栏检查通过。高层完整入口尚未执行，也未运行完整 `check-buddy`。512³ 与 1024³ 的 C 保持，未使用模拟器。任务、板卡、完整计时与告警见[FPGA 实测](GemmFPGABenchmarks.md)。
+
 ## 支持范围
 
 - 每个模块有一个 GEMM 入口。接受二维静态 MemRef、已经显式切分 K 的程序，以及能证明覆盖和别名条件的 [Contract 网格](ARef.md#转换边界)。示例位于 [examples/BDLv1Mini](../../examples/BDLv1Mini/README.md)。
@@ -90,6 +96,7 @@ BDL 根据 `--tile-m`、`--tile-n`、`--tile-k` 独立选择物理分块。目�
 | 配置严格顺序发射口、队列容量和在途上限 | [ARef 理想机器](ARefMachine.md) |
 | 追踪相邻块之间的交接和发射顺序 | [跨块映射](Wavefront.md) |
 | 检查 K1024 的 RVV 代理等待、B 驻留与 SystemC 对照 | [跨面板流水](PanelPipeline.md) |
+| 核对 64³ 至 512³ 的 INT8 → INT32 GEMM 两轮实板周期与加速比 | [Patch19 和 Patch15 的 FPGA 对照](GemmFPGABenchmarks.md) |
 | 对照 256³ GEMM 实测，复现最后读取重载、逐 Acc 交接和行主序直传 | [32×64 的物理排程](WideGemm.md) |
 | 检查 Bank 布局、在途命令、循环证明及调度降级 | [BDL 计划](Plan.md) |
 | 在终端或离线网页中定位某个 K 面板 | [发射顺序查看器](Inspect.md) |

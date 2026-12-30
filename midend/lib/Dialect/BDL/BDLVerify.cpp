@@ -12,23 +12,70 @@
 using namespace buddy::bdl;
 using llvm::StringRef;
 
+MatrixSchedule buddy::bdl::matrixSchedule(const BDLPlan &p) {
+  using Target = BDLTargetInfo;
+  if (p.gemmSchedule != "auto" || p.vectorAdd() || p.pipeline != "both" ||
+      p.mode != "double-buffer" || p.depth != 2 || p.groups != 1 ||
+      p.eventConsumer != "rvv" || p.order != "nm" || !p.resident || !p.nk ||
+      !p.init || p.inplace || p.relu || p.directCD ||
+      (p.pinFirstA && p.handoffSteps != 1) || p.tm <= 0 || p.tn <= 0 ||
+      p.tk <= 0 || p.m <= 0 || p.n <= 0 || p.k <= 0 || p.m % p.tm ||
+      p.n % p.tn || p.k % p.tk)
+    return MatrixSchedule::Original;
+
+  Layout l(p);
+  int64_t rows = p.tm / Target::mmaM, cols = p.tn / Target::mmaN;
+  int64_t steps = p.tk / Target::mmaK;
+  // Two A rows share each B column. A second set of row registers
+  // permits the next A to load while both rows still have readers.
+  if (rows != 2 || cols != 2 * rows || 2 * rows + cols > Target::mRegs ||
+      rows * cols > Target::accRegs || steps < 2)
+    return MatrixSchedule::Original;
+  if (!p.independent() && l.panels() == p.depth && p.banks == "split")
+    return MatrixSchedule::ColumnPairs;
+  if (!p.independent() || !p.lastUse || !p.deferDrain || l.panels() != 1 ||
+      p.accHandoff != rows || p.accGroups != 1 || p.interleaveCD ||
+      p.inputStages != 3 || p.inputEvents != "merged" || p.banks != "colored")
+    return MatrixSchedule::Original;
+
+  // With a single main-loop step, overlap the final stores with the
+  // opposite output slot's DMA. Longer reductions can pipeline the next
+  // tile's first step through the previous tile's last step.
+  return steps == 2 ? MatrixSchedule::LateWriteback : MatrixSchedule::Handoff;
+}
+
 namespace {
 using Target = BDLTargetInfo;
 
 // Keep the interpreter independent of the scheduler. Validate addresses
 // against the packed tensor ABI, then reconstruct the effects of each issue.
 std::string checkLayout(const BDLPlan &p) {
+  if (p.gemmSchedule != "auto" && p.gemmSchedule != "legacy")
+    return "unknown GEMM schedule";
+  if (p.handoffSteps != 1 && p.handoffSteps != 2)
+    return "handoff_steps must be one or two";
+  if (p.kOrder != "forward" && p.kOrder != "alternating")
+    return "unknown K traversal";
   bool overlap = p.panelPipeline == "overlap";
-  if (!overlap && p.panelPipeline != "off")
+  if (!p.vectorAdd() && p.panelPipeline != "off")
     return "unknown panel pipeline";
+  if (p.vectorC() &&
+      (!Layout(p).supportsVectorC() || p.m <= 0 || p.n <= 0 || p.m % p.tm ||
+       p.n % p.tn || !p.nk || !p.init || p.inplace || p.relu ||
+       p.order != "nm" || p.pipeline != "both" || p.mode != "double-buffer" ||
+       p.eventConsumer != "rvv" || !p.resident || p.groups != 1 ||
+       p.banks != "split" || !p.inputsFirst || p.independent() ||
+       p.deferDrain || p.retireAt != 2 * Target::accRegs))
+    return "vector-c requires a single padded K panel, full 32x64 tiles, "
+           "separate C/D, NK layout and resident B with RVV double buffering";
   if (overlap &&
-      (p.tm != 32 || p.tn != 64 || p.tk != 256 || p.k != 1024 || p.m <= 0 ||
-       p.n <= 0 || p.m % 32 || p.n % 64 || !p.nk || !p.init || p.inplace ||
-       p.relu || p.order != "nm" || p.pipeline != "both" ||
-       p.mode != "double-buffer" || p.eventConsumer != "rvv" || !p.resident ||
-       p.groups != 1 || p.banks != "split" || !p.inputsFirst ||
-       p.independent() || p.deferDrain))
-    return "panel overlap requires full 32x64x256 tiles, K1024, separate "
+      (!Layout(p).supportsPanelGroups() || p.m <= 0 || p.n <= 0 || p.m % 32 ||
+       p.n % 64 || !p.nk || !p.init || p.inplace || p.relu || p.order != "nm" ||
+       p.pipeline != "both" || p.mode != "double-buffer" ||
+       p.eventConsumer != "rvv" || !p.resident || p.groups != 1 ||
+       p.banks != "split" || !p.inputsFirst || p.independent() || p.deferDrain))
+    return "panel overlap requires full 32x64x256 tiles, two equal K groups "
+           "fitting one bank each, separate "
            "C/D, NK layout and resident B with RVV double buffering";
   if (p.m < 0 || p.n < 0 || p.k < 0)
     return "negative GEMM extent";
@@ -71,8 +118,23 @@ std::string checkLayout(const BDLPlan &p) {
     return "insufficient M registers for live operand groups";
   if (rows * cols > Target::accRegs)
     return "insufficient Acc registers for output tile";
+  if (p.pinFirstA && p.handoffSteps != 1)
+    return "pinned A requires single-step handoff ownership";
+  if (p.handoffSteps == 2 && !supportsTwoStepHandoff(p))
+    return "two-step handoff requires a supported register layout and "
+           "transfer points inside its reduced MMA body";
 
   Layout l(p);
+  // The matrix operations in this ABI are signed INT8 products and
+  // non-saturating INT32 accumulations. Reversing complete K32 slices is
+  // a bijection, preserving the final bits under addition modulo 2^32.
+  // Restrict that proof to the established full, single-panel handoff.
+  if (p.kOrder == "alternating" &&
+      (p.k != p.tk || p.m % p.tm || p.n % p.tn ||
+       matrixSchedule(p) != MatrixSchedule::Handoff || deferredKSteps(p) != 1))
+    return "alternating K requires a full single-panel integer handoff";
+  if (p.retainB && (p.kOrder != "alternating" || l.innerTiles() < 2))
+    return "B register retention requires alternating K within a stripe";
   if (p.pinFirstA && (!p.independent() || p.inputStages != 3 ||
                       p.banks != "colored" || p.order != "nm" || !p.resident ||
                       p.inputEvents != "merged" || l.outerTiles() < 2))
@@ -92,9 +154,9 @@ std::string checkLayout(const BDLPlan &p) {
                          p.inputEvents != "merged" || p.accGroups != 1 ||
                          steps < 2 || p.accHandoff < 1 || p.accHandoff >= cols))
       return "invalid per-Acc handoff configuration";
-    // In a handoff, the first few MMAs precede the previous E2 arrival.
-    // The final K step runs in the next iteration or in the epilogue.
-    int64_t limit = rows * cols * (steps - (p.accHandoff != 0));
+    // In a handoff, the leading MMAs precede the previous E2 arrival.
+    // Deferred K steps run in the next iteration or in the epilogue.
+    int64_t limit = rows * cols * (steps - deferredKSteps(p));
     for (int64_t point :
          {p.drainAt, p.prefetchAt, p.writebackAt, p.writebackWaitAt})
       if (point <= p.accHandoff || point > limit)
@@ -121,7 +183,8 @@ std::string checkLayout(const BDLPlan &p) {
   }
   if (p.deferDrain && (p.eventConsumer != "rvv" || l.panels() != 1))
     return "deferred drain requires single-panel RVV event consumption";
-  if (p.inter() && (!p.m || !p.n || (p.m <= p.tm && p.n <= p.tn)))
+  if (p.inter() && !p.vectorC() &&
+      (!p.m || !p.n || (p.m <= p.tm && p.n <= p.tn)))
     return "cross-tile pipeline requires multiple output tiles";
   if (!p.inter() || !p.k) {
     if (p.inputsFirst || p.retireAt != 1)
@@ -169,7 +232,7 @@ std::string checkLayout(const BDLPlan &p) {
   for (int64_t s = 0; s < l.outputSlots(); ++s)
     if (!allocate(l.d(s), l.cdBytes()))
       return "SPM output allocation overlaps or crosses a bank";
-  if (overlap && !allocate(l.product(), l.cdBytes()))
+  if (p.vectorAdd() && !allocate(l.product(), l.cdBytes()))
     return "SPM product allocation overlaps or crosses a bank";
   for (int64_t s = 0; s < l.inputSlots(); ++s)
     if (!allocate(l.a(s), l.aBytes()) || !allocate(l.b(s), l.bBytes()))
@@ -190,6 +253,12 @@ struct Operand {
   int64_t role = -1, index = -1, step = -1;
   unsigned readers = 0;
 };
+// A released M register retains its bits. Keep the identity of its last
+// physical load independently of the logical reader owner, so a later
+// tile can request reuse only when those bits are the exact B slice.
+struct Payload {
+  int64_t role = -1, coordinate = -1, index = -1, physicalK = -1;
+};
 struct Accumulator {
   int64_t next = 0;
   bool seeded = false, stored = false;
@@ -202,6 +271,7 @@ struct Event {
 struct TileVerifier {
   const BDLPlan &p;
   Layout l;
+  MatrixSchedule schedule;
   const int64_t rows, cols, steps;
   bool first;
   // On later stripe heads A[0] is the retained input instead of B.
@@ -221,8 +291,9 @@ struct TileVerifier {
   int64_t port = -1;
 
   TileVerifier(const BDLPlan &p, const TileVerifier *previous = nullptr)
-      : p(p), l(p), rows(p.tm / Target::mmaM), cols(p.tn / Target::mmaN),
-        steps(p.tk / Target::mmaK), first(!previous) {
+      : p(p), l(p), schedule(matrixSchedule(p)), rows(p.tm / Target::mmaM),
+        cols(p.tn / Target::mmaN), steps(p.tk / Target::mmaK),
+        first(!previous) {
     if (previous) {
       int role = p.residentRole() == 'A' ? 0 : 1;
       input[role] = previous->input[role];
@@ -387,6 +458,8 @@ struct TileVerifier {
     bool cd = i.role == "C" || i.role == "D";
     if (store != (i.role == "D") || (!cd && i.role != "A" && i.role != "B"))
       return "invalid RVM memory role";
+    if (i.first && (!p.retainB || store || i.role != "B"))
+      return "conditional RVM load requires retained first-step B";
     if (i.addr < Target::engineBase ||
         i.addr >= Target::engineBase + Target::numBanks * Target::bankSize ||
         i.addr % 32 || i.stride != (cd ? 4 * p.tn : p.tk))
@@ -433,9 +506,15 @@ struct TileVerifier {
         return "RVM load before DMA completion";
       int64_t index = offset / p.tk / Target::mmaM;
       int64_t step = offset % p.tk / Target::mmaK;
+      if (i.first != (p.retainB && role == 1 && step == 0))
+        return "retained B must explicitly mark exactly its first K load";
+      int64_t group = step % p.groups;
+      if (!role && schedule == MatrixSchedule::ColumnPairs)
+        group = step % 2;
+      if (!role && schedule == MatrixSchedule::Handoff)
+        group = deferredKSteps(p) == 2 ? (step + 1) % 2 : step == 0;
       if (offset / p.tk % Target::mmaM ||
-          i.reg !=
-              (step % p.groups) * (rows + cols) + (role ? rows : 0) + index)
+          i.reg != group * (rows + cols) + (role ? rows : 0) + index)
         return "RVM load violates register group or row assignment";
       uint64_t mask = 1ULL << (index * steps + step);
       if (slot.loaded & mask)
@@ -833,6 +912,7 @@ std::string verifyWave(const BDLPlan &p) {
 struct IndependentVerifier {
   const BDLPlan &p;
   Layout l;
+  MatrixSchedule schedule;
   const int64_t accs, mmas, bodyMMAs, tiles, inner;
   std::optional<TileVerifier> live[4];
   // A descriptor has exactly one event role. Exclusivity of that event
@@ -840,6 +920,7 @@ struct IndependentVerifier {
   int64_t bound[4] = {-1, -1, -1, -1};
   int64_t accOwner[Target::accRegs];
   int64_t mOwner[Target::mRegs];
+  Payload payload[Target::mRegs];
   unsigned reloads = 0;
   int64_t lastReader[3][3];
   int64_t drained = -1, written = -1, handshake = -1;
@@ -848,9 +929,10 @@ struct IndependentVerifier {
   std::optional<int64_t> guard;
 
   explicit IndependentVerifier(const BDLPlan &p)
-      : p(p), l(p), accs((p.tm / Target::mmaM) * (p.tn / Target::mmaN)),
+      : p(p), l(p), schedule(matrixSchedule(p)),
+        accs((p.tm / Target::mmaM) * (p.tn / Target::mmaN)),
         mmas(accs * (p.tk / Target::mmaK)),
-        bodyMMAs(mmas - (p.accHandoff ? accs : 0)), tiles(l.tiles()),
+        bodyMMAs(mmas - deferredKSteps(p) * accs), tiles(l.tiles()),
         inner(l.innerTiles()) {
     std::fill_n(accOwner, Target::accRegs, -1);
     std::fill_n(mOwner, Target::mRegs, -1);
@@ -907,9 +989,10 @@ struct IndependentVerifier {
     if (i.op == "rvm.load") {
       if (liveOwner != -1)
         return "Acc overwritten before preceding store";
-      if (t && (p.interleaveCD || seeded < p.accHandoff) && pair != i.reg)
+      if (t && schedule != MatrixSchedule::Handoff &&
+          (p.interleaveCD || seeded < p.accHandoff) && pair != i.reg)
         return "C seed must follow its paired D store";
-      if (p.accHandoff) {
+      if (p.accHandoff && schedule != MatrixSchedule::Handoff) {
         if (seeded < p.accHandoff && issued)
           return "missing leading C seed before handoff MMAs";
         if (seeded >= p.accHandoff &&
@@ -927,51 +1010,154 @@ struct IndependentVerifier {
     } else if (i.op == "rvm.store") {
       if (owner - l.outputSlots() > written)
         return "D slot overwritten before E3 completion";
-      if (owner != t && (p.interleaveCD || seeded < p.accHandoff))
+      if (owner != t && schedule != MatrixSchedule::Handoff &&
+          (p.interleaveCD || seeded < p.accHandoff))
         pair = i.reg;
       liveOwner = -1;
     }
     return {};
   }
 
-  // Each tile tracks the exact reader masks of its M values. The last K
-  // step can now remain in these physical registers across the backedge.
-  // Only its final MMA reader releases a register for a subsequent load.
+  bool matchesPayload(int64_t reg, int64_t owner, const Operand &value) const {
+    const auto &bits = payload[reg];
+    int64_t coordinate = value.role ? owner / inner : owner;
+    return bits.role == value.role && bits.coordinate == coordinate &&
+           bits.index == value.index &&
+           bits.physicalK == l.physicalK(owner, value.step);
+  }
+
+  // Each tile tracks the exact reader masks of its M values. Deferred K
+  // steps can remain in these physical registers across the backedge.
+  // Only its final MMA reader releases a register for a subsequent load
+  // or an explicit, verified transfer of the existing B payload.
   std::string operands(const Instruction &i, int64_t owner) {
     if (i.op == "rvm.load") {
       if (mOwner[i.reg] != -1)
         return "physical M register overwritten with outstanding readers";
+      const auto &value = tile(owner).m[i.reg];
+      bool inherited = i.first && !tile(owner).first;
+      if (inherited) {
+        if (!p.retainB || value.role != 1 || value.step != 0 ||
+            !matchesPayload(i.reg, owner, value))
+          return "retained B does not match the register's physical payload";
+      } else {
+        // Every actual M write replaces the previous payload, including
+        // an A load into a register that formerly held B.
+        payload[i.reg] = {value.role, value.role ? owner / inner : owner,
+                          value.index, l.physicalK(owner, value.step)};
+      }
+      if (p.kOrder == "alternating") {
+        int64_t phase = value.role ? owner / inner : owner;
+        int64_t base = value.role ? l.b(phase % p.inputStages)
+                                  : l.a(phase % p.inputStages);
+        if (!value.role && p.pinFirstA && owner % inner == 0)
+          base = l.pinnedA();
+        int64_t width = value.role ? Target::mmaN : Target::mmaM;
+        int64_t expected = base + value.index * width * p.tk +
+                           l.physicalK(owner, value.step) * Target::mmaK;
+        if (l.address(i, owner, owner / inner) != expected)
+          return "physical M address disagrees with the K traversal";
+      }
       mOwner[i.reg] = owner;
       reloads &= ~(1u << i.reg);
     } else {
-      if (reloads)
+      // Handoff may issue independent columns before a pending reload.
+      // Its reader masks and owners still protect every operand, and
+      // the backedge requires all deferred reloads to be complete.
+      if (reloads && schedule != MatrixSchedule::Handoff)
         return "missing next operand load after last MMA reader";
       for (auto reg : {i.lhs, i.rhs}) {
         if (mOwner[reg] != owner)
           return "wrong physical M register generation";
         const auto &value = tile(owner).m[reg];
+        if (!matchesPayload(reg, owner, value))
+          return "MMA operand does not match its physical K payload";
         if (!value.readers) {
           mOwner[reg] = -1;
-          if (p.lastUse && value.step + 1 < tile(owner).steps)
-            reloads |= 1u << reg;
+          if (p.lastUse && value.step + 1 < tile(owner).steps) {
+            const auto &state = tile(owner);
+            int64_t next = value.role ? state.rows + value.index : value.index;
+            bool twoStep = deferredKSteps(p) == 2;
+            if (!value.role && twoStep)
+              next += ((value.step + 2) % 2) * (state.rows + state.cols);
+            // With two A groups a successor can already be live while
+            // the prior group's final reader is being submitted. Require
+            // a reload only when that exact successor is still absent.
+            const auto &successor = state.m[next];
+            if (!twoStep || mOwner[next] != owner ||
+                successor.role != value.role ||
+                successor.index != value.index ||
+                successor.step != value.step + 1)
+              reloads |= 1u << next;
+          }
         }
       }
     }
     return {};
   }
 
-  // At a handoff backedge every accumulator has exactly the last K
-  // update left. Its operands must already be live, with no partial new
-  // generation in either register file.
+  // A backedge carries the complete deferred suffix. The two-step
+  // policy holds both A groups and the first deferred B, with every
+  // reader still outstanding. No new generation may enter either file.
   std::string handoffEdge() {
     const auto &state = tile(t);
+    int64_t deferred = deferredKSteps(p);
+    int64_t first = state.steps - deferred;
     for (int64_t j = 0; j < accs; ++j)
-      if (accOwner[j] != t || state.acc[j].next != state.steps - 1)
+      if (accOwner[j] != t || !state.acc[j].seeded || state.acc[j].stored ||
+          state.acc[j].next != first)
         return "missing Acc generation at handoff backedge";
-    for (int64_t j = 0; j < state.rows + state.cols; ++j)
-      if (mOwner[j] != t || state.m[j].step != state.steps - 1)
-        return "missing final M operand at handoff backedge";
+    if (deferred != 2) {
+      for (int64_t j = 0; j < state.rows + state.cols; ++j) {
+        const auto &value = state.m[j];
+        if (mOwner[j] != t || value.step != first)
+          return "missing final M operand at handoff backedge";
+        if (p.kOrder == "alternating") {
+          bool b = j >= state.rows;
+          int64_t index = b ? j - state.rows : j;
+          unsigned readers = (1U << (b ? state.rows : state.cols)) - 1;
+          if (value.role != b || value.index != index ||
+              value.readers != readers || !matchesPayload(j, t, value))
+            return "incomplete final physical operand at handoff backedge";
+        }
+      }
+      if (p.kOrder == "alternating")
+        for (int64_t j = state.rows + state.cols; j < Target::mRegs; ++j)
+          if (mOwner[j] != -1 || state.m[j].readers)
+            return "leading A readers remain at handoff backedge";
+      return {};
+    }
+    unsigned expected = 0;
+    auto exact = [&](int64_t reg, int64_t role, int64_t index, int64_t step,
+                     unsigned readers) {
+      expected |= 1u << reg;
+      const auto &value = state.m[reg];
+      return mOwner[reg] == t && value.role == role && value.index == index &&
+             value.step == step && value.readers == readers;
+    };
+    for (int64_t step = first; step < state.steps; ++step)
+      for (int64_t row = 0; row < state.rows; ++row) {
+        int64_t reg = ((step + 1) % 2) * (state.rows + state.cols) + row;
+        if (!exact(reg, 0, row, step, (1u << state.cols) - 1))
+          return "missing deferred A operand at handoff backedge";
+      }
+    for (int64_t col = 0; col < state.cols; ++col)
+      if (!exact(state.rows + col, 1, col, first, (1u << state.rows) - 1))
+        return "missing deferred B operand at handoff backedge";
+    for (int64_t reg = 0; reg < Target::mRegs; ++reg)
+      if (!(expected & (1u << reg)) && mOwner[reg] != -1)
+        return "unexpected M generation at handoff backedge";
     return {};
+  }
+
+  // Only the last B slice is reloaded while finishing the two-step
+  // suffix. The tile-local proof checks its address and remaining readers.
+  bool deferredOperand(const Instruction &i) const {
+    if (deferredKSteps(p) != 2 || i.op != "rvm.load" || i.role != "B")
+      return false;
+    int64_t offset = i.addr - l.b(0);
+    return offset >= 0 && offset < l.bBytes() &&
+           offset % p.tk / Target::mmaK == p.tk / Target::mmaK - 1;
   }
 
   std::string issue(const Instruction &i) {
@@ -989,10 +1175,18 @@ struct IndependentVerifier {
     if (pendingStore != -1 && (!store || i.reg != pendingStore))
       return "handoff MMA must be followed by its D store";
     if (!configured) {
-      if (guard != 0 || op != "rvm.config")
+      if (guard != 0)
         return "expected initial RVM configuration";
-      configured = true;
-      return {};
+      if (op == "rvm.config") {
+        // Accept the original config-first stream as well as the complete
+        // first input group. Never split a group or cross the first wait.
+        if (bound[0] != -1 && !tile(0).prefetched())
+          return "RVM configuration interrupts initial DMA group";
+        configured = true;
+        return {};
+      }
+      if (!unrollOutputPair(l) || !(bind || op == "dma.load"))
+        return "expected initial RVM configuration";
     }
     if (guard == 0 || guard == 1) {
       if (guard == 1) {
@@ -1015,13 +1209,16 @@ struct IndependentVerifier {
         return "E3 acknowledgement disagrees with writeback_wait_at";
     } else if (guard == -1) {
       owner = t - 1;
-      if (p.accHandoff && (mma || store || drain)) {
-        if (tile(t).events[0].bound)
+      if (p.accHandoff && (mma || store || drain || deferredOperand(i))) {
+        if (schedule != MatrixSchedule::Handoff && tile(t).events[0].bound)
           return "handoff before current input acknowledgement";
         if (drain) {
-          if (issued != p.accHandoff || seeded != p.accHandoff)
+          if (schedule == MatrixSchedule::Handoff) {
+            if (tile(owner).stored != accs)
+              return "E2 arrival before all handoff stores";
+          } else if (issued != p.accHandoff || seeded != p.accHandoff)
             return "E2 arrival disagrees with acc_handoff";
-        } else {
+        } else if (schedule != MatrixSchedule::Handoff) {
           if (issued || (store && pendingStore == -1))
             return "misplaced final MMA or D store at handoff";
           pendingStore = mma ? i.reg : -1;
@@ -1038,13 +1235,28 @@ struct IndependentVerifier {
     } else if (guard == 2) {
       if (issued < bodyMMAs)
         return "final epilogue before main MMA sequence";
-      if (written < t - 1) {
+      bool delay = schedule == MatrixSchedule::LateWriteback;
+      if (written < t - 1 && (!delay || tile(t).stored == accs)) {
         if (!(consume && i.id == 3))
           return "missing previous E3 acknowledgement in epilogue";
         owner = t - 1;
-      } else if (p.accHandoff && (mma || store || drain)) {
-        if (mma ? issued >= mmas : issued != mmas)
+      } else if (written < t - 1 && !(mma || store)) {
+        return "final D stores must precede the delayed E3 acknowledgement";
+      } else if (p.accHandoff &&
+                 (mma || store || drain || deferredOperand(i))) {
+        if (mma) {
+          if (issued >= mmas)
+            return "misplaced final MMA or store in handoff epilogue";
+        } else if (deferredOperand(i)) {
+          if (issued >= mmas)
+            return "misplaced final operand in handoff epilogue";
+        } else if (issued != mmas &&
+                   !(store && schedule == MatrixSchedule::Handoff)) {
           return "misplaced final MMA or store in handoff epilogue";
+        }
+        // TileVerifier checks each stored Acc has all of its K updates.
+        // Independent Acc columns can therefore drain before the final
+        // MMA for a different column, as they do on the normal backedge.
       } else if (!(p.interleaveCD && (store || drain)) && !writeback &&
                  !(consume && (i.id == 2 || i.id == 3))) {
         return "invalid final epilogue";
@@ -1053,12 +1265,17 @@ struct IndependentVerifier {
       if (p.interleaveCD || p.accHandoff || issued != mmas)
         return "misplaced current D store or E2 arrival";
     } else if (mma || (op == "rvm.load" && i.role != "C")) {
-      if (p.accHandoff && t && tile(t - 1).stored != accs)
+      bool overlap = schedule == MatrixSchedule::Handoff;
+      if (p.accHandoff && t && !overlap && tile(t - 1).stored != accs)
         return "current operands before all handoff stores";
-      // With only one row an early MMA can already release its B
-      // register. Its successor load needs no additional C seeds.
+      // Handoff seeds each Acc after its old store and can preload K1
+      // operands while other columns still compute K0. TileVerifier and
+      // the physical owners prove those individual dependencies.
+      // Other schedules keep their fixed leading seed prefix.
       int64_t need =
           p.accHandoff && (!mma || issued < p.accHandoff) ? p.accHandoff : accs;
+      if (overlap)
+        need = 0;
       if (seeded < need || tile(t).events[0].bound ||
           (mma && issued >= bodyMMAs) ||
           (p.interleaveCD && t && !issued && !tile(t - 1).events[2].arrivals))
@@ -1200,7 +1417,7 @@ std::string buddy::bdl::verifyPlan(const BDLPlan &p) {
     return error;
   if (!p.m || !p.n)
     return {};
-  if (p.panelPipeline == "overlap")
+  if (p.vectorAdd())
     return verifyPanelPipeline(p);
   if (p.independent())
     return IndependentVerifier(p).run();

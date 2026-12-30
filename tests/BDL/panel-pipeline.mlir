@@ -8,7 +8,8 @@
 // RUN: buddy-opt %t.aref --bdl-plan=panel-pipeline=overlap --bdl-plan-verify --bdl-emit --bdl-verify | FileCheck %s
 // RUN: buddy-opt %t.aref --bdl-map --bdl-emit --bdl-verify -o %t.default
 // RUN: buddy-opt %t.aref --bdl-map=panel-pipeline=off --bdl-emit --bdl-verify -o %t.off
-// RUN: diff %t.default %t.off
+// RUN: diff %t.default %t.bdl
+// RUN: FileCheck %s --check-prefix=OFF < %t.off
 // RUN: not buddy-opt %t.aref --bdl-map=panel-pipeline=invalid 2>&1 | FileCheck %s --check-prefix=INVALID
 // RUN: not buddy-opt %t.aref --bdl-map='panel-pipeline=overlap event-consumer=rvm' 2>&1 | FileCheck %s --check-prefix=CONFLICT
 
@@ -22,7 +23,11 @@
 // CHECK: bdl.rvm.mul <reg = {{[0-9]+}}, lhs = {{[0-9]+}}, rhs = {{[0-9]+}}>
 // CHECK: bdl.rvv.add <addr = {{[0-9]+}}, lhs = {{[0-9]+}}, rhs = {{[0-9]+}}, count = {{[0-9]+}}>
 // CHECK: bdl.rvv.arrive <id = {{[0-9]+}}>
-// INVALID: expected panel-pipeline=off or overlap
+// OFF: bdl.program
+// OFF-NOT: panel_pipeline
+// OFF-NOT: bdl.rvv.add
+// OFF: bdl.rvm.mma
+// INVALID: expected panel-pipeline=off, overlap or vector-c
 // CONFLICT: cannot plan BDL GEMM
 
 module {

@@ -80,6 +80,8 @@ class Program:
         self.cd_bytes = 4 * tm * tn
         self.independent = bool(plan.get("drain_at"))
         self.overlap = plan.get("panel_pipeline", "off") == "overlap"
+        self.vector_c = plan.get("panel_pipeline") == "vector-c"
+        self.vector_add = self.overlap or self.vector_c
         self.input_stages = plan.get("input_stages", 2)
         self.acc_groups = plan.get("acc_groups", 1)
         self.acc_count = (tm // 16) * (tn // 16)
@@ -93,7 +95,7 @@ class Program:
             raise ValueError(
                 "colored SPM requires three independent input stages"
             )
-        if self.overlap:
+        if self.vector_add:
             if (
                 self.independent
                 or plan["pipeline"] != "both"
@@ -101,7 +103,7 @@ class Program:
                 or plan.get("event_consumer") != "rvv"
                 or plan["mode"] != "double-buffer"
                 or not plan["resident"]
-                or (tm, tn, tk, plan["k"]) != (32, 64, 256, 1024)
+                or (tm, tn) != (32, 64)
                 or plan["m"] % tm
                 or plan["n"] % tn
                 or not plan["nk"]
@@ -110,6 +112,26 @@ class Program:
                 or plan["relu"]
             ):
                 raise ValueError("invalid panel overlap plan")
+            if self.vector_c:
+                if (
+                    not 64 <= plan["k"] <= tk <= 256
+                    or tk & (tk - 1)
+                    or self.total <= 0
+                    or self.input_stages != 2
+                    or self.acc_groups != 1
+                    or plan["banks"] != "split"
+                    or plan["retire_at"] != 2 * self.acc_count
+                ):
+                    raise ValueError("invalid vector-c plan")
+                self.panels_per_group = 1
+            else:
+                if (
+                    tk != 256
+                    or plan["k"] % (2 * tk)
+                    or self.panels not in (2, 4)
+                ):
+                    raise ValueError("invalid panel overlap plan")
+                self.panels_per_group = self.panels // 2
             self.slots = {
                 (s["role"], s["slot"]): s["addr"]
                 for s in plan["resources"]["spm"]
@@ -245,7 +267,7 @@ class Program:
 
     def readers(self, role, m):
         """Number of physical reads of one SPM generation, across all tiles."""
-        if self.overlap and role in ("C", "P"):
+        if self.vector_add and role in ("C", "P"):
             return self.cd_bytes // (256 * 4)
         if role == "C":
             return self.acc_count
@@ -289,7 +311,7 @@ class Program:
         reg = insn["reg"]
         tk = self.plan["tk"]
         row, col = divmod(reg - self.acc_base(tile), self.plan["tn"] // 16)
-        if self.overlap and insn["op"] == "rvm.mul":
+        if self.vector_add and insn["op"] == "rvm.mul":
             if reg in owners or not 8 <= reg < 16:
                 raise ValueError("Acc overwrite before previous store")
             owners[reg] = tile, 0
@@ -305,16 +327,21 @@ class Program:
             return
         role = insn["role"]
         panel = 0
-        if self.overlap:
+        if self.vector_add:
             if role in ("A", "B"):
-                panel = self.panel_at(insn)
+                if self.overlap:
+                    panel = self.panel_at(insn)
+                    base = self.slots[role, panel]
+                else:
+                    base = self.slot_base(role, tile)
                 if not 0 <= reg < 8 or insn["stride"] != tk:
                     raise ValueError(
                         "invalid overlap operand register or stride"
                     )
             elif insn["op"] != "rvm.store" or role != "D":
                 raise ValueError("invalid matrix access in overlap program")
-            base = self.slots["P" if role == "D" else role, panel]
+            else:
+                base = self.slots["P", 0]
         else:
             base = self.slot_base(role, tile)
         offset = insn["addr"] - base
@@ -334,8 +361,9 @@ class Program:
             raise ValueError("store uses wrong or incomplete Acc generation")
 
     def dma_event(self, desc, panel=0):
-        if self.overlap:
-            return (panel // 2, panel // 2, 5, 2)[desc]
+        if self.vector_add:
+            group = panel // self.panels_per_group
+            return (group, group, 5, 2)[desc]
         return (0, 0, int(self.input_events == "split"), 3)[desc]
 
     def needs_drain(self, desc):
@@ -361,6 +389,12 @@ class Program:
         addr = insn.get("addr", 0)
         if not addr:
             return insn
+        if self.vector_c:
+            if insn["op"] == "rvm.store":
+                return insn
+            if insn["op"] == "rvv.add":
+                shift = (tile % 2) * self.cd_bytes
+                return dict(insn, addr=addr + shift, rhs=insn["rhs"] + shift)
         role = insn["role"]
         if self.independent:
             # Static addresses refer to slot zero. Use the allocated bases
@@ -403,8 +437,26 @@ class Program:
         reuse_a = self.pin_first_a and m == 0 and n != 0
         begin = part.begin
         if self.independent and delta == 2:
-            # The tail observes E3(t-1) before issuing D(t). The second
-            # E3 handshake therefore belongs to the current tile.
+            # A short reduction can finish the last tile in the other D
+            # slot before observing E3(t-1). Only that handshake belongs
+            # to the previous tile, including when the grid has two tiles.
+            if (
+                self.plan.get("gemm_schedule") == "auto"
+                and self.handoff
+                and begin < part.end
+                and self.program[begin]["op"] == "rvm.mma"
+            ):
+                for op in ("rvm.mma", "rvm.store"):
+                    for _ in range(self.acc_count):
+                        if begin >= part.end or self.program[begin]["op"] != op:
+                            raise ValueError("incomplete final Acc handoff")
+                        yield (
+                            begin,
+                            m,
+                            n,
+                            self.rotate(self.program[begin], tile, outer),
+                        )
+                        begin += 1
             handshake = (
                 "event.wait",
                 "event.clear",
@@ -436,10 +488,9 @@ class Program:
                 ):
                     continue
             elif op == "event.wait" and insn["first"] and (inner or reuse_a):
-                # Both K256 slices of the resident B half are already live.
-                insn = dict(
-                    insn, count=insn["count"] - (2 if self.overlap else 1)
-                )
+                # All panels of the resident operand are already live.
+                skipped = self.panels_per_group if self.overlap else 1
+                insn = dict(insn, count=insn["count"] - skipped)
             if self.cross and not self.overlap:
                 insn = self.rotate(insn, tile, outer)
             yield pc, m, n, insn
@@ -462,7 +513,7 @@ class Program:
         for tile in range(self.total):
             for step in self.iteration(tile):
                 _, m, n, insn = step
-                if (self.independent or self.overlap) and insn["op"] in (
+                if (self.independent or self.vector_add) and insn["op"] in (
                     "rvm.load",
                     "rvm.store",
                     "rvm.mma",

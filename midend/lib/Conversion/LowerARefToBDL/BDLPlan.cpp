@@ -18,11 +18,13 @@ struct Scheduler {
   BDLPlan &p;
   Layout l;
   int64_t rows, cols;
+  MatrixSchedule matrix;
 
   bool earlyInput, lateWrite;
 
   Scheduler(BDLPlan &plan, WaitPlacement placement)
       : p(plan), l(plan), rows(p.tm / Target::mmaM), cols(p.tn / Target::mmaN),
+        matrix(matrixSchedule(plan)),
         earlyInput(placement == WaitPlacement::EarlyInput ||
                    placement == WaitPlacement::Edges),
         lateWrite(placement == WaitPlacement::LateWrite ||
@@ -130,6 +132,13 @@ struct Scheduler {
   }
 
   void accumulators(Descriptor role) {
+    if (role == D && matrix == MatrixSchedule::ColumnPairs) {
+      // Drain the Acc file in last-producer order.
+      for (int64_t c = 0; c < cols; ++c)
+        for (int64_t r = 0; r < rows; ++r)
+          accumulator(role, r, c);
+      return;
+    }
     for (int64_t r = 0; r < rows; ++r)
       for (int64_t c = 0; c < cols; ++c)
         accumulator(role, r, c);
@@ -149,11 +158,28 @@ struct Scheduler {
       tile(-1, [&] { writeback(); });
   }
 
-  void multiply(int64_t r, int64_t c, int64_t base = 0) {
+  int64_t operandReg(Descriptor role, int64_t index, int64_t step) const {
+    int64_t group = step % p.groups;
+    if (role == A && matrix == MatrixSchedule::ColumnPairs)
+      group = step % 2;
+    if (role == A && matrix == MatrixSchedule::Handoff)
+      group = deferredKSteps(p) == 2 ? (step + 1) % 2 : step == 0;
+    return group * (rows + cols) + (role == A ? 0 : rows) + index;
+  }
+
+  void loadOperand(Descriptor role, int64_t index, int64_t step,
+                   int64_t slot = 0) {
+    int64_t base = role == A ? l.a(slot) : l.b(slot);
+    int64_t width = role == A ? Target::mmaM : Target::mmaN;
+    memory(role, operandReg(role, index, step),
+           base + index * width * p.tk + step * Target::mmaK, p.tk);
+  }
+
+  void multiply(int64_t r, int64_t c, int64_t step = 0) {
     Instruction &mma = add("rvm.mma");
     mma.reg = Target::mRegs + r * cols + c;
-    mma.lhs = base + r;
-    mma.rhs = base + rows + c;
+    mma.lhs = operandReg(A, r, step);
+    mma.rhs = operandReg(B, c, step);
   }
 
   // The last K slice stays live in M registers on the backedge. A store
@@ -163,7 +189,7 @@ struct Scheduler {
     for (int64_t r = 0; r < rows; ++r)
       for (int64_t c = 0; c < cols; ++c) {
         tile(-1, [&] {
-          multiply(r, c);
+          multiply(r, c, p.tk / Target::mmaK - 1);
           accumulator(D, r, c);
         });
         if (r * cols + c < p.accHandoff)
@@ -171,18 +197,205 @@ struct Scheduler {
       }
   }
 
+  // Use the two spare A registers for the next tile's first K step.
+  // Consume B by column, then reload it only after both old readers.
+  // Store both rows of a column in last-producer order. Every seeded Acc
+  // has already been released by its own store.
+  template <class Load> void columnHandoff(Load operand) {
+    int64_t stored = 0;
+    auto store = [&] {
+      accumulator(D, stored % rows, stored / rows);
+      ++stored;
+    };
+    const int64_t last = p.tk / Target::mmaK - 1;
+    for (int64_t c = 0; c < cols; c += 2) {
+      int64_t row = c / 2;
+      tile(-1, [&] {
+        for (int64_t r = 0; r < rows; ++r)
+          multiply(r, c, last);
+        if (row)
+          store();
+      });
+      operand(A, row, 0);
+      // Let the next column's upper MMA cover the previous B read.
+      tile(-1, [&] {
+        multiply(0, c + 1, last);
+        store();
+        if (row)
+          store();
+      });
+      if (row)
+        accumulator(C, 0, row);
+      operand(B, c, 0);
+      tile(-1, [&] {
+        multiply(1, c + 1, last);
+        store();
+      });
+      if (!row)
+        accumulator(C, 0, row);
+      else
+        multiply(0, row - 1);
+      operand(B, c + 1, 0);
+    }
+    // A store is already in flight for every leading seed. Start the
+    // remaining prefix MMA before the final old store and E2 arrival.
+    tile(-1, store);
+    // The next unseeded upper Acc was stored one column earlier. Queue
+    // its C load behind the independent B loads, before the last old store.
+    accumulator(C, 0, p.accHandoff);
+    multiply(0, p.accHandoff - 1);
+    tile(-1, store);
+  }
+
+  // The leading B payload is inherited within a stripe. Pair the first
+  // new column's readers and seed its second row as soon as the old store
+  // has released that Acc. This fills otherwise idle input-load slots.
+  template <class Load> void retainedColumnHandoff(Load operand) {
+    int64_t stored = 0;
+    auto store = [&] {
+      accumulator(D, stored % rows, stored / rows);
+      ++stored;
+    };
+    const int64_t last = p.tk / Target::mmaK - 1;
+    for (int64_t c = 0; c < cols; c += 2) {
+      int64_t row = c / 2;
+      tile(-1, [&] {
+        for (int64_t r = 0; r < rows; ++r)
+          multiply(r, c, last);
+        if (row)
+          store();
+      });
+      operand(A, row, 0);
+      if (row)
+        accumulator(C, 1, row - 1);
+      tile(-1, [&] {
+        multiply(0, c + 1, last);
+        store();
+        if (row)
+          store();
+      });
+      if (row)
+        accumulator(C, 0, row);
+      operand(B, c, 0);
+      tile(-1, [&] {
+        multiply(1, c + 1, last);
+        store();
+      });
+      if (!row) {
+        accumulator(C, 0, 0);
+      } else {
+        // Both readers consume the retained B before its next K load.
+        for (int64_t r = 0; r < rows; ++r)
+          multiply(r, row - 1);
+        operand(B, row - 1, 1);
+      }
+      operand(B, c + 1, 0);
+    }
+    tile(-1, store);
+    accumulator(C, 1, p.accHandoff - 1);
+    tile(-1, store);
+  }
+
+  // Keep both final K steps available while the earlier columns release
+  // their Acc values. One later column supplies independent old work
+  // between an Acc store and its next C seed.
+  template <class Load> int64_t twoStepHandoff(Load operand) {
+    const int64_t steps = p.tk / Target::mmaK;
+    const int64_t pen = steps - 2, last = steps - 1;
+    auto column = [&](int64_t c, int64_t step) {
+      for (int64_t r = 0; r < rows; ++r)
+        multiply(r, c, step);
+    };
+    tile(-1, [&] {
+      column(0, pen);
+      operand(B, 0, last);
+    });
+    for (int64_t c = 0; c < cols; ++c) {
+      if (c + 1 < cols)
+        tile(-1, [&] { column(c + 1, pen); });
+      // For an even K-step count, K0 reuses the penultimate A group.
+      // All of that group's readers have issued at this point.
+      if (!(steps & 1) && c + 2 == cols)
+        for (int64_t r = 0; r < rows; ++r)
+          operand(A, r, 0);
+      tile(-1, [&] {
+        column(c, last);
+        // Its penultimate readers have already issued. Keep this urgent
+        // old operand ahead of the stores and the following tile's loads.
+        if (c + 1 < cols)
+          operand(B, c + 1, last);
+        for (int64_t r = 0; r < rows; ++r)
+          accumulator(D, r, c);
+      });
+      operand(B, c, 0);
+      if (c)
+        for (int64_t r = 0; r < rows; ++r)
+          accumulator(C, r, c - 1);
+    }
+    // With an odd step count, K0 shares the final A group. Wait until
+    // every old final reader has issued before submitting its replacement.
+    if (steps & 1)
+      for (int64_t r = 0; r < rows; ++r)
+        operand(A, r, 0);
+    tile(-1, [&] { drain(); });
+    accumulator(C, 0, cols - 1);
+    int64_t issued = 0;
+    for (int64_t c = 0; c < cols; ++c)
+      for (int64_t r = 0; r < rows; ++r) {
+        multiply(r, c);
+        issueTransfers(++issued);
+        // Finish the last seed before its first user, while the earlier
+        // columns already have initialized Acc values to compute with.
+        if (!c && !r)
+          for (int64_t next = 1; next < rows; ++next)
+            accumulator(C, next, cols - 1);
+        if (c + 1 == cols)
+          operand(A, r, 1);
+        if (r + 1 == rows)
+          operand(B, c, 1);
+      }
+    return issued;
+  }
+
+  // Each column's last readers release both of its Acc values. Queue
+  // their stores while the independent columns finish their final MMAs.
+  void oneStepColumnTail() {
+    const int64_t last = p.tk / Target::mmaK - 1;
+    for (int64_t c = 0; c < cols; ++c) {
+      for (int64_t r = 0; r < rows; ++r)
+        multiply(r, c, last);
+      for (int64_t r = 0; r < rows; ++r)
+        accumulator(D, r, c);
+    }
+  }
+
+  // The final tile consumes the same two-step backedge state without
+  // creating a successor generation in either register file.
+  void twoStepTail() {
+    const int64_t pen = p.tk / Target::mmaK - 2, last = pen + 1;
+    for (int64_t r = 0; r < rows; ++r)
+      multiply(r, 0, pen);
+    for (int64_t c = 0; c < cols; ++c) {
+      loadOperand(B, c, last);
+      if (c + 1 < cols)
+        for (int64_t r = 0; r < rows; ++r)
+          multiply(r, c + 1, pen);
+      for (int64_t r = 0; r < rows; ++r)
+        multiply(r, c, last);
+      for (int64_t r = 0; r < rows; ++r)
+        accumulator(D, r, c);
+    }
+  }
+
   void compute(int64_t slot, bool retirePrevious = false) {
     int64_t steps = p.tk / Target::mmaK;
     int64_t issued = 0;
-    auto group = [&](int64_t step) {
-      return (step % p.groups) * (rows + cols);
-    };
     auto operand = [&](Descriptor role, int64_t index, int64_t step) {
-      int64_t reg = group(step) + (role == A ? 0 : rows) + index;
-      int64_t base = role == A ? l.a(slot) : l.b(slot);
-      int64_t width = role == A ? Target::mmaM : Target::mmaN;
-      memory(role, reg, base + index * width * p.tk + step * Target::mmaK,
-             p.tk);
+      loadOperand(role, index, step, slot);
+      // Keep the first B slice in its physical register between M blocks.
+      // The logical request remains present for the inheritance proof and
+      // emits a real load only at the beginning of an N stripe.
+      p.program.back().first = p.retainB && role == B && step == 0;
     };
     auto load = [&](int64_t step) {
       for (int64_t r = 0; r < rows; ++r)
@@ -190,53 +403,106 @@ struct Scheduler {
       for (int64_t c = 0; c < cols; ++c)
         operand(B, c, step);
     };
-    if (p.groups == 2 || p.lastUse)
+    auto finishHandoff = [&] {
+      tile(-1, [&] { drain(); });
+      if (matrix == MatrixSchedule::Handoff && p.retainB &&
+          deferredKSteps(p) == 1) {
+        // The leading columns already have both C rows. Finish each
+        // row's remaining seeds in its first-reader order, so its final
+        // K0 reader can release A for the next K step sooner.
+        for (int64_t r = 0; r < rows; ++r)
+          for (int64_t c = p.accHandoff; c < cols; ++c)
+            accumulator(C, r, c);
+      } else if (matrix == MatrixSchedule::Handoff) {
+        // A lower-row seed has had more independent work since its store
+        // than the final upper-row seed. Keep that ready load first.
+        accumulator(C, 1, 0);
+        for (int64_t n = issued + 1; n < rows * cols; ++n)
+          if (n != cols)
+            accumulator(C, n / cols, n % cols);
+      } else {
+        for (int64_t n = issued; n < rows * cols; ++n)
+          accumulator(C, n / cols, n % cols);
+      }
+    };
+    bool byColumn = matrix == MatrixSchedule::ColumnPairs;
+    bool twoStep = deferredKSteps(p) == 2;
+    if (twoStep)
+      issued = twoStepHandoff(operand);
+    else if (matrix == MatrixSchedule::Handoff) {
+      if (p.retainB)
+        retainedColumnHandoff(operand);
+      else
+        columnHandoff(operand);
+      issued = p.accHandoff;
+      finishHandoff();
+    } else if (p.groups == 2 || p.lastUse)
       load(0);
-    int64_t bodySteps = steps - (p.accHandoff != 0);
-    for (int64_t s = 0; s < bodySteps; ++s) {
+    int64_t bodySteps = steps - deferredKSteps(p);
+    for (int64_t s = twoStep ? 1 : 0; s < bodySteps; ++s) {
       // When a second register group fits, issue its loads before the
       // current MMAs. No barrier is needed within the RVM scoreboard.
-      if (!p.lastUse && p.groups == 1)
+      if (byColumn) {
+        for (int64_t r = 0; r < rows; ++r)
+          operand(A, r, s);
+      } else if (!p.lastUse && p.groups == 1)
         load(s);
       else if (p.groups == 2 && s + 1 < steps)
         load(s + 1);
-      for (int64_t r = 0; r < rows; ++r)
-        for (int64_t c = 0; c < cols; ++c) {
-          multiply(r, c, group(s));
-          if (p.independent()) {
-            issueTransfers(++issued);
-            if (p.accHandoff && issued == p.accHandoff) {
-              tile(-1, [&] { drain(); });
-              for (int64_t n = issued; n < rows * cols; ++n)
-                accumulator(C, n / cols, n % cols);
-            }
-            // Row-major traversal consumes A[r] at the last column
-            // and B[c] at the last row. RVM register ordering protects
-            // the WAR edge. Only E2 completion releases the SPM input.
-            if (p.lastUse && s + 1 < steps) {
-              if (c + 1 == cols)
-                operand(A, r, s + 1);
-              if (r + 1 == rows)
-                operand(B, c, s + 1);
-            }
-            continue;
-          }
-          // The prior D has its own SPM slot. Confirm any outstanding
-          // drain and start its epilogue while this tile uses the Acc file.
-          // Only acknowledge the DMA after issuing the remaining MMAs.
-          if (retirePrevious && ++issued == p.retireAt) {
-            if (p.deferDrain) {
-              // The current tile's independent loads and initial MMA(s)
-              // can issue before the scalar observes the previous drain.
-              // That drain protects both D(t-1) and the input slots that
-              // the DMA for t+1 is about to reuse.
-              tile(-1, [&] { wait(Drained); });
-              tile(1, [&] { startTile(); });
-            }
-            tile(-1, [&] { writeback(); });
-          }
+      int64_t begin = s ? 0 : issued;
+      bool columnOrder = byColumn || (matrix == MatrixSchedule::Handoff &&
+                                      p.retainB && !twoStep && s == 0);
+      for (int64_t i = begin; i < rows * cols; ++i) {
+        int64_t r = columnOrder ? i % rows : i / cols;
+        int64_t c = columnOrder ? i / rows : i % cols;
+        if (columnOrder && !byColumn && i >= rows * p.accHandoff) {
+          // Preserve the paired leading readers and input-transfer point.
+          // Then finish each row, allowing its next A load to precede
+          // the independent lower-row readers of the trailing B columns.
+          int64_t suffix = i - rows * p.accHandoff;
+          int64_t remaining = cols - p.accHandoff;
+          r = suffix / remaining;
+          c = p.accHandoff + suffix % remaining;
         }
+        if (byColumn && !r)
+          operand(B, c, s);
+        multiply(r, c, s);
+        if (p.independent()) {
+          issueTransfers(++issued);
+          if (p.accHandoff && issued == p.accHandoff)
+            finishHandoff();
+          // Row-major traversal consumes A[r] at the last column
+          // and B[c] at the last row. RVM register ordering protects
+          // the WAR edge. Only E2 completion releases the SPM input.
+          if (p.lastUse && s + 1 < steps) {
+            if (c + 1 == cols)
+              operand(A, r, s + 1);
+            if (r + 1 == rows)
+              operand(B, c, s + 1);
+          }
+          continue;
+        }
+        // The prior D has its own SPM slot. Confirm any outstanding
+        // drain and start its epilogue while this tile uses the Acc file.
+        // Only acknowledge the DMA after issuing the remaining MMAs.
+        if (retirePrevious && ++issued == p.retireAt) {
+          if (p.deferDrain) {
+            // The current tile's independent loads and initial MMA(s)
+            // can issue before the scalar observes the previous drain.
+            // That drain protects both D(t-1) and the input slots that
+            // the DMA for t+1 is about to reuse.
+            tile(-1, [&] { wait(Drained); });
+            tile(1, [&] { startTile(); });
+          }
+          tile(-1, [&] { writeback(); });
+        }
+      }
     }
+    // lastUse has already prepared penultimate A and B. The other A
+    // group can also retain the final step now that its readers are done.
+    if (twoStep)
+      for (int64_t r = 0; r < rows; ++r)
+        operand(A, r, steps - 1);
     if (retirePrevious && !lateWrite)
       tile(-1, [&] { wait(Written); });
   }
@@ -317,8 +583,14 @@ struct Scheduler {
   // D(t-1) uses the opposite accumulator group when stored in iteration t.
   void independentTiles() {
     tile(0, [&] {
-      add("rvm.config");
+      // Input DMA does not read the matrix configuration. For a short
+      // pair, hide configuration behind the first transfers.
+      bool dmaFirst = unrollOutputPair(l);
+      if (!dmaFirst)
+        add("rvm.config");
       startTile();
+      if (dmaFirst)
+        add("rvm.config");
     });
     bool split = p.inputEvents == "split";
     if (split)
@@ -326,7 +598,8 @@ struct Scheduler {
     else
       wait(InputsReady, 3);
     if (p.accHandoff) {
-      handoff();
+      if (matrix != MatrixSchedule::Handoff)
+        handoff();
     } else if (p.interleaveCD) {
       if (split)
         wait(InputsReady, 2);
@@ -349,13 +622,27 @@ struct Scheduler {
     // There is no further iteration to consume either outstanding event.
     // Even a two-tile grid has a D(t-1) here, but no guard -2 ever ran.
     tile(2, [&] {
-      wait(Written);
-      if (p.accHandoff)
+      bool delay = matrix == MatrixSchedule::LateWriteback;
+      if (!delay)
+        wait(Written);
+      bool twoStep = deferredKSteps(p) == 2;
+      bool columnTail =
+          matrix == MatrixSchedule::Handoff && p.retainB && !twoStep;
+      if (twoStep)
+        twoStepTail();
+      else if (columnTail)
+        oneStepColumnTail();
+      else if (p.accHandoff)
         for (int64_t r = 0; r < rows; ++r)
           for (int64_t c = 0; c < cols; ++c)
-            multiply(r, c);
+            multiply(r, c, p.tk / Target::mmaK - 1);
       if (p.interleaveCD || p.accHandoff) {
-        accumulators(D);
+        if (!twoStep && !columnTail)
+          accumulators(D);
+        // D(t) and D(t-1) have disjoint SPM slots. Keep the old E3
+        // bound until the final stores issue, before reusing its DMA.
+        if (delay)
+          wait(Written);
         drain();
       }
       wait(Drained);
@@ -407,7 +694,7 @@ struct Scheduler {
   }
 };
 
-// Two K512 synchronization groups, each with two independently addressable
+// Two synchronization groups, each with one or two independently addressable
 // K256 transfers per operand. The guards keep the stream compact across
 // both the M backedge and the transition to a new N stripe.
 struct PanelScheduler : Scheduler {
@@ -427,7 +714,7 @@ struct PanelScheduler : Scheduler {
   void confirm(Signal id) {
     Instruction &w = add("event.wait", id);
     w.first = id == LowFull || id == HighFull;
-    w.count = w.first ? 4 : 1;
+    w.count = w.first ? 2 * l.panelsPerGroup() : 1;
     add("event.clear", id);
     add("event.ack", id);
     add("event.unbind", id);
@@ -440,13 +727,14 @@ struct PanelScheduler : Scheduler {
 
   void inputs(Signal id) {
     add("event.bind", id);
-    int64_t first = id == LowFull ? 0 : 2;
-    auto pair = [&](Descriptor role) {
-      for (int64_t panel = first; panel < first + 2; ++panel)
+    int64_t count = l.panelsPerGroup();
+    int64_t first = id == LowFull ? 0 : count;
+    auto group = [&](Descriptor role) {
+      for (int64_t panel = first; panel < first + count; ++panel)
         dma(role, id, role == A ? l.a(panel) : l.b(panel), panel);
     };
-    pair(p.bFirst ? B : A);
-    pair(p.bFirst ? A : B);
+    group(p.bFirst ? B : A);
+    group(p.bFirst ? A : B);
   }
 
   // M0,1 and M6,7 alternate as A. Each M2..5 value has two readers,
@@ -503,8 +791,8 @@ struct PanelScheduler : Scheduler {
     arrive(HighEmpty);
   }
 
-  // One four-row vector chunk per K32 group during the next tile's low
-  // half. The final tile emits all eight chunks in its epilogue instead.
+  // One four-row vector chunk per K32 step of the next tile. The final
+  // tile emits all eight chunks in its epilogue instead.
   void addC(int64_t chunk) {
     Instruction &i = add("rvv.add");
     i.count = 4 * p.tn;
@@ -521,10 +809,60 @@ struct PanelScheduler : Scheduler {
     dma(D, DStored, l.d());
   }
 
+  // A single padded panel per tile. E3 releases the previous product to
+  // RVV and its input slots to DMA. E7 releases P before the handoff and
+  // D before writeback. All adds own the previous tile except at the end.
+  void singlePanel() {
+    p.program.clear();
+    p.inputsFirst = true;
+    p.retireAt = 2 * rows * cols;
+    const int64_t steps = p.tk / Target::mmaK, chunks = p.tm / 4;
+    tile(0, [&] {
+      inputs(LowFull);
+      add("rvm.config");
+      confirm(LowFull);
+      computeStep(0);
+    });
+    add("event.bind", CFull);
+    dma(C, CFull, l.c());
+    computeStep(1);
+    tile(-1, [&] { confirm(HighEmpty); });
+    tile(1, [&] { inputs(LowFull); });
+    // Spread the previous tile's vector work over K1 and later steps.
+    // Leave the final step for D writeback whenever there is room.
+    const int64_t slots = std::max<int64_t>(1, steps - 2);
+    for (int64_t k = 1; k < steps; ++k) {
+      if (k > 1)
+        computeStep(k);
+      if (k <= slots)
+        tile(-1, [&] {
+          for (int64_t chunk = (k - 1) * chunks / slots;
+               chunk < k * chunks / slots; ++chunk)
+            addC(chunk);
+          if (k == slots)
+            submitD();
+        });
+    }
+    tile(1, [&] { confirm(LowFull); });
+    handoff();
+    // D(t-1) and C(t) need only be ready for the next vector addition.
+    tile(-1, [&] { confirm(DStored); });
+    confirm(CFull);
+    tile(2, [&] {
+      confirm(HighEmpty);
+      for (int64_t chunk = 0; chunk < chunks; ++chunk)
+        addC(chunk);
+      submitD();
+      confirm(DStored);
+    });
+  }
+
   void run() {
     p.program.clear();
     p.inputsFirst = true;
-    p.retireAt = 3 * rows * cols;
+    constexpr int64_t firstAdd = 3;
+    const int64_t lastAdd = firstAdd + p.tm / 4 - 1;
+    p.retireAt = firstAdd * rows * cols;
     tile(0, [&] {
       add("rvm.config");
       inputs(LowFull);
@@ -537,35 +875,47 @@ struct PanelScheduler : Scheduler {
     computeStep(2);
     tile(-1, [&] { confirm(HighEmpty); });
     inputs(HighFull);
-    for (int64_t k = 3; k < 16; ++k) {
+    // Both panel sizes need all eight vector chunks. In the shorter
+    // reduction they span the low/high boundary. C cannot be overwritten
+    // until the previous tile's vector reads have completed through E7.
+    const int64_t steps = p.k / Target::mmaK, half = steps / 2;
+    const bool deferCD = l.panelsPerGroup() == 1;
+    for (int64_t k = firstAdd; k < steps; ++k) {
       computeStep(k);
-      if (k <= 10)
+      if (k <= lastAdd)
         tile(-1, [&] {
-          addC(k - 3);
-          if (k == 10)
+          addC(k - firstAdd);
+          if (k == lastAdd)
             submitD();
         });
-    }
-    // E4 covers the low half. Its acknowledgement can wait until the
-    // following low prefetch, leaving the RVM free to start the high half.
-    arrive(LowEmpty);
-    confirm(HighFull);
-    for (int64_t k = 16; k < 32; ++k) {
-      computeStep(k);
-      if (k == 17) {
+      // E4 covers the low half. Issue two high steps before waiting for
+      // E4 to reuse the low buffer for the following tile.
+      if (k == half - 1) {
+        arrive(LowEmpty);
+        confirm(HighFull);
+      } else if (k == half + 1) {
         confirm(LowEmpty);
         tile(1, [&] { inputs(LowFull); });
-      } else if (k == 19) {
+      } else if (k == half + 3) {
         add("event.bind", CFull);
         dma(C, CFull, l.c());
-      } else if (k == 27) {
+      }
+      if (!deferCD && k == steps - 5)
         tile(-1, [&] { confirm(DStored); });
-      } else if (k == 30) {
-        confirm(CFull);
+      if (k == steps - 2) {
+        if (!deferCD)
+          confirm(CFull);
         tile(1, [&] { confirm(LowFull); });
       }
     }
     handoff();
+    // With one panel per group the D and C transfers start close to the
+    // last K step. Only the next vector add needs D(t-1) drained and C(t)
+    // ready. Let the independent stores of P(t) and K0(t+1) issue first.
+    if (deferCD) {
+      tile(-1, [&] { confirm(DStored); });
+      confirm(CFull);
+    }
     tile(2, [&] {
       confirm(HighEmpty);
       for (int64_t chunk = 0; chunk < 8; ++chunk)
@@ -580,6 +930,17 @@ struct PanelScheduler : Scheduler {
 std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
                                  WaitPlacement placement,
                                  SoftwarePipeline swPipeline) {
+  // An incoming issue stream records its existing protocol. Reconsider
+  // that choice only when constructing a replacement schedule.
+  plan.handoffSteps = 1;
+  if (plan.gemmSchedule != "auto" && plan.gemmSchedule != "legacy")
+    return "expected gemm-schedule=auto or legacy";
+  if (plan.kOrder != "forward" && plan.kOrder != "alternating")
+    return "expected k-order=forward or alternating";
+  if (plan.retainB && plan.kOrder != "alternating")
+    return "B register residency requires alternating K traversal";
+  if (plan.vectorAdd() && (plan.kOrder != "forward" || plan.retainB))
+    return "alternating K traversal requires the matrix handoff schedule";
   if (plan.eventConsumer != "rvm" && plan.eventConsumer != "rvv")
     return "unknown event consumer";
   if (!plan.pipeline.empty() && plan.pipeline != "serial" &&
@@ -606,14 +967,22 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
   }
   if (plan.tm <= 0 || plan.tn <= 0 || plan.tk <= 0)
     return "tile dimensions must be positive";
-  if (plan.panelPipeline != "off" && !plan.overlap())
-    return "expected panel-pipeline=off or overlap";
+  if (plan.panelPipeline != "off" && !plan.vectorAdd())
+    return "expected panel-pipeline=off, overlap or vector-c";
+  if (plan.vectorC()) {
+    if (!Layout(plan).supportsVectorC() || plan.independent() ||
+        plan.deferDrain || placement != WaitPlacement::Original ||
+        swPipeline != SoftwarePipeline::Off)
+      return "panel-pipeline=vector-c requires one padded K panel, 32x64 "
+             "tiles and no other scheduling overrides";
+    PanelScheduler(plan).singlePanel();
+    return verifyPlan(plan);
+  }
   if (plan.overlap()) {
-    if (plan.tm != 32 || plan.tn != 64 || plan.tk != 256 || plan.k != 1024 ||
-        plan.m <= 0 || plan.n <= 0 || plan.m % 32 || plan.n % 64 ||
-        (plan.m == 32 && plan.n == 64))
+    if (!Layout(plan).supportsPanelGroups() || plan.m <= 0 || plan.n <= 0 ||
+        plan.m % 32 || plan.n % 64 || (plan.m == 32 && plan.n == 64))
       return "panel-pipeline=overlap requires multiple full 32x64 output "
-             "tiles, tile-k=256 and K=1024";
+             "tiles, tile-k=256 and two equal K groups fitting one bank each";
     if (!plan.nk || !plan.init || plan.inplace || plan.relu)
       return "panel-pipeline=overlap requires NK layout, separate C and D "
              "and no ReLU";
@@ -712,6 +1081,27 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
     if (placement != WaitPlacement::Original &&
         (!plan.inter() || Layout(plan).panels() != 1))
       return "wait placement requires a single-panel cross-tile pipeline";
+    // Keep the measured single-step policy when selecting a fresh schedule.
+    // Explicit two-step programs remain supported by the verifier and emitter.
+    plan.handoffSteps = 1;
+    if (plan.kOrder == "alternating") {
+      // Restrict the proposal to a complete K panel whose handoff has
+      // enough independent body work before its final two K steps.
+      Layout layout(plan);
+      int64_t steps = plan.tk / Target::mmaK;
+      int64_t body =
+          (plan.tm / Target::mmaM) * (plan.tn / Target::mmaN) * (steps - 2);
+      if (matrixSchedule(plan) != MatrixSchedule::Handoff ||
+          layout.innerTiles() < 2 || plan.k != plan.tk || steps < 3 ||
+          deferredKSteps(plan) != 1)
+        return "alternating K traversal requires a complete handoff panel "
+               "and multiple M blocks per stripe";
+      for (int64_t point : {plan.drainAt, plan.prefetchAt, plan.writebackAt,
+                            plan.writebackWaitAt})
+        if (point <= plan.accHandoff || point > body)
+          return "alternating K traversal requires transfer positions "
+                 "before the final two K steps";
+    }
     Scheduler(plan, placement).run(swPipeline);
     error = verifyPlan(plan);
     if (error.empty() || plan.independent())
@@ -740,6 +1130,25 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
   }
 }
 
+bool buddy::bdl::selectAutomaticGemmSchedule(BDLPlan &plan, bool autoResident) {
+  if (plan.gemmSchedule != "auto" || !(plan.overlap() || plan.independent()))
+    return false;
+  BDLPlan candidate = plan;
+  if (!schedule(candidate, autoResident).empty())
+    return false;
+  // Adjacent M blocks can inherit the last B payload by alternating
+  // complete K panels. Keep the proven forward candidate on failure.
+  if (candidate.k == candidate.tk && Layout(candidate).innerTiles() > 1 &&
+      matrixSchedule(candidate) == MatrixSchedule::Handoff) {
+    BDLPlan retained = candidate;
+    retained.kOrder = "alternating";
+    retained.retainB = true;
+    if (schedule(retained, autoResident).empty())
+      candidate = std::move(retained);
+  }
+  plan = std::move(candidate);
+  return true;
+}
 void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
   using namespace llvm;
   Layout l(p);
@@ -750,6 +1159,7 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
   // markers. Short reductions have a prologue followed by a straight tail.
   int64_t end = p.program.size(), steady = end, tail = end, repetitions = 0;
   int64_t mma = 0, sync = 0, bytes = 0, factor = 1;
+  int64_t bLoads = 0;
   int64_t active = tiles, first = l.outerTiles();
   bool prologue = false;
   for (auto [pc, i] : llvm::enumerate(p.program)) {
@@ -765,7 +1175,7 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
       // A first-only resident transfer occurs at each strip boundary
       // contained in the selected range of *target* tile ordinals.
       prologue = i.delta == 0;
-      if (p.overlap() && i.delta == 2)
+      if (p.vectorAdd() && i.delta == 2)
         tail = pc;
       const bool here = i.delta == 0 || i.delta == 2;
       active = here ? 1 : tiles - (i.delta == -2 ? 2 : 1);
@@ -773,9 +1183,9 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
       first = divideCeil(lo + active, l.innerTiles()) -
               divideCeil(lo, l.innerTiles());
     } else if (i.op == "tile.end") {
-      if (p.overlap() && prologue) {
+      if (p.vectorAdd() && prologue) {
         // K0 is peeled into the first tile guard. Each steady iteration
-        // consumes K1..31 and hands K0 to its successor when one exists.
+        // consumes the other steps and hands K0 to any successor.
         steady = pc + 1;
         repetitions = tiles;
       }
@@ -788,13 +1198,15 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
     } else if (i.op == "repeat.end") {
       tail = pc + 1;
       factor = 1;
-    } else if (!p.overlap() && steady == end &&
+    } else if (!p.vectorAdd() && steady == end &&
                ((i.op == "event.wait" && i.id == InputsReady) ||
                 i.op == "rvm.store")) {
       steady = tail = pc;
     }
     if (i.op == "rvm.mma" || i.op == "rvm.mul")
       mma += factor * active;
+    if (i.op == "rvm.load" && i.role == "B")
+      bLoads += factor * (i.first ? first : active);
     if (i.op == "event.wait" || i.op == "rvv.fence")
       sync += factor * active;
     if (i.op == "dma.load" || i.op == "dma.store") {
@@ -830,7 +1242,7 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
                      {"bank", (addr - Target::engineBase) / Target::bankSize}});
   };
   if (tiles) {
-    if (p.overlap()) {
+    if (p.vectorAdd()) {
       allocation("P", 0, l.product(), l.cdBytes());
       spm += l.cdBytes();
     }
@@ -846,12 +1258,13 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
       allocation("D", s, l.d(s), l.cdBytes());
   }
   int64_t rows = p.tm / Target::mmaM, cols = p.tn / Target::mmaN;
-  int64_t groups = std::min(p.groups, p.tk / Target::mmaK);
+  int64_t registers = 0;
+  for (const auto &i : p.program)
+    if (i.op == "rvm.load" && (i.role == "A" || i.role == "B"))
+      registers = std::max(registers, i.reg + 1);
   json::Object resources{
       {"spm", std::move(buffers)},
-      {"m_registers", p.overlap()      ? Target::mRegs
-                      : tiles && slots ? (rows + cols) * groups
-                                       : 0},
+      {"m_registers", registers},
       {"acc_registers", tiles ? rows * cols * p.accGroups : 0},
       {"m_tiles", m},
       {"n_tiles", n},
@@ -869,6 +1282,8 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
                      {"sync", sync},
                      {"spm_bytes", spm},
                      {"bank_conflict_pairs", conflicts}};
+  if (p.retainB)
+    stats["matrix_load_b"] = bLoads;
   json::Object target{{"default_base", Target::defaultBase},
                       {"engine_base", Target::engineBase},
                       {"bank_bytes", Target::bankSize},
@@ -902,6 +1317,12 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
                       {"resources", std::move(resources)},
                       {"target", std::move(target)},
                       {"stats", std::move(stats)}};
+  if (p.gemmSchedule != "legacy")
+    result["gemm_schedule"] = p.gemmSchedule;
+  if (p.kOrder != "forward")
+    result["k_order"] = p.kOrder;
+  if (p.retainB)
+    result["retain_b"] = true;
   if (!p.pipeline.empty()) {
     result["pipeline"] = p.pipeline;
     result["order"] = p.order;
@@ -925,10 +1346,12 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
         result["last_use"] = true;
       if (p.accHandoff)
         result["acc_handoff"] = p.accHandoff;
+      if (p.handoffSteps != 1)
+        result["handoff_steps"] = p.handoffSteps;
     }
     if (p.eventConsumer != "rvm")
       result["event_consumer"] = p.eventConsumer;
-    if (p.overlap())
+    if (p.vectorAdd())
       result["panel_pipeline"] = p.panelPipeline;
     if (p.deferDrain)
       result["defer_drain"] = true;

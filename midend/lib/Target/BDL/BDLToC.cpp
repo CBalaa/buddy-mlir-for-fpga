@@ -21,7 +21,7 @@ struct TileLoop {
   const char outer, inner;
   llvm::raw_ostream &os;
   bool guarded = false, relative = false;
-  int64_t parity = 0;
+  int64_t parity = 0, relativeDirection = 0;
   unsigned indent = 6;
 
   TileLoop(const BDLPlan &p, llvm::raw_ostream &os)
@@ -80,11 +80,16 @@ struct TileLoop {
     if (layout.p.inputStages == 3 && layout.p.resident)
       os << "    const uintptr_t next_stripe = stripe == 2 ? 0 : stripe + 1;\n";
     inputBases(true);
+    if (unrollOutputPair(layout))
+      os.indent(4) << "#pragma GCC unroll " << layout.innerTiles() << "\n";
     os.indent(4);
     loop(inner, layout.innerTiles());
     if (layout.p.inputStages == 3)
       os << "      const uintptr_t next_stage = stage == 2 ? 0 : stage + 1;\n";
     inputBases(false);
+    if (layout.p.kOrder == "alternating")
+      os << "      const uintptr_t k_flip = (m & 1) ? "
+         << layout.p.tk - BDLTargetInfo::mmaK << " : 0;\n";
     if (layout.p.inter() && !layout.p.overlap())
       os << "      const uintptr_t parity = (" << outer << " * "
          << layout.innerTiles() << " + " << inner << ") & 1;\n";
@@ -116,6 +121,7 @@ struct TileLoop {
   void begin(int64_t delta) {
     guarded = true;
     relative = delta == 1 || delta == -1;
+    relativeDirection = relative ? delta : 0;
     auto last = layout.innerTiles() - 1;
     os.indent(indent) << "if (";
     if (delta == 0)
@@ -149,6 +155,7 @@ struct TileLoop {
 
   void end() {
     guarded = relative = false;
+    relativeDirection = 0;
     os.indent(indent) << "}\n";
   }
 
@@ -158,15 +165,46 @@ struct TileLoop {
     return relative ? "tile_n" : "n";
   }
 
+  void vectorAddress(const char *role, int64_t addr) {
+    Instruction operand;
+    operand.role = role;
+    operand.addr = addr;
+    address(operand);
+  }
+
+  // Keep current-tile K address calculation beside the hardware issue.
+  // Relative-tile formulas and offsets outside xori's range retain address().
+  bool xorKLoad(const Instruction &i) const {
+    if (relative || layout.p.inputStages != 3 || layout.p.banks != "colored" ||
+        layout.p.kOrder != "alternating" || i.op != "rvm.load" ||
+        (i.role != "A" && i.role != "B"))
+      return false;
+    int64_t offset = i.addr - base(i.role[0], 0);
+    int64_t kOffset = offset % layout.p.tk;
+    return kOffset >= 0 && kOffset <= 2047;
+  }
+
+  void xorKAddress(const Instruction &i) {
+    int64_t offset = i.addr - base(i.role[0], 0);
+    int64_t kOffset = offset % layout.p.tk;
+    os << "base" << i.role << " + " << offset - kOffset << ", k_flip, "
+       << kOffset;
+  }
+
   void address(const Instruction &i) {
-    // In the three-stage template, input transfers in relative scopes
-    // always target t+1. Current colored loads share the per-tile or
-    // per-stripe base, keeping the in-tile offset a constant.
+    // Three-stage input addresses follow the selected tile direction.
+    // Resident operands change stripe only when the inner coordinate wraps.
+    // Current colored loads share their per-tile or per-stripe base.
     if (layout.p.inputStages == 3 &&
         (i.role == "A" || i.role == "B" || i.role == "C")) {
       StringRef stage = relative ? "next_stage" : "stage";
-      if (stationary(i.role[0]))
+      if (relativeDirection < 0)
+        stage = "(stage == 0 ? 2 : stage - 1)";
+      if (stationary(i.role[0])) {
         stage = relative ? "(wrap ? next_stripe : stripe)" : "stripe";
+        if (relativeDirection < 0)
+          stage = "(wrap ? (stripe == 0 ? 2 : stripe - 1) : stripe)";
+      }
       if (layout.p.banks == "colored") {
         char role = i.role[0];
         if (relative)
@@ -174,8 +212,19 @@ struct TileLoop {
         else
           os << "base" << role;
         int64_t offset = i.addr - base(role, 0);
-        if (offset || i.op == "rvm.load")
+        if (layout.p.kOrder == "alternating" && i.op == "rvm.load" &&
+            (role == 'A' || role == 'B')) {
+          int64_t kOffset = offset % layout.p.tk;
+          os << " + " << offset - kOffset << " + (" << kOffset << " ^ ";
+          if (relative)
+            os << "((" << coord('m') << " & 1) ? "
+               << layout.p.tk - BDLTargetInfo::mmaK << " : 0)";
+          else
+            os << "k_flip";
+          os << ")";
+        } else if (offset || i.op == "rvm.load") {
           os << " + " << offset;
+        }
         return;
       }
       if (i.role == "C") {
@@ -202,6 +251,65 @@ struct TileLoop {
   }
 };
 
+// Split only a complete, verified tile-zero producer group. Its constant
+// addresses and coordinates allow the input transfers to start before the
+// main function prepares its loop state. Other schedules retain their output.
+size_t initialProducerGroupEnd(const BDLPlan &p) {
+  if (matrixSchedule(p) != MatrixSchedule::Handoff || deferredKSteps(p) != 1 ||
+      p.program.empty() || p.program.front().op != "tile.begin" ||
+      p.program.front().delta != 0)
+    return 0;
+  bool config = false, bind = false, dma = false;
+  for (size_t index = 1; index < p.program.size(); ++index) {
+    const Instruction &i = p.program[index];
+    if (i.op == "tile.end") {
+      if (config && bind && dma && index + 1 < p.program.size() &&
+          p.program[index + 1].op == "event.wait")
+        return index + 1;
+      return 0;
+    }
+    if (i.op == "rvm.config") {
+      if (config || bind || dma)
+        return 0;
+      config = true;
+    } else if (i.op == "event.bind") {
+      if (!config || dma)
+        return 0;
+      bind = true;
+    } else if (i.op == "dma.load") {
+      if (!config || !bind || (i.role != "A" && i.role != "B" && i.role != "C"))
+        return 0;
+      dma = true;
+    } else {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+// Keep the public entry point within the caller's complete-kernel timing.
+// The noinline body preserves the input-first boundary through C compilation.
+void emitInitialProducerGroup(const BDLPlan &p, size_t end,
+                              llvm::raw_ostream &os) {
+  Layout layout(p);
+  os << "\nvoid bdl_program(void) {\n";
+  for (size_t index = 1; index + 1 < end; ++index) {
+    const Instruction &i = p.program[index];
+    if (i.op == "rvm.config") {
+      os << "  bdl_config();\n";
+    } else if (i.op == "event.bind") {
+      os << "  bdl_bind(" << i.id << ");\n";
+    } else {
+      // The complete-group check permits only input DMA at this point.
+      // The original first guard is true at the initial m=n=0 coordinates.
+      os << "  bdl_dma_" << StringRef(i.role).lower() << "(" << i.desc << ", "
+         << i.id << ", " << layout.address(i, 0, 0) << ", 0, "
+         << ((i.role == "A" || i.role == "B") ? i.panel : 0) << ");\n";
+    }
+  }
+  os << "  bdl_program_body();\n}\n";
+}
+
 // Emit one HAL call per issue. The verifier checks the entire program,
 // including the repetition grammar and resident input guards. In particular,
 // this translation must not schedule a fresh GEMM from the shape.
@@ -225,18 +333,24 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
   define("RELU", p.relu);
   if (p.eventConsumer == "rvv")
     define("RVV_EVENTS", 1);
-  if (p.overlap())
+  if (p.vectorAdd())
     define("PANEL_PIPELINE", 1);
   if (p.directCD)
     define("DIRECT_CD", 1);
-  os << "#include \"bdl.h\"\n\nvoid bdl_program(void) {\n";
+  const size_t initialEnd = initialProducerGroupEnd(p);
+  os << "#include \"bdl.h\"\n\n";
+  if (initialEnd)
+    os << "static __attribute__((noinline)) void bdl_program_body(void) {\n";
+  else
+    os << "void bdl_program(void) {\n";
   if (!p.program.empty()) {
     TileLoop loop(p, os);
     loop.open();
     for (int64_t group = 0; group < p.accGroups; ++group) {
       loop.beginBody(group);
       bool repeat = false;
-      for (const Instruction &i : p.program) {
+      for (size_t index = initialEnd; index < p.program.size(); ++index) {
+        const Instruction &i = p.program[index];
         StringRef op = i.op;
         if (op == "tile.begin") {
           loop.begin(i.delta);
@@ -281,8 +395,9 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
           if (i.first && p.pinFirstA)
             os << " - (m || n)";
           else if (i.first && p.overlap())
-            // Each K512 group loads both B subtiles at the stripe head.
-            os << " - 2 * (" << loop.coord(loop.inner) << " != 0)";
+            // B is present on entry for the rest of the stripe.
+            os << " - " << loop.layout.panelsPerGroup() << " * ("
+               << loop.coord(loop.inner) << " != 0)";
           else if (i.first)
             os << " - (" << loop.coord(loop.inner) << " != 0)";
         } else if (op.consume_front("event.")) {
@@ -292,19 +407,31 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
         } else if (op == "rvm.arrive") {
           os << "bdl_m_arrive(" << i.id;
         } else if (op == "rvm.load" || op == "rvm.store") {
-          if (op == "rvm.load")
+          if (i.first)
+            os << "if (" << loop.coord(loop.inner) << " == 0) ";
+          const bool xorK = loop.xorKLoad(i);
+          if (op == "rvm.load") {
             os << "bdl_mload_" << StringRef(i.role).lower();
-          else
+            if (xorK)
+              os << "_k";
+          } else {
             os << "bdl_mstore";
+          }
           os << "(" << loop.reg(i) << ", ";
-          loop.address(i);
+          if (xorK)
+            loop.xorKAddress(i);
+          else
+            loop.address(i);
           os << ", " << i.stride;
         } else if (op == "rvm.mma" || op == "rvm.mul") {
           os << (op == "rvm.mul" ? "bdl_mul(" : "bdl_mma(") << loop.reg(i)
              << ", " << i.lhs << ", " << i.rhs;
         } else if (op == "rvv.add") {
-          os << "bdl_v_add(" << i.addr << ", " << i.lhs << ", " << i.rhs << ", "
-             << i.count;
+          os << "bdl_v_add(";
+          loop.vectorAddress("D", i.addr);
+          os << ", " << i.lhs << ", ";
+          loop.vectorAddress("C", i.rhs);
+          os << ", " << i.count;
         } else if (op == "rvv.arrive") {
           os << "bdl_v_arrive(" << i.id;
         } else if (op == "rvv.relu") {
@@ -324,6 +451,8 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
     loop.close();
   }
   os << "}\n";
+  if (initialEnd)
+    emitInitialProducerGroup(p, initialEnd, os);
   return success();
 }
 } // namespace
