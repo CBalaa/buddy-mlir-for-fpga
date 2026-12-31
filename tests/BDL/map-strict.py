@@ -179,3 +179,43 @@ small = convert(SOURCE.replace("65x", "19x"))
 for text, order in ((ir, "nm"), (wide, "mn"), (small, "nm")):
     chosen = schedule(text, "pipeline=both order=auto")
     assert emit(chosen)["order"] == order
+
+# Dedicated storers preserve the generated output window. Arbitrary extra
+# waits must not be discarded when BDL rebuilds the physical GEMM template.
+waited = schedule(grid, "pipeline=both reuse=false")
+wait_line = re.search(r"(?m)^\s*aref\.wait_store[^\n]+\n", waited)[0]
+assert "aref.with @storer" in waited
+emit(waited)
+duplicate = waited.replace(wait_line, wait_line + wait_line, 1)
+run(duplicate, "--aref-verify")
+run(duplicate, "--bdl-map", error="cannot preserve")
+
+# Keep the channel and generation valid, but move the wait past the first
+# private input copy. This stronger, nonstandard dependency cannot be mapped.
+start = waited.index(wait_line)
+copy_end = waited.index("\n", waited.index("memref.copy", start)) + 1
+late = waited[:start] + waited[start:copy_end].replace(wait_line, "", 1)
+late += wait_line + waited[copy_end:]
+run(late, "--aref-verify")
+run(late, "--bdl-map", error="cannot preserve")
+
+wrong_window_line = wait_line.replace(" : <", " window(2) : <", 1)
+assert wrong_window_line != wait_line
+wrong_window = waited.replace(wait_line, wrong_window_line, 1)
+run(wrong_window, "--aref-verify")
+for mapper in ("--bdl-map", "--bdl-plan"):
+    run(wrong_window, mapper, error="cannot preserve")
+
+# The C -> ACC handoff has no matrix task when K is zero. Its reservation still
+# identifies the tile following a generated window wait.
+zero_k = convert(
+    """module {
+  func.func @gemm(%a: memref<160x0xi8>, %b: memref<0x32xi8>,
+                  %d: memref<160x32xi32>) {
+    linalg.matmul ins(%a, %b : memref<160x0xi8>, memref<0x32xi8>)
+      outs(%d : memref<160x32xi32>)
+    return
+  }
+}"""
+)
+emit(schedule(zero_k, "pipeline=both"))

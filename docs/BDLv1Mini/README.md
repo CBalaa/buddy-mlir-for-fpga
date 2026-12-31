@@ -58,7 +58,7 @@ python3 examples/BDLv1Mini/tools/bdl.py --shape 16 16 32 \
 | --- | --- | --- |
 | 同步入口 | 读取 MLIR 或构造静态 GEMM。验证已有 Contract，规范化 K 面板和私有缓冲区 | `kernel.input.mlir`、`kernel.tile.mlir` |
 | [Kernel Contract v1](../KernelContract.md) | 记录和核对访问、计算、来源及内容版本 | `kernel.contract.mlir` |
-| [ARef 多流排程](ARef.md) | 静态列表调度将 Contract 一步降级为内嵌顺序抽象机器的 `aref.program` 与按引擎分流的 Triton 风格 `aref.with @dma/@rvm/@rvv` | `kernel.aref.mlir` |
+| [ARef 多流排程](ARef.md) | 静态列表调度将 Contract 一步降级为内嵌顺序抽象机器的 `aref.program` 与按引擎分流的 Triton 风格 `aref.with @loader/@rvm/@rvv` | `kernel.aref.mlir` |
 | [ARef 顺序模拟与验证](ARefMachine.md) | 三层协议/别名/无死锁校验，按严格顺序 FIFO 独立模拟各发射口并重放环形屏障相位与数值 | `task_graph.json`、`ideal_schedule.json`、`ideal_metrics.json`、`ideal_timeline.html` |
 | [规划与验证](Plan.md) | 选择物理 M/N/K 分块，分配 SPM、寄存器、描述符和 Event，检查单发射顺序和排空 | `kernel.planned.mlir`、`plan.json` |
 | 低层 BDL | 将计划实例化为 DMA、Event、RVM 和 RVV 操作，再次验证实际发射序列 | `kernel.bdl.mlir` |

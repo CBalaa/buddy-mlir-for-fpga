@@ -215,6 +215,17 @@ def ARef_GetExitOp : ARef_Op<"get.exit"> {
   let hasVerifier = 1;
 }
 
+// Observe output completion without acquiring a read lease. The absolute
+// generation prevents a delayed observer from missing a parity transition.
+def ARef_WaitStoreOp : ARef_Op<"wait_store"> {
+  let summary = "Wait for actual writeback completion of an output generation";
+  let arguments = (ins ARef_Ref:$ref, Index:$generation,
+                       DefaultValuedAttr<I64Attr, "1">:$window);
+  let assemblyFormat =
+      "$ref `,` $generation (`window` `(` $window^ `)`)? attr-dict `:` type($ref)";
+  let hasVerifier = 1;
+}
+
 //===----------------------------------------------------------------------===//
 // Lowered Ring-Barrier Operations (produced by --aref-lower)
 //===----------------------------------------------------------------------===//
@@ -234,6 +245,25 @@ def ARef_WaitBarrierOp : ARef_Op<"wait_barrier"> {
   let arguments = (ins ARef_Barrier:$barrier, Index:$stage, Index:$phase);
   let assemblyFormat =
       "$barrier `[` $stage `]` `,` $phase attr-dict `:` type($barrier)";
+  let hasVerifier = 1;
+}
+
+// Store completion uses monotonic per-slot sequence numbers starting at -1.
+// Unlike parity, a completed sequence remains observable after later stores.
+def ARef_WaitStoreBarrierOp : ARef_Op<"wait_store_barrier"> {
+  let summary = "Wait until a store completion slot reaches a sequence number";
+  let arguments = (ins ARef_Barrier:$barrier, Index:$stage, Index:$generation);
+  let assemblyFormat =
+      "$barrier `[` $stage `]` `,` $generation attr-dict `:` type($barrier)";
+  let hasVerifier = 1;
+}
+
+def ARef_ArriveStoreBarrierOp : ARef_Op<"arrive_store_barrier"> {
+  let summary = "Advance a slot completion sequence after its DMA stores finish";
+  let arguments = (ins ARef_Barrier:$barrier, Index:$stage,
+                       ARef_AsyncOpArrayAttr:$async_ops);
+  let assemblyFormat =
+      "$barrier `[` $stage `]` $async_ops attr-dict `:` type($barrier)";
   let hasVerifier = 1;
 }
 

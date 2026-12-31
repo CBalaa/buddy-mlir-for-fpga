@@ -54,6 +54,10 @@ struct SchedulerConfig {
   bool reuse = true;
   bool autoPartition = false;
   Machine machine;
+
+  int64_t effectiveWindow() const {
+    return (pipeline == "serial" || pipeline == "intra") ? 1 : window;
+  }
 };
 
 struct PanelSegment {
@@ -277,28 +281,20 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
                                    "D");
   Value outCh = spec.relu ? chD : chAcc;
 
-  b.setInsertionPointToEnd(pBlock);
-  auto dmaOp = WithOp::create(
-      b, loc, FlatSymbolRefAttr::get(ctx, cfg.machine.defaultEngineFor("copy")),
-      b.getI64IntegerAttr(0));
-  Block *dmaBlock = b.createBlock(&dmaOp.getBody());
-
-  b.setInsertionPointToEnd(pBlock);
-  auto rvmOp = WithOp::create(
-      b, loc,
-      FlatSymbolRefAttr::get(ctx, cfg.machine.defaultEngineFor("matrix")),
-      b.getI64IntegerAttr(0));
-  Block *rvmBlock = b.createBlock(&rvmOp.getBody());
-
-  Block *rvvBlock = nullptr;
-  if (spec.relu) {
+  auto createStream = [&](StringRef engine) {
     b.setInsertionPointToEnd(pBlock);
-    auto rvvOp = WithOp::create(
-        b, loc,
-        FlatSymbolRefAttr::get(ctx, cfg.machine.defaultEngineFor("vector")),
-        b.getI64IntegerAttr(0));
-    rvvBlock = b.createBlock(&rvvOp.getBody());
-  }
+    auto stream = WithOp::create(b, loc, FlatSymbolRefAttr::get(ctx, engine),
+                                 b.getI64IntegerAttr(0));
+    return b.createBlock(&stream.getBody());
+  };
+  Block *loaderBlock = (spec.k || !spec.zero)
+                           ? createStream(cfg.machine.defaultEngineFor("copy"))
+                           : nullptr;
+  Block *storeBlock = createStream("storer");
+  Block *rvmBlock = createStream(cfg.machine.defaultEngineFor("matrix"));
+  Block *rvvBlock = spec.relu
+                        ? createStream(cfg.machine.defaultEngineFor("vector"))
+                        : nullptr;
 
   auto constIdx = [&](OpBuilder &sb, int64_t v) -> Value {
     return arith::ConstantIndexOp::create(sb, loc, v);
@@ -323,6 +319,8 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
   const auto &outerSegs = nm ? nSegs : mSegs;
   const auto &innerSegs = nm ? mSegs : nSegs;
 
+  int64_t tileBase = 0;
+  int64_t window = cfg.effectiveWindow();
   for (const AxisSegment &oSeg : outerSegs) {
     for (const AxisSegment &iSeg : innerSegs) {
       const AxisSegment &mSeg = nm ? iSeg : oSeg;
@@ -331,6 +329,8 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
       int64_t cols = nSeg.extent;
 
       auto emitInTileLoops = [&](Block *rootBlock, auto bodyBuilder) {
+        if (!rootBlock)
+          return;
         b.setInsertionPointToEnd(rootBlock);
         Value oIv;
         Block *afterOuter = rootBlock;
@@ -369,6 +369,25 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
         };
         setBodyEnd();
 
+        // The full quadrants and their fringes execute in separate nests.
+        // Count stores in that traversal order, including prior quadrants.
+        if ((rootBlock == loaderBlock || rootBlock == rvmBlock) &&
+            tileBase + oSeg.count * iSeg.count > window) {
+          Value row =
+              arith::MulIOp::create(b, loc, oIv, constIdx(b, iSeg.count));
+          Value tile = arith::AddIOp::create(b, loc, row, iIv);
+          if (tileBase)
+            tile = arith::AddIOp::create(b, loc, tile, constIdx(b, tileBase));
+          Value limit = constIdx(b, window);
+          Value wraps = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::uge,
+                                              tile, limit);
+          auto guard = scf::IfOp::create(b, loc, wraps, false);
+          OpBuilder::InsertionGuard insertion(b);
+          b.setInsertionPointToStart(guard.thenBlock());
+          Value prior = arith::SubIOp::create(b, loc, tile, limit);
+          WaitStoreOp::create(b, loc, outCh, prior, window);
+        }
+
         Value mLocal = nm ? iIv : oIv;
         Value nLocal = nm ? oIv : iIv;
         Value mTile =
@@ -381,8 +400,9 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
         bodyBuilder(setBodyEnd, r0Val, c0Val);
       };
 
-      // 1. DMA stream for quadrant `(mSeg, nSeg)`.
-      emitInTileLoops(dmaBlock, [&](auto setBodyEnd, Value r0Val, Value c0Val) {
+      // Input transfers can advance independently of output readiness.
+      emitInTileLoops(loaderBlock, [&](auto setBodyEnd, Value r0Val,
+                                       Value c0Val) {
         if (!spec.zero) {
           auto enterC = PutEnterOp::create(b, loc, chC);
           Value srcC =
@@ -451,18 +471,21 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
             }
           }
         }
-
-        auto getOut = GetEnterOp::create(b, loc, outCh);
-        Value srcOut = makeStaticSubview2D(b, loc, getOut.getBuffers()[0], 0, 0,
-                                           rows, cols);
-        Value dstOut =
-            makeMixedSubview2D(b, loc, argOut, r0Val, c0Val, rows, cols);
-        memref::CopyOp::create(b, loc, srcOut, dstOut);
-        GetExitOp::create(b, loc, outCh, getOut.getToken(),
-                          {AsyncOpKind::DMAStore});
       });
 
-      // 2. RVM stream for quadrant `(mSeg, nSeg)` (Blackwell TMEM-style ARef!).
+      emitInTileLoops(
+          storeBlock, [&](auto /*setBodyEnd*/, Value r0Val, Value c0Val) {
+            auto getOut = GetEnterOp::create(b, loc, outCh);
+            Value srcOut = makeStaticSubview2D(b, loc, getOut.getBuffers()[0],
+                                               0, 0, rows, cols);
+            Value dstOut =
+                makeMixedSubview2D(b, loc, argOut, r0Val, c0Val, rows, cols);
+            memref::CopyOp::create(b, loc, srcOut, dstOut);
+            GetExitOp::create(b, loc, outCh, getOut.getToken(),
+                              {AsyncOpKind::DMAStore});
+          });
+
+      // RVM keeps ownership of ACC across the entire K reduction.
       emitInTileLoops(rvmBlock, [&](auto setBodyEnd, Value /*r0Val*/,
                                     Value /*c0Val*/) {
         auto putAcc = PutEnterOp::create(b, loc, chAcc);
@@ -530,7 +553,7 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
         PutExitOp::create(b, loc, chAcc, accTok, {AsyncOpKind::RVMMMA});
       });
 
-      // 3. Optional RVV epilogue stream for quadrant `(mSeg, nSeg)`.
+      // Optional RVV epilogue stream.
       if (spec.relu) {
         emitInTileLoops(rvvBlock, [&](auto /*setBodyEnd*/, Value /*r0Val*/,
                                       Value /*c0Val*/) {
@@ -547,6 +570,7 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
           PutExitOp::create(b, loc, chD, putD.getToken(), {AsyncOpKind::RVV});
         });
       }
+      tileBase += oSeg.count * iSeg.count;
     }
   }
   return success();
@@ -601,14 +625,21 @@ Partition legacyPartition(const Machine &machine, Id numLanes) {
     return it == machine.resources.end() ? 1 : it->second.numIssuers;
   };
   Id copies = issuers("copy");
+  auto copy = machine.resources.find("copy");
   Partition owners(numLanes);
   for (Id lane = 0; lane < numLanes; ++lane) {
     auto &o = owners[lane];
     o[Matrix] = lane % issuers("matrix");
     o[Vector] = lane % issuers("vector");
     o[LoadC] = lane * 3 % copies;
-    o[LoadA] = o[LoadB] = o[Store] = (lane * 3 + 1) % copies;
+    o[LoadA] = o[LoadB] = (lane * 3 + 1) % copies;
     o[Shared] = (lane * 3 + 2) % copies;
+    // Keep every generation of a lane on one writeback FIFO. Missing
+    // resources are diagnosed by the scheduler before stream emission.
+    o[Store] =
+        copy == machine.resources.end()
+            ? copies
+            : copy->second.issuerIndex(true, lane % copy->second.numStorers);
   }
   return owners;
 }
@@ -621,6 +652,9 @@ void balancePartition(const Graph &graph, const Machine &machine,
   using Group = std::pair<Id, Role>;
   std::map<std::string, std::map<Group, TaskPriority>> demand;
   for (const auto &[id, td] : tasks) {
+    // Writeback issuers are disjoint from the load pool.
+    if (getRole(td) == Store)
+      continue;
     auto &group = demand[graph.nodes[id].resource][{td.lane, getRole(td)}];
     group.rank = std::max(group.rank, priorities[id].rank);
     group.service += priorities[id].service;
@@ -1546,15 +1580,30 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
                                              b.getI8Type(), "B");
   }
 
+  // Each lane owns an output channel, so its completion index advances
+  // only once per lap. Wait once per participating issuer when a lane wraps.
+  auto waitForPriorStore = [&](const TaskDescriptor &td) {
+    if (td.tile < numLanes)
+      return;
+    Value prior =
+        arith::ConstantIndexOp::create(b, loc, td.tile / numLanes - 1);
+    WaitStoreOp::create(b, loc, spec.relu ? chD[td.lane] : chAcc[td.lane],
+                        prior, /*window=*/1);
+  };
+
   // Emit each non-empty `(resource, issuer)` stream as an `aref.with` block.
   for (const auto &[streamKey, taskIds] : sched.streams) {
     if (taskIds.empty())
       continue;
     const auto &[resName, issIdx] = streamKey;
-    std::string engName = cfg.machine.defaultEngineFor(resName);
+    const Resource &resource = cfg.machine.resources.at(resName);
+    bool storer = resName == "copy" && issIdx >= resource.numIssuers;
+    Id local = storer ? issIdx - resource.numIssuers : issIdx;
+    std::string engName =
+        storer ? "storer" : cfg.machine.defaultEngineFor(resName);
     b.setInsertionPointToEnd(pBlock);
     auto withOp = WithOp::create(b, loc, FlatSymbolRefAttr::get(ctx, engName),
-                                 b.getI64IntegerAttr(issIdx));
+                                 b.getI64IntegerAttr(local));
     Block *sBlock = b.createBlock(&withOp.getBody());
     b.setInsertionPointToStart(sBlock);
 
@@ -1586,6 +1635,7 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
       Value token;
     };
     DenseMap<int64_t, LiveAcc> liveMatAcc;
+    DenseSet<Id> startedTiles;
 
     // On zero-K C-initialized GEMMs (`K == 0 && !spec.zero`), `@rvm` has no
     // tasks in `sched.streams`, so we emit its pass-through C->ACC handoff in a
@@ -1594,6 +1644,9 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
       const TaskDescriptor &td = taskMeta[tid];
       int64_t r0 = td.m * cfg.tm, c0 = td.n * cfg.tn;
       int64_t lane = td.lane;
+      if (((resName == "copy" && !storer) || resName == "matrix") &&
+          startedTiles.insert(td.tile).second)
+        waitForPriorStore(td);
 
       if (td.kind == "load_c") {
         auto enter = PutEnterOp::create(b, loc, chC[lane]);
@@ -1780,6 +1833,7 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
       Block *sBlock = b.createBlock(&withOp.getBody());
       b.setInsertionPointToStart(sBlock);
       for (const TaskDescriptor &td : tds) {
+        waitForPriorStore(td);
         auto putAcc = PutEnterOp::create(b, loc, chAcc[td.lane]);
         auto getC = GetEnterOp::create(b, loc, chC[td.lane]);
         Value cView = makeStaticSubview2D(b, loc, getC.getBuffers()[0], 0, 0,
@@ -1807,10 +1861,8 @@ LogicalResult materializeListScheduledGemm(func::FuncOp fn,
   if (tileCount * std::max<int64_t>(1, gemm.totalPanels) > 2048)
     return materializeStructuredLongKGemm(fn, gemm, cfg);
 
-  int64_t effWindow =
-      (cfg.pipeline == "serial" || cfg.pipeline == "intra") ? 1 : cfg.window;
   Partition legacy =
-      legacyPartition(cfg.machine, std::min(tileCount, effWindow));
+      legacyPartition(cfg.machine, std::min(tileCount, cfg.effectiveWindow()));
   bool explore = cfg.autoPartition && cfg.pipeline != "serial" &&
                  llvm::any_of(cfg.machine.resources, [](const auto &entry) {
                    return entry.second.numIssuers > 1;

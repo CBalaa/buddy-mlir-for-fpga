@@ -245,7 +245,7 @@ struct ResourceEngine {
   double busy = 0, service = 0;
 
   explicit ResourceEngine(const Resource &r)
-      : r(r), issuers(r.numIssuers), unitAvailable(r.numUnits, 0),
+      : r(r), issuers(r.getTotalIssuers()), unitAvailable(r.numUnits, 0),
         unitEnd(r.numUnits, 0) {}
 };
 
@@ -601,7 +601,7 @@ struct OrderedReplay {
       auto it = engines.find(resName);
       if (it == engines.end())
         return "stream references unknown ARef resource: " + resName;
-      if (issIdx < 0 || issIdx >= it->second.r.numIssuers)
+      if (issIdx < 0 || issIdx >= it->second.r.getTotalIssuers())
         return "stream issuer index out of range for resource: " + resName;
       it->second.issuers[issIdx].stream = list;
       for (Id id : list) {
@@ -609,6 +609,10 @@ struct OrderedReplay {
           return "stream contains out-of-bounds ARef node ID";
         if (inStream[id])
           return "duplicate ARef node ID across issuer streams";
+        const Node &n = graph.nodes[id];
+        if (!n.resource.empty() &&
+            n.usesStorer() != (issIdx >= it->second.r.numIssuers))
+          return "ARef store tasks require a dedicated storer issuer";
         inStream[id] = true;
       }
     }
@@ -680,7 +684,6 @@ struct StaticListScheduler {
 
   struct SimIssuer {
     Id inflight = 0;
-    Id queued = 0;
     Tick dispatchedAt = -1;
     Id dispatchedThisTick = 0;
     std::vector<Id> fifo;
@@ -690,7 +693,29 @@ struct StaticListScheduler {
     std::vector<SimIssuer> issuers;
     std::vector<Tick> unitAvailable;
     explicit SimEngine(const Resource &r)
-        : r(r), issuers(r.numIssuers), unitAvailable(r.numUnits, 0) {}
+        : r(r), issuers(r.getTotalIssuers()), unitAvailable(r.numUnits, 0) {}
+
+    // Prefer the least used compatible FIFO this tick. Loader and storer
+    // queues have independent dispatch limits but share unitAvailable.
+    Id chooseIssuer(bool storer, Tick tick) const {
+      Id best = -1, least = r.issueWidth;
+      Id begin = r.issuerIndex(storer, 0);
+      Id end = storer ? r.getTotalIssuers() : r.numIssuers;
+      for (Id i = begin; i < end; ++i) {
+        const SimIssuer &q = issuers[i];
+        if (static_cast<Id>(q.fifo.size()) >= r.queueDepth ||
+            q.inflight >= r.maxInflight)
+          continue;
+        Id count = q.dispatchedAt == tick ? q.dispatchedThisTick : 0;
+        if (count < least) {
+          best = i;
+          least = count;
+          if (!least)
+            break;
+        }
+      }
+      return best;
+    }
   };
   std::map<std::string, SimEngine> engines;
   std::vector<std::pair<std::string, Id>> assignedIssuer;
@@ -797,41 +822,25 @@ struct StaticListScheduler {
           return a < b;
         });
 
-        size_t rIdx = 0;
-        Id admittedCount = 0;
-        // Commit ready tasks only for currently available execution units so a
-        // higher-priority task becoming ready before the next unit frees is
-        // never stuck behind a prematurely queued lower-priority task.
-        for (Id lane = 0; lane < eng.r.issueWidth && rIdx < readyTasks.size() &&
-                          admittedCount < freeUnits;
-             ++lane) {
-          bool anyAdmitted = false;
-          for (Id issIdx = 0;
-               issIdx < static_cast<Id>(eng.issuers.size()) &&
-               rIdx < readyTasks.size() && admittedCount < freeUnits;
-               ++issIdx) {
-            SimIssuer &q = eng.issuers[issIdx];
-            if (q.dispatchedAt != now) {
-              q.dispatchedAt = now;
-              q.dispatchedThisTick = 0;
-            }
-            if (q.dispatchedThisTick >= eng.r.issueWidth)
-              continue;
-            if (static_cast<Id>(q.fifo.size()) >= eng.r.queueDepth ||
-                q.inflight >= eng.r.maxInflight)
-              continue;
-            Id task = readyTasks[rIdx++];
-            scheduled[task] = true;
-            ++scheduledHwCount;
-            ++admittedCount;
-            assignedIssuer[task] = {resName, issIdx};
-            streams[{resName, issIdx}].push_back(task);
-            q.fifo.push_back(task);
-            ++q.inflight;
-            ++q.dispatchedThisTick;
-            anyAdmitted = true;
+        // Commit only as many ready tasks as there are free shared units.
+        // A full input FIFO must not prevent dispatch to a free output FIFO.
+        for (Id task : readyTasks) {
+          Id issIdx = eng.chooseIssuer(graph.nodes[task].usesStorer(), now);
+          if (issIdx < 0)
+            continue;
+          SimIssuer &q = eng.issuers[issIdx];
+          if (q.dispatchedAt != now) {
+            q.dispatchedAt = now;
+            q.dispatchedThisTick = 0;
           }
-          if (!anyAdmitted)
+          scheduled[task] = true;
+          ++scheduledHwCount;
+          assignedIssuer[task] = {resName, issIdx};
+          streams[{resName, issIdx}].push_back(task);
+          q.fifo.push_back(task);
+          ++q.inflight;
+          ++q.dispatchedThisTick;
+          if (!--freeUnits)
             break;
         }
 
@@ -876,27 +885,22 @@ struct StaticListScheduler {
       // Compute next simulation timestamp for the list scheduler.
       Tick next = events.empty() ? kNever : events.top().first;
       for (const auto &[resName, eng] : engines) {
-        bool hasReadyUnscheduled = false;
-        for (size_t i = 0; i < graph.nodes.size(); ++i) {
-          if (!scheduled[i] && graph.nodes[i].resource == resName &&
-              pendingDeps[i] == 0) {
-            hasReadyUnscheduled = true;
-            break;
-          }
-        }
         Tick unitReady = *std::min_element(eng.unitAvailable.begin(),
                                            eng.unitAvailable.end());
-        for (const SimIssuer &q : eng.issuers) {
-          if (hasReadyUnscheduled &&
-              static_cast<Id>(q.fifo.size()) < eng.r.queueDepth &&
-              q.inflight < eng.r.maxInflight) {
-            next = std::min(next, std::max(unitReady, now + 1));
+        Tick candidate = std::max(unitReady, now + 1);
+        bool inputReady = eng.chooseIssuer(false, candidate) >= 0;
+        bool outputReady = eng.chooseIssuer(true, candidate) >= 0;
+        for (size_t i = 0; i < graph.nodes.size(); ++i) {
+          const Node &n = graph.nodes[i];
+          if (!scheduled[i] && n.resource == resName && pendingDeps[i] == 0 &&
+              (n.usesStorer() ? outputReady : inputReady)) {
+            next = std::min(next, candidate);
             break;
           }
-          if (!q.fifo.empty() && pendingDeps[q.fifo.front()] == 0) {
-            next = std::min(next, std::max(unitReady, now + 1));
-          }
         }
+        for (const SimIssuer &q : eng.issuers)
+          if (!q.fifo.empty() && pendingDeps[q.fifo.front()] == 0)
+            next = std::min(next, candidate);
       }
       if (next == kNever)
         return "deadlock: ARef static scheduler cannot make progress";

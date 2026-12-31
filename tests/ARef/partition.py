@@ -33,6 +33,7 @@ def check(
     pipeline="both",
     layout="kn",
     vectors=1,
+    storers=1,
     check_options=False,
 ):
     machine = json.loads((EXAMPLES / "machines/ideal.json").read_text())
@@ -42,6 +43,7 @@ def check(
         ("vector", vectors),
     ):
         machine["resources"][name].update(num_issuers=count, num_units=count)
+    machine["resources"]["copy"]["num_storers"] = storers
 
     source = gemm.source(m, n, k, layout, initial, relu)
     plan = {
@@ -80,6 +82,21 @@ def check(
             assert "expected legacy or auto issuer partition" in result.stderr
             return
         assert result.returncode == 0, result.stderr
+        if initial == "zero" and k == 0:
+            assert "aref.with @loader" not in result.stdout
+        # Loader and storer have separate logical streams while sharing
+        # the same physical copy resource. Keep every channel's owner stable.
+        streams = result.stdout.split("aref.with ")[1:]
+        stores = 0
+        for stream in streams:
+            name, body = stream.split("{", 1)
+            if name.strip().startswith("@loader"):
+                assert "<dma_store>" not in body
+            elif name.strip().startswith("@storer"):
+                stores += 1
+                assert "<dma_load>" not in body
+                assert "<dma_store>" in body
+        assert 1 <= stores <= storers
         report = json.loads(result.stderr)
         checks = aref_replay.validate(report, plan, data, expected)
         assert checks["matched"] == m * n
@@ -114,20 +131,23 @@ def check(
         return legacy, auto
 
 
-# Each kind of issuer can improve independently. Both private operands
-# formerly shared a single copy issuer on the one-lane GEMM.
+# Independent loader pools can improve the one-lane GEMM, where both
+# private operands formerly shared a single copy issuer. Matrix issuer
+# partitioning remains no slower with a separate storer.
 legacy, auto = check(16, 16, 96, 2, 1, check_options=True)
 assert auto[1] < legacy[1]
-assert auto[0].count("aref.with @dma") == 2
+assert auto[0].count("aref.with @loader") == 2
 legacy, auto = check(45, 89, 130, 1, 2, order="mn")
-assert auto[1] < legacy[1]
+assert auto[1] <= legacy[1]
 assert auto[0].count("aref.with @rvm") == 2
 
 check(17, 19, 65, 1, 1)
 check(64, 64, 96, 2, 2)
+check(65, 65, 96, 2, 2, storers=2)
 check(35, 65, 70, 1, 2, reuse=False, initial="inplace")
 check(33, 34, 31, 2, 2, pipeline="serial")
 check(49, 43, 0, 2, 2)
+check(49, 43, 0, 2, 2, relu=True)
 check(49, 43, 0, 2, 2, initial="separate", relu=True, vectors=2)
 for order in ("mn", "nm"):
     legacy, auto = check(

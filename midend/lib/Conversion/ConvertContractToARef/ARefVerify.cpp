@@ -60,6 +60,7 @@ class StreamVerifier {
   DenseSet<Value> retiredTokens;
   DenseMap<Value, Value> slotBufferToToken;
   DenseSet<Value> knownSlotBuffers;
+  DenseSet<Value> validatedStoreWaitRefs;
 
   LogicalResult checkPureArithmetic(Operation *op) {
     if (isa<arith::DivUIOp, arith::SubIOp>(op))
@@ -81,19 +82,25 @@ class StreamVerifier {
 
   LogicalResult checkAsyncOpCompatibility(Operation *op, ArrayAttr asyncOps,
                                           std::optional<BorrowMode> mode) {
+    bool storer = stream.getEngine() == "storer";
     for (AsyncOpKind kind : parseAsyncOpArrayAttr(asyncOps)) {
       switch (kind) {
       case AsyncOpKind::None:
         break;
       case AsyncOpKind::DMALoad:
-        if (resource != "copy" || (mode && *mode != BorrowMode::Put))
+        if (mode && *mode != BorrowMode::Put)
+          return op->emitOpError("#aref.async_op<dma_load> requires put.exit");
+        if (resource != "copy" || storer)
           return op->emitOpError(
-              "#aref.async_op<dma_load> requires put.exit on a copy stream");
+              "#aref.async_op<dma_load> requires a loader stream");
         break;
       case AsyncOpKind::DMAStore:
-        if (resource != "copy" || (mode && *mode != BorrowMode::Get))
+        if (mode && *mode != BorrowMode::Get)
+          return op->emitOpError("#aref.async_op<dma_store> requires get.exit");
+        if (!storer)
           return op->emitOpError(
-              "#aref.async_op<dma_store> requires get.exit on a copy stream");
+              "#aref.async_op<dma_store> requires @storer. Regenerate the "
+              "ARef IR or split writeback into a dedicated @storer stream");
         break;
       case AsyncOpKind::RVMMMA:
         if (resource != "matrix")
@@ -171,6 +178,60 @@ class StreamVerifier {
     if (failed(checkBufferAccess(copy, copy.getSource(), /*isWrite=*/false)) ||
         failed(checkBufferAccess(copy, copy.getTarget(), /*isWrite=*/true)))
       return failure();
+
+    // A function argument (possibly viewed or transposed) is external memory.
+    // Check the payload itself, including after lowering has erased the tokens.
+    if (resource == "copy") {
+      if (stream.getEngine() == "storer") {
+        if (isa<BlockArgument>(srcRoot) || !isa<BlockArgument>(dstRoot))
+          return copy.emitOpError("@storer only supports SPM-to-DDR copies");
+      } else if (isa<BlockArgument>(dstRoot)) {
+        return copy.emitOpError(
+            "DMA writeback to DDR requires @storer. Regenerate the ARef IR "
+            "or split writeback into a dedicated @storer stream");
+      }
+    }
+    return success();
+  }
+
+  LogicalResult verifyWaitStore(WaitStoreOp wait) {
+    if (resource != "matrix" &&
+        (resource != "copy" || stream.getEngine() == "storer"))
+      return wait.emitOpError("requires a loader or matrix stream");
+    auto create = wait.getRef().getDefiningOp<CreateOp>();
+    if (!create || create->getParentOp() != stream->getParentOp())
+      return wait.emitOpError(
+          "requires a channel declared in the same aref.program");
+    if (validatedStoreWaitRefs.contains(wait.getRef()))
+      return success();
+
+    // Observing completed writeback neither borrows a tile nor adds an arrival
+    // to the Empty barrier. Its sole consumer must be the final DMA writer.
+    WithOp consumer;
+    bool hasStoreExit = false;
+    for (Operation *user : wait.getRef().getUsers()) {
+      if (!isa<GetEnterOp, GetExitOp>(user))
+        continue;
+      auto owner = user->getParentOfType<WithOp>();
+      if (!owner || owner.getEngine() != "storer" ||
+          (consumer && consumer != owner))
+        return wait.emitOpError(
+            "requires a final output channel with one @storer consumer");
+      consumer = owner;
+      if (auto exit = dyn_cast<GetExitOp>(user)) {
+        if (exit.getAsyncOps().empty() ||
+            llvm::any_of(
+                parseAsyncOpArrayAttr(exit.getAsyncOps()),
+                [](AsyncOpKind kind) { return kind != AsyncOpKind::DMAStore; }))
+          return wait.emitOpError(
+              "requires a @storer consumer with dma_store completion");
+        hasStoreExit = true;
+      }
+    }
+    if (!hasStoreExit)
+      return wait.emitOpError(
+          "requires a final output channel with one @storer consumer");
+    validatedStoreWaitRefs.insert(wait.getRef());
     return success();
   }
 
@@ -482,8 +543,19 @@ public:
                                getExit.getAsyncOps(), BorrowMode::Get,
                                getExit.getStage())))
           return failure();
-      } else if (auto waitBar = dyn_cast<WaitBarrierOp>(op)) {
-        (void)waitBar;
+      } else if (isa<WaitBarrierOp>(op)) {
+        // Lowered waits carry no data lease.
+      } else if (isa<WaitStoreBarrierOp>(op)) {
+        if (resource != "matrix" &&
+            (resource != "copy" || stream.getEngine() == "storer"))
+          return op.emitOpError("requires a loader or matrix stream");
+      } else if (auto store = dyn_cast<ArriveStoreBarrierOp>(op)) {
+        if (failed(checkAsyncOpCompatibility(&op, store.getAsyncOps(),
+                                             BorrowMode::Get)))
+          return failure();
+      } else if (auto waitStore = dyn_cast<WaitStoreOp>(op)) {
+        if (failed(verifyWaitStore(waitStore)))
+          return failure();
       } else if (auto arrBar = dyn_cast<ArriveBarrierOp>(op)) {
         if (failed(checkAsyncOpCompatibility(&op, arrBar.getAsyncOps(),
                                              std::nullopt)))

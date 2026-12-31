@@ -197,8 +197,12 @@ function timeline(report) {
   const duration=Math.max(1,metrics.makespan);
   const plot=$("plot"), canvas=$("chart"), ctx=canvas.getContext("2d");
   const index=new Map(), buffers=new Map(), changes=new Map();
-  const engine=t=>t.resource || "state";
-  const streamTag=t=>t.engine && t.issuer>=0?"@"+t.engine+(t.issuer>0?"["+t.issuer+"]":""):"";
+  const engine=t=>t.resource || (t.kind==="wait_store"?"control":"state");
+  // Reports use resource-wide FIFO indices. Storer's source IR uses an
+  // independent index space following the loader FIFOs.
+  const localIssuer=t=>t.engine==="storer" && t.issuer>=0 ?
+    t.issuer-(report.machine?.resources?.copy?.num_issuers ?? 1) : t.issuer;
+  const streamTag=t=>t.engine && t.issuer>=0?"@"+t.engine+(localIssuer(t)>0?"["+localIssuer(t)+"]":""):"";
   const unitName=t=>t.unit<0?(streamTag(t)?engine(t)+" · "+streamTag(t):engine(t)):(streamTag(t)?engine(t)+" · "+streamTag(t)+" · u"+t.unit:engine(t)+" · "+t.unit);
   const slotName=t=>t.chunk==null?t.buffer:"["+t.chunk+"] "+t.buffer;
   const coord=t=>"M"+(t.m>=0?t.m:"–")+" N"+(t.n>=0?t.n:"–");

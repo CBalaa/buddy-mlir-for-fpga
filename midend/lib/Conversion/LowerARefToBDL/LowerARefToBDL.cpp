@@ -17,6 +17,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/SHA256.h"
+#include <set>
 
 using namespace mlir;
 
@@ -104,6 +105,190 @@ LogicalResult checkPreservableDependencies(func::FuncOp fn) {
   return failure(walk.wasInterrupted());
 }
 
+// The physical GEMM template implements the generated rolling output window.
+// Additional waits must not silently disappear when rebuilding that template.
+LogicalResult checkStoreWaits(func::FuncOp fn, const aref::GemmSpec &spec,
+                              const aref::SimulationResult &sim) {
+  auto prog = *fn.getOps<aref::ProgramOp>().begin();
+  auto policy = prog->getAttrOfType<StringAttr>("aref.pipeline");
+  auto windowAttr = prog->getAttrOfType<IntegerAttr>("aref.window");
+  int64_t window =
+      policy && (policy == "inter" || policy == "both") && windowAttr
+          ? windowAttr.getInt()
+          : 1;
+  bool structured = false;
+  prog.walk([&](scf::ForOp) { structured = true; });
+  bool hasWait = false;
+  WalkResult checked = prog.walk([&](aref::WaitStoreOp wait) {
+    hasWait = true;
+    auto stream = wait->getParentOfType<aref::WithOp>();
+    auto resource = sim.machine.resolveEngine(stream.getEngine().str());
+    int64_t channelWindow = structured ? window : 1;
+    if (wait.getWindow() != static_cast<uint64_t>(channelWindow) ||
+        stream.getEngine() == "storer" ||
+        (resource != "copy" && resource != "matrix")) {
+      wait.emitOpError("BDL GEMM cannot preserve this ARef store wait");
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  if (checked.wasInterrupted())
+    return failure();
+  if (!hasWait)
+    return success();
+
+  auto tm = prog->getAttrOfType<IntegerAttr>("aref.tile_m");
+  auto tn = prog->getAttrOfType<IntegerAttr>("aref.tile_n");
+  if (!tm || !tn || tm.getInt() <= 0 || tn.getInt() <= 0 || window <= 0)
+    return fn.emitError("BDL GEMM cannot preserve this ARef store wait");
+  int64_t mt = llvm::divideCeil(spec.m, tm.getInt());
+  int64_t nt = llvm::divideCeil(spec.n, tn.getInt());
+  bool nm = !prog->hasAttrOfType<StringAttr>("aref.order") ||
+            prog->getAttrOfType<StringAttr>("aref.order") == "nm";
+  // The structured generator emits full quadrants and fringes in separate
+  // nests. Recover their actual output traversal instead of assuming n*Mt+m.
+  using Coord = std::pair<int64_t, int64_t>;
+  using Segment = std::pair<int64_t, int64_t>;
+  auto segments = [&](int64_t size, int64_t tile) {
+    SmallVector<Segment, 2> result;
+    if (!structured) {
+      result.emplace_back(0, llvm::divideCeil(size, tile));
+    } else {
+      if (size / tile)
+        result.emplace_back(0, size / tile);
+      if (size % tile)
+        result.emplace_back(size / tile, 1);
+    }
+    return result;
+  };
+  auto ms = segments(spec.m, tm.getInt());
+  auto ns = segments(spec.n, tn.getInt());
+  const auto &outer = nm ? ns : ms;
+  const auto &inner = nm ? ms : ns;
+  std::map<Coord, int64_t> rank;
+  for (auto [ob, oc] : outer)
+    for (auto [ib, ic] : inner)
+      for (int64_t o = ob; o < ob + oc; ++o)
+        for (int64_t i = ib; i < ib + ic; ++i)
+          rank[nm ? Coord{i, o} : Coord{o, i}] = rank.size();
+  if (rank.size() != static_cast<size_t>(mt * nt))
+    return fn.emitError("BDL GEMM cannot preserve this ARef store wait");
+
+  const auto &nodes = sim.traceGraph.nodes;
+  const auto &places = sim.schedule.placements;
+  std::map<std::pair<std::string, int64_t>, int64_t> publishedTiles;
+  for (const auto &node : nodes) {
+    auto pos = rank.find({node.m, node.n});
+    if (node.kind == "publish" && pos != rank.end())
+      publishedTiles[{node.buffer, node.generation}] = pos->second;
+  }
+  auto observable = [&](const aref::Node &node) {
+    // C -> ACC seeding is zero-cost in ARef and has no hardware task, including
+    // K=0. Its accumulator reservation still marks the beginning of the tile.
+    return !node.resource.empty() ||
+           (node.kind == "reserve" &&
+            sim.machine.resolveEngine(node.engine) == "matrix");
+  };
+  std::vector<std::set<int64_t>> taskTiles(nodes.size());
+  for (auto [id, node] : llvm::enumerate(nodes)) {
+    if (!observable(node))
+      continue;
+    if (node.kind == "reserve") {
+      auto tile = publishedTiles.find({node.buffer, node.generation});
+      if (tile != publishedTiles.end())
+        taskTiles[id].insert(tile->second);
+      continue;
+    }
+    auto pos = rank.find({node.m, node.n});
+    if (pos == rank.end())
+      continue;
+    // Structured input copies have only one trustworthy coordinate. Their
+    // matrix consumers identify all the output tiles using those copies.
+    if (node.kind != "load_a" && node.kind != "load_b")
+      taskTiles[id].insert(pos->second);
+    if (node.kind == "matmul") {
+      for (int64_t input : {node.inputA, node.inputB})
+        if (input >= 0)
+          taskTiles[input].insert(pos->second);
+    }
+  }
+
+  auto streamKey = [&](size_t id) {
+    return std::make_pair(nodes[id].engine, places[id].issuer);
+  };
+  using StreamKey = std::pair<std::string, int64_t>;
+  using TileKey = std::tuple<std::string, int64_t, int64_t>;
+  std::map<StreamKey, SmallVector<size_t>> operationsByStream;
+  std::map<TileKey, int64_t> firstPrivatePC;
+  for (auto [id, node] : llvm::enumerate(nodes)) {
+    if (!observable(node))
+      continue;
+    auto key = streamKey(id);
+    operationsByStream[key].push_back(id);
+    if (taskTiles[id].size() == 1) {
+      TileKey tileKey{key.first, key.second, *taskTiles[id].begin()};
+      auto [pos, added] = firstPrivatePC.try_emplace(tileKey, node.pc);
+      if (!added)
+        pos->second = std::min(pos->second, node.pc);
+    }
+  }
+  for (auto &[key, tasks] : operationsByStream)
+    llvm::sort(tasks,
+               [&](size_t a, size_t b) { return nodes[a].pc < nodes[b].pc; });
+
+  std::map<std::pair<std::string, int64_t>, size_t> outputStores;
+  for (auto [id, node] : llvm::enumerate(nodes))
+    if (node.kind == "store")
+      outputStores[{node.buffer, node.generation}] = id;
+
+  std::set<TileKey> observed;
+  for (size_t id = 0; id < nodes.size(); ++id) {
+    const auto &wait = nodes[id];
+    if (wait.kind != "wait_store")
+      continue;
+    // A delayed observer can depend on a newer completion of the same slot.
+    // The monotonic completion counter still proves the requested generation
+    // is complete. Recover its exact store from the channel-slot identity.
+    auto reject = [&]() {
+      return fn.emitError(
+          "BDL GEMM cannot preserve this ARef store wait dependency");
+    };
+    bool completed = llvm::any_of(wait.deps, [&](int64_t dep) {
+      if (dep < 0 || dep >= static_cast<int64_t>(nodes.size()))
+        return false;
+      const auto &node = nodes[dep];
+      return (node.kind == "release" || node.kind == "store") &&
+             node.buffer == wait.buffer && node.generation >= wait.generation;
+    });
+    auto target = outputStores.find({wait.buffer, wait.generation});
+    if (!completed || target == outputStores.end())
+      return reject();
+    const auto &store = nodes[target->second];
+    auto previous = rank.find({store.m, store.n});
+    if (previous == rank.end())
+      return reject();
+    int64_t current = previous->second + window;
+    if (current >= static_cast<int64_t>(rank.size()))
+      return reject();
+    auto key = streamKey(id);
+    if (!observed.emplace(key.first, key.second, current).second)
+      return reject();
+
+    // A standard window wait precedes the first private task of the next
+    // tile on this stream. Shared input copies may already serve other tiles.
+    auto first = firstPrivatePC.find({key.first, key.second, current});
+    if (first != firstPrivatePC.end() && first->second < wait.pc)
+      return reject();
+    const auto &tasks = operationsByStream[key];
+    auto next = llvm::upper_bound(tasks, wait.pc, [&](int64_t pc, size_t task) {
+      return pc < nodes[task].pc;
+    });
+    if (next == tasks.end() || !taskTiles[*next].count(current))
+      return reject();
+  }
+  return success();
+}
+
 // Cryptographic receipt binding the ENTIRE ARef program (including its embedded
 // abstract machine and all stream instructions) to the BDL physical plan.
 StringAttr receipt(ModuleOp module) {
@@ -162,8 +347,13 @@ FailureOr<aref::GemmSpec> source(ModuleOp module, StringRef mode,
   if (failed(checkPreservableDependencies(fn)))
     return failure();
 
-  if (simOut) {
-    if (failed(aref::simulateARefProgram(fn, *simOut)))
+  bool hasStoreWait = false;
+  fn.walk([&](aref::WaitStoreOp) { hasStoreWait = true; });
+  aref::SimulationResult localSim;
+  if (simOut || hasStoreWait) {
+    auto &sim = simOut ? *simOut : localSim;
+    if (failed(aref::simulateARefProgram(fn, sim)) ||
+        failed(checkStoreWaits(fn, *spec, sim)))
       return failure();
   }
 

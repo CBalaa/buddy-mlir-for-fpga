@@ -192,6 +192,19 @@ def validate(report, plan, data, expected):
             )
             continue
 
+        if kind == "wait_store":
+            require(
+                any(
+                    issued[d]["kind"] == "store"
+                    and issued[d]["chunk"] == task["chunk"]
+                    and issued[d]["buffer"] == task["buffer"]
+                    and issued[d]["generation"] >= task["generation"]
+                    for d in completed_deps
+                ),
+                "store wait without completed DMA writeback",
+            )
+            continue
+
         tile = task["m"], task["n"]
         row, col = tile[0] * tm, tile[1] * tn
         rows, cols = task["rows"], task["cols"]

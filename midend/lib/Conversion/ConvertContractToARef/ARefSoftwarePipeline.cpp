@@ -207,6 +207,13 @@ struct SoftwarePipelinePass
       auto policy = program->getAttrOfType<StringAttr>("aref.pipeline");
       auto window = program->getAttrOfType<IntegerAttr>("aref.window");
       auto fn = program->getParentOfType<func::FuncOp>();
+      // Split streams already allow a loader to progress before writeback.
+      // This legacy rewrite moves copies within one combined DMA stream.
+      if (llvm::any_of(program.getBody().front(), [](Operation &op) {
+            auto stream = dyn_cast<WithOp>(op);
+            return stream && stream.getEngine() == "storer";
+          }))
+        return;
       if (!policy || (policy != "both" && policy != "inter") || !window ||
           window.getInt() < 2 ||
           (fn.getNumArguments() != 3 && fn.getNumArguments() != 4))

@@ -1,6 +1,6 @@
 # ARef 优化与验证
 
-本轮参照 Triton 的 ARef 通道合并、生产者与消费者分区和软件流水展开机制，在 Buddy 的严格顺序 issuer 与 BDL Event 模型上实现可选优化。关键路径分配、BDL 提交位置和离线候选选择采用本地策略。算术保持有符号 INT8 乘法、原始 K 顺序和 INT32 低 32 位累加，ReLU 仍在完整归约后执行。各项默认保持 `legacy` 或关闭。
+本轮参照 Triton 的 ARef 通道合并、生产者与消费者分区和软件流水展开机制，在 Buddy 的严格顺序 issuer 与 BDL Event 模型上实现可选优化。关键路径分配、BDL 提交位置和离线候选选择采用本地策略。算术保持有符号 INT8 乘法、原始 K 顺序和 INT32 低 32 位累加，ReLU 仍在完整归约后执行。可选优化开关默认保持 `legacy` 或关闭。专用 `@storer` 写回流是生成器的默认分流方式。
 
 ## Triton 设计来源
 
@@ -20,7 +20,7 @@
 | 开关 | 作用 | 当前适用范围 |
 | --- | --- | --- |
 | `--convert-contract-to-aref="partition=auto"` | 根据关键路径与资源负载尝试 issuer 分配，再回放最终顺序流 | 多 issuer 的列表调度，候选严格更快时采用 |
-| `--aref-sw-pipeline` | 将下一输出块的 C 和第一对 A/B 提交提前到当前块写回之前 | 标准结构化长 K 循环，`both` 或 `inter`，`window >= 2` |
+| `--aref-sw-pipeline` | 保留软件流水 pass 调用入口 | 当前生成的 loader/storer 分流程序保持原样 |
 | `--aref-combine` | 把符合条件的独立 A、B 通道合并成 AB 元组通道 | 同深度、同生产者、同消费者、对应代相邻、单个 MMA 消费 |
 | `--bdl-map="sw-pipeline=early"` | 将重叠传递到 BDL 实际指令序 | 支持 `off`、`early`、`middle`、`late`，`--bdl-plan` 也支持 |
 
@@ -40,13 +40,15 @@
 
 ### 自动 issuer 分配
 
-列表调度、流构造和通道实例化使用相同的 owner 表。同一 ACC 归约链固定在一个 matrix issuer。共享输入的生产者保持唯一，候选重新构造相关通道。
+列表调度、流构造和通道实例化使用相同的 owner 表。同一 ACC 归约链固定在一个 matrix issuer。共享输入的生产者保持唯一，候选重新构造相关通道。`@loader` 与 `@storer` 各自从本类发射口中选择 owner，共享同一 copy 执行资源。
 
 `auto` 保留 legacy 候选，并对新的完整 IR 进行验证和严格流内顺序回放。只有候选合法且 makespan 严格下降才采用。串行、单 issuer 和超过 2048 个块面板任务的结构化路径保持原分配。抽象机器中的改善需要经过 BDL 映射后重新验证。
 
 ### 结构化循环与物理流水化
 
-高层 pass 生成预热、稳定循环和最后一块收尾。只提前下一块的 C 和第一对 A/B，其余 K 面板仍按原顺序提交。ACC、RVM、RVV 和通道深度保持不变。M/N 边缘块保留各自大小，原地 C/D 需要证明相邻块不重叠。不支持的形态保持原样。pass 应在 combine 和 stage/phase 分配之前执行。
+生成器现在把输入搬运与输出写回分成 `@loader` 和 `@storer`，用 `aref.wait_store` 保留滚动窗口约束。该等待不读取输出缓冲，也不增加读者。
+
+`--aref-sw-pipeline` 保留原匹配器和命令行入口，以兼容已有编译脚本。当前匹配器针对同一流内的 load/store 循环，不处理分开的 loader/storer，因此默认拆流程序保持原样。BDL 物理流水选项继续独立生效。
 
 物理层对于块内流水把首面板 DMA 放到 C DMA 之后、等待 C 完成之前。对于跨块流水，`early`、`middle`、`late` 选择在首面板第 1、向上取整的中点、最后一条 MMA 之后提交上一块的 ReLU 与写回。完整 Event 握手、描述符和存储生命周期仍由 BDL 验证器检查。串行、单槽和空 K 保留原序。
 

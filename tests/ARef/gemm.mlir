@@ -10,14 +10,16 @@
 // RUN: buddy-opt %t.longk --aref-assign-stage-phase --aref-lower --aref-verify -o /dev/null
 // RUN: not buddy-opt %S/../../examples/BDLv1Mini/gemm/gemm.mlir --convert-contract-to-aref 2>&1 | FileCheck %s --check-prefix=NO-CONTRACT
 
-// Three-engine (@dma, @rvm, @rvv) pipelined GEMM+ReLU using Triton-style ARef.
+// Four streams keep input and output copies on independent issuer FIFOs.
 // RELU: memref.transpose %arg1
 // RELU: aref.program machine
 // RELU: aref.create {{.*}} : <memref<
-// RELU: aref.with @dma {
+// RELU: aref.with @loader {
 // RELU: aref.put.enter
 // RELU: memref.copy
 // RELU: aref.put.exit {{.*}} [#aref.async_op<dma_load>]
+// RELU-NOT: #aref.async_op<dma_store>
+// RELU: aref.with @storer {
 // RELU: aref.get.enter
 // RELU: memref.copy
 // RELU: aref.get.exit {{.*}} [#aref.async_op<dma_store>]
@@ -45,9 +47,11 @@
 // ZERO: linalg.matmul
 // ZERO: aref.put.exit %[[ACC]], %[[TOK]] [#aref.async_op<rvm_mma>]
 
-// Ultra-long K reduction keeps structured scf.for loops in @dma and @rvm.
-// LONGK: aref.with @dma {
+// Ultra-long K reduction keeps structured scf.for loops in @loader and @rvm.
+// LONGK: aref.with @loader {
 // LONGK: scf.for
+// LONGK: aref.with @storer {
+// LONGK: aref.get.exit {{.*}} [#aref.async_op<dma_store>]
 // LONGK: aref.with @rvm {
 // LONGK: scf.for
 

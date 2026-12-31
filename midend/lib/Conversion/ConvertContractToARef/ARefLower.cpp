@@ -597,6 +597,18 @@ LogicalResult lowerARefToBarriers(func::FuncOp function) {
         fullBar->setAttr("aref.role", role);
       }
 
+      // Completion sequences are separate from Empty parity. A slow observer
+      // can therefore wait for an older generation after the slot was reused.
+      Value storeCompletion;
+      if (llvm::any_of(ref.getUsers(),
+                       [](Operation *op) { return isa<WaitStoreOp>(op); })) {
+        auto completion = InitBarrierOp::create(b, loc, barTy, 1);
+        completion->setAttr("aref.barrier_role",
+                            b.getStringAttr("store_completion"));
+        completion->setAttr("aref.initial_sequence", b.getI64IntegerAttr(-1));
+        storeCompletion = completion;
+      }
+
       SmallVector<Operation *> users(ref.getUsers().begin(),
                                      ref.getUsers().end());
       for (Operation *user : users) {
@@ -634,6 +646,18 @@ LogicalResult lowerARefToBarriers(func::FuncOp function) {
             return getExit.emitOpError("missing stage before lower");
           ArriveBarrierOp::create(ub, uLoc, emptyBar, getExit.getStage(),
                                   getExit.getAsyncOps());
+          if (storeCompletion)
+            ArriveStoreBarrierOp::create(ub, uLoc, storeCompletion,
+                                         getExit.getStage(),
+                                         getExit.getAsyncOps());
+        } else if (auto wait = dyn_cast<WaitStoreOp>(user)) {
+          Value size = arith::ConstantIndexOp::create(ub, uLoc, depth);
+          Value stage =
+              arith::RemUIOp::create(ub, uLoc, wait.getGeneration(), size);
+          Value sequence =
+              arith::DivUIOp::create(ub, uLoc, wait.getGeneration(), size);
+          WaitStoreBarrierOp::create(ub, uLoc, storeCompletion, stage,
+                                     sequence);
         } else if (auto bufOp = dyn_cast<BufferOp>(user)) {
           if (!bufOp.getStage())
             return bufOp.emitOpError("missing stage before lower");
@@ -648,7 +672,7 @@ LogicalResult lowerARefToBarriers(func::FuncOp function) {
 
       // Erase exits and buffer ops first, then enter ops, then create.
       for (Operation *user : users)
-        if (isa<PutExitOp, GetExitOp, BufferOp>(user))
+        if (isa<PutExitOp, GetExitOp, BufferOp, WaitStoreOp>(user))
           user->erase();
       // Strip any dead !aref.token loop iter_args / if results before erasing
       // the defining enter ops.

@@ -138,6 +138,48 @@ void pipeline() {
   assert(!scheduleGraphStatic(g, m, s).empty());
 }
 
+void independentStorerQueues() {
+  Machine m;
+  Resource &copy = m.resources["copy"];
+  copy.numStorers = 1;
+  copy.initiationInterval = 4;
+  copy.latency = 4;
+  m.resources["matrix"].latency = 6;
+  Graph g{{task("matrix"), task("copy", {0}), task("copy"), task("copy")}};
+  g.nodes[1].kind = "store";
+  // A waiting writeback neither blocks the loader nor gains a second unit.
+  Schedule s = runStatic(g, m);
+  assert(s.streams.at({"copy", 0}) == std::vector<int64_t>({2, 3}));
+  assert(s.streams.at({"copy", 1}) == std::vector<int64_t>({1}));
+  assert(s.placements[1].dispatch == 0 && s.placements[1].issue == 8);
+  assert(s.placements[2].issue == 0 && s.placements[3].issue == 4);
+  assert(s.placements[1].unit == s.placements[2].unit);
+  assert(s.makespan == 12 && s.throughputBound == 12);
+
+  auto streams = s.streams;
+  streams.erase({"copy", 1});
+  streams[{"copy", 0}].push_back(1);
+  assert(!simulateOrderedStreams(g, m, streams, s).empty());
+  streams[{"copy", 0}] = {2};
+  streams[{"copy", 1}] = {1, 3};
+  assert(!simulateOrderedStreams(g, m, streams, s).empty());
+
+  // A second ready load cannot use the storer queue, even if a unit is free.
+  Graph mix{{task("copy"), task("copy"), task("copy"), task("copy")}};
+  mix.nodes[2].kind = mix.nodes[3].kind = "store";
+  copy.numUnits = 4;
+  s = runStatic(mix, m);
+  assert(s.placements[0].issue == 0 && s.placements[1].issue == 1);
+  assert(s.placements[2].issue == 0 && s.placements[3].issue == 1);
+  copy.numStorers = copy.numIssuers = 2;
+  s = runStatic(mix, m);
+  for (int i = 0; i < 4; ++i)
+    assert(s.placements[i].issue == 0 && s.placements[i].issuer == i);
+
+  copy.numStorers = std::numeric_limits<int64_t>::max();
+  assert(!m.validate().empty());
+}
+
 void buffersAndModify() {
   Machine m;
   m.resources["a"].latency = 8;
@@ -202,9 +244,10 @@ void buffersAndModify() {
 int main() {
   inOrderAndStaticScheduling();
   pipeline();
+  independentStorerQueues();
   buffersAndModify();
   Machine m;
-  m.resources["copy"] = {};
+  m.resources["copy"].numStorers = 1;
   auto empty = runStatic({}, m);
   assert(empty.makespan == 0 && empty.utilization.at("copy") == 0);
 }

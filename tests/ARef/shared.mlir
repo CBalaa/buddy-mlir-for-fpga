@@ -11,7 +11,7 @@
 // CHECK: aref.create %{{.*}} {aref.role = "A"} : <memref<1x4x8xi8>>
 // CHECK: aref.create %{{.*}} {aref.role = "B"} : <memref<1x8x4xi8>>
 // CHECK: aref.create %{{.*}} {aref.role = "ACC"} : <memref<1x4x4xi32>>
-// CHECK: aref.with @dma
+// CHECK: aref.with @loader
 // CHECK: aref.with @rvm
 // CHECK-COUNT-2: linalg.matmul
 // CHECK: return

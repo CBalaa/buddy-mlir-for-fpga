@@ -8,6 +8,7 @@
 #define BUDDY_ANALYSIS_AREFMACHINE_H
 
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -25,11 +26,22 @@ struct Resource {
   int64_t latency = 1;
   int64_t initiationInterval = 1;
   int64_t rate = 0;
+  // Only the copy resource has dedicated writeback queues. The machine
+  // defaults and config readers provide one unless explicitly configured.
+  int64_t numStorers = 0;
+
+  int64_t getTotalIssuers() const { return numIssuers + numStorers; }
+  // IR indices are local to @loader or @storer. A shared resource indexes
+  // independent FIFOs by placing the storer queues after the other issuers.
+  int64_t issuerIndex(bool storer, int64_t local) const {
+    return (storer ? numIssuers : 0) + local;
+  }
 
   bool operator==(const Resource &other) const {
-    return numIssuers == other.numIssuers && numUnits == other.numUnits &&
-           issueWidth == other.issueWidth && queueDepth == other.queueDepth &&
-           maxInflight == other.maxInflight && latency == other.latency &&
+    return numIssuers == other.numIssuers && numStorers == other.numStorers &&
+           numUnits == other.numUnits && issueWidth == other.issueWidth &&
+           queueDepth == other.queueDepth && maxInflight == other.maxInflight &&
+           latency == other.latency &&
            initiationInterval == other.initiationInterval && rate == other.rate;
   }
   bool operator!=(const Resource &other) const { return !(*this == other); }
@@ -49,7 +61,7 @@ struct Machine {
 
   std::string defaultEngineFor(const std::string &resource) const {
     for (const auto &[eng, res] : engines)
-      if (res == resource)
+      if (res == resource && eng != "storer")
         return eng;
     return resource;
   }
@@ -59,11 +71,15 @@ struct Machine {
       return "expected at least one ARef resource";
     for (const auto &[resName, r] : resources) {
       if (resName.empty() || r.numIssuers < 1 || r.numUnits < 1 ||
+          (resName == "copy" ? r.numStorers < 1 : r.numStorers != 0) ||
+          r.numStorers > std::numeric_limits<int64_t>::max() - r.numIssuers ||
           r.issueWidth < 1 || r.queueDepth < 1 || r.maxInflight < 1 ||
           r.latency < 1 || r.initiationInterval < 1 || r.rate < 0)
         return "invalid ARef resource configuration: " + resName;
     }
     for (const auto &[eng, res] : engines) {
+      if (eng == "storer" && res != "copy")
+        return "ARef engine 'storer' must bind to resource 'copy'";
       if (eng.empty() || !resources.count(res))
         return "ARef engine '" + eng + "' binds to unknown resource '" + res +
                "'";
@@ -81,6 +97,8 @@ struct Node {
   int64_t work = 0, generation = 0, fromGeneration = -1, readers = 1;
   std::vector<int64_t> deps;
   int64_t inputA = -1, inputB = -1;
+
+  bool usesStorer() const { return resource == "copy" && kind == "store"; }
 };
 
 struct Graph {

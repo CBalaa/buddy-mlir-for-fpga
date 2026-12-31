@@ -53,6 +53,9 @@ mlir::LogicalResult parseMachineJson(mlir::Operation *op, llvm::StringRef text,
 llvm::json::Object machineToJson(const Machine &machine);
 mlir::FailureOr<std::string> resolveStreamResource(WithOp stream,
                                                    const Machine &machine);
+// After resolveStreamResource validates the local index, map it to the
+// resource-wide FIFO number used in schedules and replay.
+int64_t resolveStreamIssuer(WithOp stream, const Machine &machine);
 mlir::ArrayAttr makeAsyncOpArrayAttr(mlir::MLIRContext *ctx,
                                      llvm::ArrayRef<AsyncOpKind> kinds);
 llvm::SmallVector<AsyncOpKind> parseAsyncOpArrayAttr(mlir::ArrayAttr attr);

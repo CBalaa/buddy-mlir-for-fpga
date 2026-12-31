@@ -23,7 +23,8 @@ class _Index:
                 self.panels[tile].append(task)
             elif kind in ("zero", "load_c", "relu", "store"):
                 self.outputs[tile, kind] = task["id"]
-            self.work[kind] += task["work"]
+            if task["resource"]:
+                self.work[kind] += task["work"]
         for panels in self.panels.values():
             panels.sort(key=lambda t: t["k"])
 

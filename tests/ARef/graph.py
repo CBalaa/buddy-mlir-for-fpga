@@ -72,7 +72,7 @@ assert release["id"] in second["deps"]
 control = """
 func.func @control(%src: memref<4xi8>) {
   aref.program machine({resources = {copy = {latency = 4 : i64, rate = 32 : i64}}}) {
-    aref.with @dma {
+    aref.with @loader {
       %a = memref.alloca() : memref<4xi8>
       %b = memref.alloca() : memref<4xi8>
       %c = memref.alloca() : memref<4xi8>
@@ -91,10 +91,11 @@ assert y["id"] in closure(tasks, z)
 assert x["id"] not in closure(tasks, z)
 
 
-def panels(tm, depth=2):
+def panels(tm, depth=2, pipeline="both", window=3):
     report = schedule_contract(
         "examples/BDLv1Mini/gemm/panels.mlir",
-        f"pipeline=both window=3 tile-m={tm} tile-n=16 depth={depth} reuse=true",
+        f"pipeline={pipeline} window={window} tile-m={tm} tile-n=16 "
+        f"depth={depth} reuse=true",
     )
     return report["tasks"]
 
@@ -148,3 +149,24 @@ assert sum(t["kind"] == "load_b" for t in tasks) == 6
 assert at(tasks, "store", 0, 0)["id"] not in closure(
     tasks, at(tasks, "matmul", 0, 1, 0)
 )
+
+# Separating the storer must preserve the single-output window. Even though
+# A/B ring slots become empty before output writeback, the next output's
+# loads and matrix seed may start only after the previous output is stored.
+for pipeline, window in (
+    ("serial", 3),
+    ("intra", 3),
+    ("both", 1),
+    ("inter", 1),
+):
+    tasks = panels(16, pipeline=pipeline, window=window)
+    first_store = at(tasks, "store", 0, 0)
+    for kind, panel in (
+        ("load_c", -1),
+        ("load_a", 0),
+        ("load_b", 0),
+        ("matmul", 0),
+    ):
+        next_task = at(tasks, kind, 1, 0, panel)
+        assert first_store["id"] in closure(tasks, next_task)
+        assert first_store["end"] <= next_task["issue"]

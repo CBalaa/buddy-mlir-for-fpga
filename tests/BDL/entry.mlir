@@ -30,7 +30,7 @@
 // DIRECT: contract.producer = "test-frontend"
 // DIRECT: aref.program machine
 // DIRECT: aref.create
-// DIRECT: aref.with @dma
+// DIRECT: aref.with @loader
 // DIRECT: memref.copy
 // DIRECT: aref.with @rvm
 // DIRECT: linalg.matmul

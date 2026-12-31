@@ -19,7 +19,7 @@ func.func @gemm(%lhs: memref<64x256xi8>, %rhs: memref<256x32xi8>,
     %out: memref<64x32xi32>) {
   aref.program machine({
     name = "in-order-issuers-offline-estimate",
-    engines = {dma = "copy", rvm = "matrix", rvv = "vector"},
+    engines = {loader = "copy", rvm = "matrix", rvv = "vector"},
     resources = {
       copy = {num_units = 1 : i64, num_issuers = 1 : i64, queue_depth = 8 : i64, max_inflight = 12 : i64, issue_width = 1 : i64, initiation_interval = 1 : i64, latency = 4 : i64, rate = 32 : i64},
       matrix = {num_units = 1 : i64, num_issuers = 1 : i64, queue_depth = 8 : i64, max_inflight = 12 : i64, issue_width = 1 : i64, initiation_interval = 1 : i64, latency = 1 : i64, rate = 512 : i64},
@@ -36,7 +36,7 @@ func.func @gemm(%lhs: memref<64x256xi8>, %rhs: memref<256x32xi8>,
     %ch_b = aref.create %buf_b {aref.role = "B"} : <memref<1x256x32xi8>>
     %ch_acc = aref.create %buf_acc {aref.role = "ACC"} : <memref<2x32x32xi32>>
 
-    aref.with @dma {
+    aref.with @loader {
       %c_sub0 = memref.subview %out[0, 0] [32, 32] [1, 1] : memref<64x32xi32> to memref<32x32xi32, strided<[32, 1]>>
       %buf_c0, %tc0 = aref.put.enter %ch_c : <memref<2x32x32xi32>> -> memref<32x32xi32>, !aref.token
       memref.copy %c_sub0, %buf_c0 : memref<32x32xi32, strided<[32, 1]>> to memref<32x32xi32>
@@ -60,13 +60,17 @@ func.func @gemm(%lhs: memref<64x256xi8>, %rhs: memref<256x32xi8>,
       %buf_bw, %tb = aref.put.enter %ch_b : <memref<1x256x32xi8>> -> memref<256x32xi8>, !aref.token
       memref.copy %rhs, %buf_bw : memref<256x32xi8> to memref<256x32xi8>
       aref.put.exit %ch_b, %tb [#aref.async_op<dma_load>] : <memref<1x256x32xi8>>
+    }
 
+    aref.with @storer {
+      %d_sub0 = memref.subview %out[0, 0] [32, 32] [1, 1] : memref<64x32xi32> to memref<32x32xi32, strided<[32, 1]>>
       %buf_d0, %td0 = aref.get.enter %ch_acc : <memref<2x32x32xi32>> -> memref<32x32xi32>, !aref.token
-      memref.copy %buf_d0, %c_sub0 : memref<32x32xi32> to memref<32x32xi32, strided<[32, 1]>>
+      memref.copy %buf_d0, %d_sub0 : memref<32x32xi32> to memref<32x32xi32, strided<[32, 1]>>
       aref.get.exit %ch_acc, %td0 [#aref.async_op<dma_store>] : <memref<2x32x32xi32>>
 
+      %d_sub1 = memref.subview %out[32, 0] [32, 32] [1, 1] : memref<64x32xi32> to memref<32x32xi32, strided<[32, 1], offset: 1024>>
       %buf_d1, %td1 = aref.get.enter %ch_acc : <memref<2x32x32xi32>> -> memref<32x32xi32>, !aref.token
-      memref.copy %buf_d1, %c_sub1 : memref<32x32xi32> to memref<32x32xi32, strided<[32, 1], offset: 1024>>
+      memref.copy %buf_d1, %d_sub1 : memref<32x32xi32> to memref<32x32xi32, strided<[32, 1], offset: 1024>>
       aref.get.exit %ch_acc, %td1 [#aref.async_op<dma_store>] : <memref<2x32x32xi32>>
     }
 

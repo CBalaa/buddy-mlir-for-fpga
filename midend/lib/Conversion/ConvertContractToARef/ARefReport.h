@@ -62,7 +62,7 @@ public:
                   {"rows", n.rows},
                   {"cols", n.cols},
                   {"width", n.width},
-                  {"work", n.work},
+                  {"work", n.resource.empty() ? 0 : n.work},
                   {"generation", n.generation},
                   {"readers", n.readers},
                   {"deps", std::move(deps)},
@@ -79,6 +79,8 @@ public:
                   {"sequence", global(p.sequence)}};
       if (n.fromGeneration >= 0)
         item["from_generation"] = n.fromGeneration;
+      if (n.kind == "wait_store")
+        item["window"] = n.work;
       if (!n.waitReason.empty())
         item["wait_reason"] = n.waitReason;
       tasks.push_back(std::move(item));
@@ -87,7 +89,9 @@ public:
     std::map<std::string, int64_t> outstanding;
     for (int64_t i : order) {
       const auto &n = graph.nodes[i];
-      if (!n.resource.empty() || n.buffer.empty())
+      if (!n.resource.empty() || n.buffer.empty() ||
+          (n.kind != "reserve" && n.kind != "modify_enter" &&
+           n.kind != "publish" && n.kind != "acquire" && n.kind != "release"))
         continue;
       auto &remaining = outstanding[n.buffer];
       const char *state = "Consuming";

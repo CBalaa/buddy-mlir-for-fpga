@@ -106,7 +106,7 @@ with tempfile.TemporaryDirectory(prefix="buddy-e2e-") as tmp:
     assert result["simulations_by_queue_limit"]["1"]["backpressure"] > 0
     aref_text = (out / "kernel.aref.mlir").read_text()
     assert (
-        "aref.with @dma" in aref_text
+        "aref.with @loader" in aref_text
         and "aref.with @rvm" in aref_text
         and "aref.with @rvv" in aref_text
     )

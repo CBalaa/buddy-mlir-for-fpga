@@ -1,6 +1,6 @@
 # ARef 严格顺序抽象机器与多发射口模拟
 
-ARef 的抽象机器完全采用**严格按序发射（strictly in-order）**模型，取消动态乱序窗口（`out_of_order`、`issue_policy`、`window_size`）。每个发射口对应一条显式指令流（`aref.with @dma`、`aref.with @rvm`、`aref.with @rvv` 及多端口下的 `@dma[i]`）和一条按序 FIFO。一条流的队首在 `put.enter` / `get.enter` 等待环形屏障相位翻转或等待流内内存冲突消解时，仅阻塞该发射口自身，其他发射口仍可并发推进；而编译期的静态列表调度器负责在生成每条流的指令序时重排无依赖任务，消除不必要的队首阻塞（Head-of-Line Blocking）。本文所有时间和利用率均为**离线模型估算**。
+ARef 的抽象机器完全采用**严格按序发射（strictly in-order）**模型，取消动态乱序窗口（`out_of_order`、`issue_policy`、`window_size`）。每个发射口对应一条显式指令流（`aref.with @loader`、`aref.with @rvm`、`aref.with @rvv`、`aref.with @storer` 及多端口下的 `@loader[i]` / `@storer[j]`）和一条按序 FIFO。一条流的队首在 `put.enter` / `get.enter` 等待环形屏障相位翻转、等待 `aref.wait_store` 指定的写回完成或等待流内内存冲突消解时，仅阻塞该发射口自身，其他发射口仍可并发推进；而编译期的静态列表调度器负责在生成每条流的指令序时重排无依赖任务，消除不必要的队首阻塞（Head-of-Line Blocking）。本文所有时间和利用率均为**离线模型估算**。
 
 ## 比较四种策略
 
@@ -50,12 +50,12 @@ PY
 
 `tile-m`、`tile-n` 默认均为 32，`depth` 默认为 2，`window` 默认为 4。它们描述逻辑切片及并发预算。物理分块、SPM 地址、寄存器和 Event 由 [BDL 规划器](Plan.md) 分配。若要单独观察流水效果，可在四组配置中都加 `reuse=false`，排除跨块输入共享带来的搬运量差异。
 
-上述示例保留默认复用策略。理想机器上的一次**离线模型估算**如下。后两行同时受益于 B 面板共享。
+上述示例保留默认复用策略。拆出专用写回流后，理想机器上的一次**离线模型估算**如下。后两行同时受益于 B 面板共享。
 
 | 策略 | 模型周期 | 搬运单元忙碌率 | 矩阵单元忙碌率 | 向量单元忙碌率 |
 | --- | ---: | ---: | ---: | ---: |
-| `serial` | 2122 | 62.8% | 29.8% | 7.4% |
-| `intra` | 1782 | 73.6% | 35.5% | 8.9% |
+| `serial` | 2130 | 62.9% | 29.7% | 7.4% |
+| `intra` | 1790 | 73.7% | 35.3% | 8.8% |
 | `inter` | 1555 | 65.2% | 40.3% | 10.0% |
 | `both` | 1374 | 72.6% | 45.6% | 11.4% |
 
@@ -63,7 +63,7 @@ PY
 
 [转换与列表调度器](../../midend/lib/Conversion/ConvertContractToARef/ConvertContractToARef.cpp) 对已证明可分块的 GEMM 细化有效的 M、N、K 切片，构建任务与环形通道依赖图，并在编译期按各资源的单元可用时刻执行静态列表调度，生成每个 `(engine, issuer)` 的严格顺序指令流。每个乘加都依赖自己的两份输入并在 `@rvm` 独占的 `ACC` 通道上经 `aref.buffer` 跨 K 面板累加，可选 ReLU 与写回通过 `ACC → D → DDR` 的 `put.enter` / `get.enter` 通道链衔接最终结果。共享 scratch 的深度 1 约束仍然保留。
 
-默认 `order=nm` 先固定 N 再沿 M 遍历，`reuse=true` 允许同一窗口组内的输出块共享一份 B 面板。换成 `order=mn` 可沿 N 共享 A。共享组在条带边界结束，其他活跃输出无需统一排空。滚动窗口中第 `i + window` 块等待第 `i` 块的结果写回。配对的 A/B 通道若只有一个分量可共享，建图时拆成私有和共享两部分，读任务同时获得两份权限。非 GEMM 图保留原有任务粒度及依赖。
+默认 `order=nm` 先固定 N 再沿 M 遍历，`reuse=true` 允许同一窗口组内的输出块共享一份 B 面板。换成 `order=mn` 可沿 N 共享 A。共享组在条带边界结束，其他活跃输出无需统一排空。滚动窗口中第 `i + window` 块的 loader 与 RVM 通过 `aref.wait_store` 等待第 `i` 块的结果写回。输出槽位由 `@storer` 的 `get.enter → memref.copy → get.exit [dma_store]` 归还，加载流无需领取输出通道。配对的 A/B 通道若只有一个分量可共享，建图时拆成私有和共享两部分，读任务同时获得两份权限。非 GEMM 图保留原有任务粒度及依赖。
 
 `order=auto` 比较两种遍历在每条带的窗口内能省去的有效输入元素数。令 `Mt`、`Nt` 为逻辑块数，`W` 为窗口。沿 N 共享 A 可省 `(Nt - ceil(Nt/W)) × M × K`，沿 M 共享 B 可省 `(Mt - ceil(Mt/W)) × N × K`。只比较公共因子 K 以外的部分。相等、无法识别 GEMM、窗口为 1 或禁用跨块共享时选择 `nm`。该选择只依赖逻辑输入。BDL 再判断物理面板能否常驻。
 
@@ -75,6 +75,7 @@ PY
 | --- | --- | --- | --- |
 | `put.enter` | `reserve` | 当前环形级 `Empty[stage]` 满足期望相位（上一轮读者全部归还） | Producing |
 | `put.exit [#aref.async_op<...>]` | `publish` | 绑定的后台写任务（如 `dma_load`、`rvm_mma`、`rvv`）全部完成 | Full（翻转 `Full[stage]` 相位） |
+| `aref.wait_store` | `wait_store` | 指定输出通道的指定代已完成 DMA 写回 | 不改变通道状态或消费者计数，只解除所在流的等待 |
 | `aref.buffer` | — | 持有同一流内尚未 `exit` 的活跃 `!aref.token` | 复用当前已打开的环形级视图 |
 | `get.enter` | `acquire` | 当前环形级 `Full[stage]` 满足期望相位 | Consuming |
 | `get.exit [#aref.async_op<...>]` | `release` | 绑定的后台读任务全部完成 | 最后一名消费者到达后翻转 `Empty[stage]` 相位，否则仍为 Consuming |
@@ -83,20 +84,24 @@ PY
 
 ## 机器 JSON 与严格顺序发射模型
 
-[默认配置](../../examples/BDLv1Mini/machines/ideal.json) 的 `engines` 将符号引擎名（`@dma`、`@rvm`、`@rvv`）绑定到 `resources` 中的资源条目。旧版乱序字段 `issue_policy` 与 `window_size` 已彻底移除，传入时会报错拒绝。例如用以下文件把搬运端改为双单元、两个独立顺序发射口：
+[默认配置](../../examples/BDLv1Mini/machines/ideal.json) 的 `engines` 将符号引擎名（`@loader`、`@storer`、`@rvm`、`@rvv`）绑定到 `resources` 中的资源条目。旧版乱序字段 `issue_policy` 与 `window_size` 已彻底移除，传入时会报错拒绝。以下文件把搬运端改为双单元，配置两个输入发射口和一个独立写回发射口。
 
 ```json
 {
   "engines": {
-    "dma": "copy",
+    "loader": "copy",
+    "storer": "copy",
     "rvm": "matrix",
     "rvv": "vector"
   },
   "resources": {
     "copy": {
       "num_units": 2,
-      "num_issuers": 2
-    }
+      "num_issuers": 2,
+      "num_storers": 1
+    },
+    "matrix": {"num_units": 1, "num_issuers": 1},
+    "vector": {"num_units": 1, "num_issuers": 1}
   }
 }
 ```
@@ -104,13 +109,20 @@ PY
 | 字段 | 调度与模拟含义 |
 | --- | --- |
 | `num_units` | 该资源的执行单元数量，由该资源所有发射口共享 |
-| `num_issuers` | 独立顺序发射口数量，每个端口有自己的指令流 PC 和按序 FIFO |
+| `num_issuers` | 独立顺序发射口数量，对 `copy` 专指输入发射口数量，每个端口有自己的 PC 和按序 FIFO |
+| `num_storers` | 仅 `copy` 可配置的专用写回发射口数量，省略时默认为 1，编号与输入发射口分别从零开始 |
 | `issue_width` | 每个端口每个时刻最多可接纳进 FIFO、以及从队首顺序发射的任务数 |
 | `queue_depth` | 每个端口尚未发射到执行单元的 FIFO 排队上限 |
 | `max_inflight` | 每个端口排队中和执行中的任务总数上限 |
 | `latency` | 基础完成延迟 |
 | `initiation_interval` | 同一执行单元两次启动的最小间隔 |
 | `rate` | 每个单元每个时刻能处理的工作量，0 表示固定延迟和间隔 |
+
+JSON 轨迹的 `issuer` 使用同一资源内的队列编号，写回队列从 `copy.num_issuers` 开始。IR 中的 `@storer[j]` 仍独立从零编号。
+
+输入发射口与写回发射口共享 `copy.num_units` 个执行单元。它们分别排队和等待，执行带宽仍受同一资源限制。增加 `num_storers` 不会增加 `num_units`。
+
+旧 JSON 和内嵌机器属性若省略 `num_storers`，会自动补为 1，并添加 `storer → copy` 绑定。显式设置 `num_storers=0`、在其他资源上设置此字段，或把 `storer` 绑定到其他资源均会报错。输入队列编号由 `num_issuers` 检查，写回队列编号由 `num_storers` 独立检查。`@copy` 等输入引擎别名仍占用对应的输入队列，无法取得写回队列。
 
 GEMM 的 `work` 分别按搬运字节数、整数乘加次数、向量元素数计算，包含初始化和写回的有效区域。令 `d = ceil(work / rate)`，当 `rate=0` 时取 `d=0`。任务执行时长为 `latency + d`，单元再次可启动的间隔为 `max(initiation_interval, d)`。例如固定延迟 8、启动间隔 2 的单元可在 0、2、4、6 启动四个任务，并在 8、10、12、14 完成。
 
@@ -124,8 +136,9 @@ GEMM 的 `work` 分别按搬运字节数、整数乘加次数、向量元素数�
 
 完整时间线按需由 `--aref-print-schedule` 输出，无需依赖额外的调度回执属性；手动调整 `aref.with` 流内的指令顺序会真实改变模拟器的发射时刻与总周期。
 
-- `tasks` 按全局 `id` 索引，包含状态节点和等待。按 `sequence` 排序得到发射顺序。每个 `deps` 条目都指向必须先完成的任务，乘加的 `input_a`、`input_b` 指向真实搬运任务，允许多个乘加指向同一个搬运。缺省引用为 -1。`m`、`n`、`panel` 为块编号，`k` 为元素偏移，`rows`、`cols`、`width` 为有效尺寸。
-- `states` 按发射顺序记录每次状态转换后的值及 `time`。每个事件的 `id` 可直接索引 `tasks`。资源任务中的 `source` 对应原始任务序号，读权限事件中的 `source` 是配对的读者身份。
+- `tasks` 按全局 `id` 索引，包含状态节点和等待。按 `sequence` 排序得到发射顺序。每个 `deps` 条目都指向必须先完成的任务，乘加的 `input_a`、`input_b` 指向真实搬运任务，允许多个乘加指向同一个搬运。缺省引用为 -1。`m`、`n`、`panel` 为块编号，`k` 为元素偏移，`rows`、`cols`、`width` 为有效尺寸。`wait_store` 是零耗时控制节点，`resource` 为空、`work=0`，其窗口大小另存于 `window`，不计入搬运或计算工作量。
+- `issuer` 为资源内部的 FIFO 编号。输入队列占据 `[0, num_issuers)`，写回队列占据 `[num_issuers, num_issuers + num_storers)`。例如两个输入队列配置下，IR 的 `@storer[0]` 在 JSON 中为 `engine="storer", issuer=2`。HTML 时间线会转换回 IR 的本地编号显示。
+- `states` 按发射顺序记录预留、发布、领取和归还后的状态及 `time`，包括原地修改的 `modify_enter`。每个事件的 `id` 可直接索引 `tasks`。`wait_store` 不出现在此数组中，也不会改变 `remaining`。资源任务中的 `source` 对应原始任务序号，读权限事件中的 `source` 是配对的读者身份。
 - `metrics` 包含 `offline_estimate=true` 和 `board_run=false`。`makespan` 是最后完成时间，`critical_path` 是依赖最长路径，`throughput_bound` 按资源汇总每个任务的不可重叠时间（启动间隔与任务时长的较小值），除以单元数向上取整，再取各资源中的最大值。这两个下界都可能低于实际调度长度。
 - `utilization` 先对每个单元的执行时间区间取并集，再把各单元的忙碌时间之和除以 `num_units × makespan`。`throughput_utilization` 按 `总工作量 / (rate × num_units × makespan)` 计算。固定延迟模式用被占用的启动间隔代替工作量与速率之比，截断到本次观测区间。空图的两项利用率均为零。
 - `stalls` 记录每轮发射后各端口持续承受的压力，按端口时间累积。`fifo` 和 `inflight` 表示队列或在途额度耗尽，`unit` 表示执行单元不可用，`buffer` 和 `dependency` 表示等候通道或其他依赖。接纳压力可与发射阻塞并存，各项不能直接相加。

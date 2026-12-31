@@ -1,7 +1,7 @@
 # RUN: %PYTHON %s
 #
 # Licensed under the Apache License, Version 2.0. See LICENSE for details.
-"""Pipeline the first panel of the next structured tile before writeback."""
+"""Keep split structured loader/storer pipelines stable under the legacy pass."""
 
 import json
 import os
@@ -56,8 +56,15 @@ def check(layout, initial, relu, order, pipeline, depth=2):
     )
     plain = run(plain, verify).stdout
     after = run(plain, sw, verify).stdout
-    assert plain != after and run(after, sw).stdout == after
-    assert after.split("aref.with @rvm")[1] == plain.split("aref.with @rvm")[1]
+    assert plain == after and run(after, sw).stdout == after
+    assert plain.count("aref.with @storer") == 1
+    loader, rest = plain.split("aref.with @loader", 1)[1].split(
+        "aref.with @storer"
+    )
+    storer, _ = rest.split("aref.with @rvm")
+    assert "<dma_store>" not in loader
+    assert "<dma_load>" not in storer
+    assert "aref.wait_store" in loader
     plan = {
         "m": m,
         "n": n,
@@ -75,27 +82,28 @@ def check(layout, initial, relu, order, pipeline, depth=2):
         checked = aref_replay.validate(report, plan, data, expected)
         assert checked["matched"] == m * n
         reports.append(report)
-        copies = sorted(
-            (t for t in report["tasks"] if t["resource"] == "copy"),
-            key=lambda t: t["sequence"],
-        )
-        first_store = next(
-            i for i, t in enumerate(copies) if t["kind"] == "store"
-        )
+        loads = [
+            t
+            for t in sorted(report["tasks"], key=lambda t: t["sequence"])
+            if t["kind"] in ("load_c", "load_a", "load_b")
+        ]
         seed = ["load_c"] if plan["init"] else []
         prefix = seed + ["load_a", "load_b"] * 4
-        if flags:
-            prefix += seed + ["load_a", "load_b"]
-            assert copies[first_store - 1]["panel"] == 0
-        assert [t["kind"] for t in copies[:first_store]] == prefix
-        assert copies[-1]["kind"] == "store"
+        assert [t["kind"] for t in loads[: len(prefix)]] == prefix
+        copy_tasks = [t for t in report["tasks"] if t["resource"] == "copy"]
+        assert all(t["engine"] == "loader" for t in loads)
+        assert all(
+            t["engine"] == "storer" for t in copy_tasks if t["kind"] == "store"
+        )
     before, pipelined = [r["metrics"] for r in reports[:2]]
     assert pipelined["task_count"] == before["task_count"]
-    assert pipelined["makespan"] < before["makespan"]
+    assert pipelined["makespan"] == before["makespan"]
     lowered = run(
         after, combine, stage, verify, functional, "--aref-lower", verify
     ).stdout
     assert "!aref.token" not in lowered
+    assert "aref.wait_store " not in lowered
+    assert "aref.wait_store_barrier" in lowered
     run(
         after,
         combine,
@@ -126,11 +134,39 @@ plain = check("kn", "inplace", True, "nm", "both")
 check("nk", "zero", False, "mn", "both")
 check("strided", "separate", True, "nm", "inter")
 check("nk", "inplace", False, "mn", "both", depth=1)
+check("kn", "inplace", True, "nm", "intra")
+check("kn", "zero", False, "mn", "serial")
 
 # Check the actual large shape, including the two-tile (one steady step)
 # boundary and the full, tail-free K loop.
 long_k = convert(16, 32, 32800, "kn", "inplace", False, "mn", "both")
-assert run(long_k, sw, functional).stdout != long_k
+assert run(long_k, sw, functional).stdout == long_k
+
+# Zero-K structured output still has a storer, including when no DMA loader
+# exists. Shorten the output loop after selecting the structured path.
+for initial, relu in (("zero", False), ("zero", True), ("separate", True)):
+    for pipeline in ("both", "intra"):
+        large = convert(16, 32800, 0, "kn", initial, relu, "mn", pipeline)
+        small = large.replace("32800", "48").replace(
+            "constant 2050 : index", "constant 3 : index"
+        )
+        result = run(small, verify, functional, "--aref-print-schedule")
+        plan = {
+            "m": 16,
+            "n": 48,
+            "k": 0,
+            "nk": False,
+            "init": initial != "zero",
+            "relu": relu,
+        }
+        data = gemm.inputs(plan, 42)
+        checked = aref_replay.validate(
+            json.loads(result.stderr), plan, data, gemm.reference(plan, *data)
+        )
+        assert checked["matched"] == 16 * 48
+        assert (initial != "zero") == ("aref.with @loader" in small)
+        assert "aref.with @storer" in small
+        run(small, sw, combine, stage, verify, "--aref-lower", verify)
 
 # Preserve existing schedules, explicit stage operands and disallowed
 # cross-output overlap. Skip unproven in-place disjointness.
@@ -154,4 +190,5 @@ bad = subprocess.run(
     capture_output=True,
     text=True,
 )
-assert bad.returncode == 1 and "requires put.exit" in bad.stderr
+assert bad.returncode == 1
+assert "requires a @storer consumer with dma_store completion" in bad.stderr

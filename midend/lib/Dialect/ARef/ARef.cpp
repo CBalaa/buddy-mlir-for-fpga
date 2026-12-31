@@ -153,6 +153,7 @@ namespace {
 using Field = int64_t Resource::*;
 constexpr std::pair<StringLiteral, Field> kResourceFields[] = {
     {"num_issuers", &Resource::numIssuers},
+    {"num_storers", &Resource::numStorers},
     {"num_units", &Resource::numUnits},
     {"issue_width", &Resource::issueWidth},
     {"queue_depth", &Resource::queueDepth},
@@ -163,8 +164,16 @@ constexpr std::pair<StringLiteral, Field> kResourceFields[] = {
 };
 
 void populateDefaultEngines(Machine &machine) {
+  // Older machine descriptions specify only the input issuer count.
+  // Adding the output queue does not change the number of execution units.
+  if (auto it = machine.resources.find("copy");
+      it != machine.resources.end() && !it->second.numStorers)
+    it->second.numStorers = 1;
   constexpr std::pair<StringLiteral, StringLiteral> kDefaults[] = {
-      {"dma", "copy"}, {"rvm", "matrix"}, {"rvv", "vector"}};
+      {"loader", "copy"},
+      {"storer", "copy"},
+      {"rvm", "matrix"},
+      {"rvv", "vector"}};
   for (auto [eng, res] : kDefaults) {
     if (machine.resources.count(res.str()) && !machine.engines.count(eng.str()))
       machine.engines[eng.str()] = res.str();
@@ -174,6 +183,29 @@ void populateDefaultEngines(Machine &machine) {
 LogicalResult requireStreamScope(Operation *op) {
   if (!op->getParentOfType<WithOp>())
     return op->emitOpError("must reside inside an 'aref.with' stream");
+  return success();
+}
+
+LogicalResult verifyStoreCompletionBarrier(Operation *op, Value barrier,
+                                           Value stage) {
+  if (failed(requireStreamScope(op)))
+    return failure();
+  auto init = barrier.getDefiningOp<InitBarrierOp>();
+  auto program = op->getParentOfType<ProgramOp>();
+  if (!init || !program || init->getParentOp() != program.getOperation())
+    return op->emitOpError("requires a store-completion barrier declared in "
+                           "the same aref.program");
+  auto role = init->getAttrOfType<StringAttr>("aref.barrier_role");
+  auto initial = init->getAttrOfType<IntegerAttr>("aref.initial_sequence");
+  if (!role || role.getValue() != "store_completion" || !initial ||
+      initial.getInt() != -1 || init.getArrivalCountAttr().getInt() != 1)
+    return op->emitOpError(
+        "requires a store-completion barrier with count(1) and initial "
+        "sequence -1");
+  if (auto c = stage.getDefiningOp<arith::ConstantIndexOp>();
+      c && (c.value() < 0 ||
+            c.value() >= cast<BarrierType>(barrier.getType()).getDepth()))
+    return op->emitOpError("store-completion stage is out of bounds");
   return success();
 }
 
@@ -239,7 +271,8 @@ DictionaryAttr buddy::aref::machineToAttr(MLIRContext *ctx,
   for (const auto &[name, r] : machine.resources) {
     NamedAttrList fields;
     for (auto [key, member] : kResourceFields)
-      fields.set(key, b.getI64IntegerAttr(r.*member));
+      if (key != "num_storers" || name == "copy")
+        fields.set(key, b.getI64IntegerAttr(r.*member));
     resources.set(name, fields.getDictionary(ctx));
   }
   top.set("resources", resources.getDictionary(ctx));
@@ -291,6 +324,7 @@ LogicalResult buddy::aref::parseMachineAttr(Operation *op, DictionaryAttr attr,
           });
           auto val = dyn_cast<IntegerAttr>(f.getValue());
           if (it == std::end(kResourceFields) || !val ||
+              (fName == "num_storers" && resName != "copy") ||
               !val.getType().isSignlessInteger(64) ||
               val.getInt() < (fName == "rate" ? 0 : 1))
             return op->emitError("invalid ARef machine field ")
@@ -366,6 +400,7 @@ LogicalResult buddy::aref::parseMachineJson(Operation *op, StringRef text,
       });
       auto n = val.getAsInteger();
       if (it == std::end(kResourceFields) || !n ||
+          (fName == "num_storers" && resName != "copy") ||
           *n < (fName == "rate" ? 0 : 1))
         return op->emitError("invalid ARef machine field ")
                << resName << "." << fName;
@@ -383,7 +418,8 @@ llvm::json::Object buddy::aref::machineToJson(const Machine &machine) {
   for (const auto &[name, r] : machine.resources) {
     llvm::json::Object obj;
     for (auto [key, member] : kResourceFields)
-      obj[key] = r.*member;
+      if (key != "num_storers" || name == "copy")
+        obj[key] = r.*member;
     resources[name] = std::move(obj);
   }
   llvm::json::Object out;
@@ -406,12 +442,20 @@ FailureOr<std::string> buddy::aref::resolveStreamResource(WithOp stream,
     return stream.emitOpError("unknown ARef engine '@")
            << stream.getEngine() << "'";
   int64_t idx = stream.getIssuer();
-  int64_t limit = m.resources.at(res).numIssuers;
+  const Resource &r = m.resources.at(res);
+  bool storer = stream.getEngine() == "storer";
+  int64_t limit = storer ? r.numStorers : r.numIssuers;
   if (idx < 0 || idx >= limit)
     return stream.emitOpError("issuer index ")
-           << idx << " out of bounds for resource '" << res
-           << "' (num_issuers = " << limit << ")";
+           << idx << " out of bounds for resource '" << res << "' ("
+           << (storer ? "num_storers" : "num_issuers") << " = " << limit << ")";
   return res;
+}
+
+int64_t buddy::aref::resolveStreamIssuer(WithOp stream, const Machine &m) {
+  if (stream.getEngine() == "storer")
+    return m.resources.at("copy").issuerIndex(true, stream.getIssuer());
+  return stream.getIssuer();
 }
 
 //===----------------------------------------------------------------------===//
@@ -436,7 +480,8 @@ LogicalResult ProgramOp::verify() {
       auto res = resolveStreamResource(stream, m);
       if (failed(res))
         return failure();
-      if (!seenIssuers.emplace(*res, stream.getIssuer()).second)
+      int64_t index = resolveStreamIssuer(stream, m);
+      if (!seenIssuers.emplace(*res, index).second)
         return stream.emitOpError("duplicate ARef issuer stream for resource '")
                << *res << "'[" << stream.getIssuer() << "]";
     } else if (isa<CreateOp, InitBarrierOp>(op)) {
@@ -576,6 +621,37 @@ LogicalResult GetExitOp::verify() {
     return failure();
   if (getAsyncOps().empty())
     return emitOpError("expected at least one #aref.async_op attribute");
+  return success();
+}
+
+LogicalResult WaitStoreOp::verify() {
+  if (failed(requireStreamScope(*this)))
+    return failure();
+  if (getWindowAttr().getInt() <= 0)
+    return emitOpError("expected positive output window");
+  if (auto c = getGeneration().getDefiningOp<arith::ConstantIndexOp>();
+      c && c.value() < 0)
+    return emitOpError("expected nonnegative output generation");
+  return success();
+}
+
+LogicalResult WaitStoreBarrierOp::verify() {
+  if (failed(verifyStoreCompletionBarrier(*this, getBarrier(), getStage())))
+    return failure();
+  if (auto c = getGeneration().getDefiningOp<arith::ConstantIndexOp>();
+      c && c.value() < 0)
+    return emitOpError("expected nonnegative store-completion sequence");
+  return success();
+}
+
+LogicalResult ArriveStoreBarrierOp::verify() {
+  if (failed(verifyStoreCompletionBarrier(*this, getBarrier(), getStage())))
+    return failure();
+  if (getAsyncOps().empty() ||
+      !llvm::all_of(parseAsyncOpArrayAttr(getAsyncOps()), [](AsyncOpKind kind) {
+        return kind == AsyncOpKind::DMAStore;
+      }))
+    return emitOpError("expected only DMA store completions");
   return success();
 }
 

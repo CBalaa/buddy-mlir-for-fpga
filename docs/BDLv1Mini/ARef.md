@@ -1,6 +1,6 @@
 # 从 Tile IR 到 Triton 风格 ARef 多发射口顺序流
 
-Kernel Contract v1 描述由同步程序恢复的任务和内容版本。`--convert-contract-to-aref` 在静态列表调度后，直接输出内嵌[严格顺序抽象机器](ARefMachine.md)的 `aref.program machine(...)`，并按硬件发射口显式分流为 `aref.with @dma`、`aref.with @rvm` 和 `aref.with @rvv`。跨流同步对标上游 Triton `NVWS`（Blackwell `SM100` `nvws.aref` + `TMEM` 累加器模型），由显式多缓冲存储上的 `aref.create`、`put.enter`/`put.exit`、`get.enter`/`get.exit`、`aref.buffer` 及硬件完成属性 `#aref.async_op<...>` 承载；既可经 `--aref-assign-stage-phase` 与 `--aref-lower` 降级为奇偶相位环形屏障（`!aref.barrier<S>`），也可由 [BDL 映射](Wavefront.md)折叠到共享 E6 发射口、物理槽位和 Event 握手。
+Kernel Contract v1 描述由同步程序恢复的任务和内容版本。`--convert-contract-to-aref` 在静态列表调度后，直接输出内嵌[严格顺序抽象机器](ARefMachine.md)的 `aref.program machine(...)`，并按硬件发射口显式分流为 `aref.with @loader`、`aref.with @rvm`、可选的 `aref.with @rvv` 与专用写回流 `aref.with @storer`。跨流同步对标上游 Triton `NVWS`（Blackwell `SM100` `nvws.aref` + `TMEM` 累加器模型），由显式多缓冲存储上的 `aref.create`、`put.enter`/`put.exit`、`get.enter`/`get.exit`、`aref.buffer` 及硬件完成属性 `#aref.async_op<...>` 承载；既可经 `--aref-assign-stage-phase` 与 `--aref-lower` 降级为奇偶相位环形屏障（`!aref.barrier<S>`），也可由 [BDL 映射](Wavefront.md)折叠到共享 E6 发射口、物理槽位和 Event 握手。
 
 可选的通道合并、issuer 分配和循环流水化见 [ARef 优化与验证](ARefOptimizations.md)。
 
@@ -23,7 +23,7 @@ mkdir -p "$out"
   --aref-lower --aref-verify -o "$out/aref.lowered.mlir"
 ```
 
-改用 `gemm.mlir` 可以从普通二维 `linalg.matmul` 开始。用 `relu.mlir` 观察 `@dma`、`@rvm`、`@rvv` 三条顺序流之间的 `C → ACC → D → DDR` 跨流通道交接、转置 B、K 尾块及有符号 ReLU。用 `zero.mlir` 查看在 `@rvm` 上通过 `put.enter → linalg.fill → aref.buffer → put.exit` 初始化累加器。统一工具会保留逐阶段 IR 和验证结果。
+改用 `gemm.mlir` 可以从普通二维 `linalg.matmul` 开始。用 `relu.mlir` 观察 `@loader`、`@rvm`、`@rvv`、`@storer` 四类顺序流之间的 `C → ACC → D → DDR` 跨流通道交接、转置 B、K 尾块及有符号 ReLU。用 `zero.mlir` 查看在 `@rvm` 上通过 `put.enter → linalg.fill → aref.buffer → put.exit` 初始化累加器。统一工具会保留逐阶段 IR 和验证结果。
 
 ```bash
 python3 examples/BDLv1Mini/tools/bdl.py examples/BDLv1Mini/gemm/relu.mlir \
@@ -59,14 +59,14 @@ python3 examples/BDLv1Mini/tools/bdl.py tests/KernelContract/Inputs/kernel.contr
 
 ## 分流语法与 Triton 风格环形通道协议
 
-`!aref.ref<memref<S x ...> (, memref<S x ...>)*>` 将一个或多个共享前导级数维度 `S` 的多缓冲 `memref.alloc`/`memref.alloca` 封装为异步环形通道；`!aref.token` 仅作为编译期配对句柄，将同一条流内的 `enter`、`aref.buffer` 与 `exit`（含跨 `scf.for`/`scf.if` 携带的累加器句柄）静态关联，在 `--aref-lower` 后完全消除。流内直接书写原生的 `memref.copy`、`linalg.fill`、`linalg.matmul` 与 `linalg.generic`，无需包装算子或显式 `wait`。可执行的双消费者广播、单槽两轮复用及 `AB` 捆绑降级样例位于 `tests/ARef/readers.mlir` 与 `tests/ARef/lower-aref.mlir`。
+`!aref.ref<memref<S x ...> (, memref<S x ...>)*>` 将一个或多个共享前导级数维度 `S` 的多缓冲 `memref.alloc`/`memref.alloca` 封装为异步环形通道；`!aref.token` 仅作为编译期配对句柄，将同一条流内的 `enter`、`aref.buffer` 与 `exit`（含跨 `scf.for`/`scf.if` 携带的累加器句柄）静态关联，在 `--aref-lower` 后完全消除。生成的 GEMM 中，`@loader` 只把 DDR 输入搬入局部缓冲，`@storer` 只把最终结果搬回 DDR。`@rvm` 可以复制 C 到 ACC 并执行矩阵计算，`@rvv` 执行可选后处理。同一条顺序流不混合 DMA 与 MMA。流内直接书写原生的 `memref.copy`、`linalg.fill`、`linalg.matmul` 与 `linalg.generic`，无需包装算子或显式 `wait`。可执行的双消费者广播、单槽两轮复用及 `AB` 捆绑降级样例位于 `tests/ARef/readers.mlir` 与 `tests/ARef/lower-aref.mlir`。
 
 ```mlir
 func.func @handoff(%c_in: memref<32x32xi32>, %d_out: memref<32x32xi32>) {
   aref.program machine({
-    engines = {dma = "copy", rvv = "vector"},
+    engines = {loader = "copy", storer = "copy", rvv = "vector"},
     resources = {
-      copy = {num_units = 1 : i64, num_issuers = 1 : i64, latency = 4 : i64, rate = 32 : i64},
+      copy = {num_units = 1 : i64, num_issuers = 1 : i64, num_storers = 1 : i64, latency = 4 : i64, rate = 32 : i64},
       vector = {num_units = 1 : i64, num_issuers = 1 : i64, latency = 1 : i64, rate = 8 : i64}
     }
   }) {
@@ -75,11 +75,13 @@ func.func @handoff(%c_in: memref<32x32xi32>, %d_out: memref<32x32xi32>) {
     %ch_c = aref.create %buf_c {aref.role = "C"} : <memref<1x32x32xi32>>
     %ch_d = aref.create %buf_d {aref.role = "D"} : <memref<1x32x32xi32>>
 
-    aref.with @dma {
+    aref.with @loader {
       %c_slot, %wtok = aref.put.enter %ch_c : <memref<1x32x32xi32>> -> memref<32x32xi32>, !aref.token
       memref.copy %c_in, %c_slot : memref<32x32xi32> to memref<32x32xi32>
       aref.put.exit %ch_c, %wtok [#aref.async_op<dma_load>] : <memref<1x32x32xi32>>
+    }
 
+    aref.with @storer {
       %d_slot, %rtok = aref.get.enter %ch_d : <memref<1x32x32xi32>> -> memref<32x32xi32>, !aref.token
       memref.copy %d_slot, %d_out : memref<32x32xi32> to memref<32x32xi32>
       aref.get.exit %ch_d, %rtok [#aref.async_op<dma_store>] : <memref<1x32x32xi32>>
@@ -105,6 +107,12 @@ func.func @handoff(%c_in: memref<32x32xi32>, %d_out: memref<32x32xi32>) {
 }
 ```
 
+`@loader[i]` 和 `@storer[j]` 各有独立的 PC 与 FIFO，索引分别从零开始。`copy.num_issuers` 配置输入流数量，`copy.num_storers` 配置写回流数量，默认写回流数为 1。两类发射口共享 `copy.num_units` 指定的执行单元，拆流不会增加 DMA 执行带宽。
+
+ARef 若在 `@loader` 或其输入引擎别名中写回 DDR，`--aref-verify` 会拒绝并提示重新生成或拆流。迁移时应把输出通道的 `get.enter`、SPM 到 DDR 的 `memref.copy` 和 `get.exit [dma_store]` 一起移到 `@storer`。旧机器配置省略 `num_storers` 时会自动补为 1。
+
+滚动窗口需要等待较早输出的写回时，生成器在 `@loader` 和 `@rvm` 中插入 `aref.wait_store %out, %generation`。它等待该输出通道零基编号 `generation` 对应的 DMA 写回完成，只阻塞所在发射口，不领取槽位，也不增加消费者。普通槽位复用仍由原有的 `put.enter` / `get.exit` 保障。该操作把独立写回流完成后的窗口约束显式传给其他流。可选的 `window(W)` 记录同一输出通道上的窗口距离，默认值为 1。列表生成路径每条 lane 有自己的输出通道，距离为 1，结构化路径共用输出通道，距离为有效窗口大小。该参数帮助 BDL 验证标准窗口依赖，实际等待对象仍由 `generation` 指定。屏障降级后使用独立的 store-completion 计数，每槽记录已完成的零基代号，初值为 -1。等待条件是完成代号不小于目标代号，避免较晚观察者漏掉一次奇偶相位翻转。原有 Empty / Full 屏障继续使用奇偶相位。
+
 每个 `S` 级环形通道对应一组 `Empty[0..S-1]` 与 `Full[0..S-1]` 奇偶相位屏障（初始相位均为 `1`）：
 
 - `put.enter` 阻塞当前发射口直至当前环形级的 `Empty[stage]` 到达期望奇偶相位，返回降维后的槽位视图与 `!aref.token`；`put.exit [#aref.async_op<...>]` 将 `Full[stage]` 的到达绑定到对应引擎的硬件完成机制（`dma_load`、`rvm_mma` 或 `rvv`）。
@@ -128,10 +136,10 @@ func.func @handoff(%c_in: memref<32x32xi32>, %d_out: memref<32x32xi32>) {
 
 在 `panels.mlir` 中，`depth=2` 允许第 1 代搬运在槽 1 上与槽 0 的第 0 代矩阵任务重叠；第 2 代复用槽 0 时自动等待第 0 代的 `get.exit` 完成回调。对于源 Contract 中跨循环迭代复用的外部共享暂存区，转换器会自动将对应通道深度收敛为 `1`，防止提前覆写。超大规模网格或超长 K 归约会自动生成结构化的外层 Tile / 内层 K `scf.for` 循环以保持 IR 紧凑。详见 [任务图测试](../../tests/ARef/graph.py)、[shared.mlir](../../tests/ARef/shared.mlir) 与 [unrolled.mlir](../../tests/ARef/unrolled.mlir)。
 
-`--bdl-map` 直接模拟并投影已排程的 `aref.program`，用 `bdl.mapped_from` 摘要把完整的 `aref.program`（含内嵌机器配置与各流指令序）与 `bdl.plan` 加密绑定。具体映射见[跨块流水](Wavefront.md)。模板无法保留的 `#aref.async_op<none>` 立即发布、流内私有暂存缓冲或非 GEMM 伪同步通道会触发诊断，这类图仍可在 ARef 层验证与仿真。
+`--bdl-map` 直接模拟并投影已排程的 `aref.program`，用 `bdl.mapped_from` 摘要把完整的 `aref.program`（含内嵌机器配置与各流指令序）与 `bdl.plan` 加密绑定。具体映射见[跨块流水](Wavefront.md)。生成器的标准写回窗口等待由 BDL 现有物理槽位与写回排程实现。额外的手写等待只有在能够证明其依赖也被物理模板保留时才允许映射。模板无法保留的 `#aref.async_op<none>` 立即发布、流内私有暂存缓冲或非 GEMM 伪同步通道会触发诊断，这类图仍可在 ARef 层验证与仿真。
 
 ## Triton 算法复用与新前端接入
 
-参考 Triton 仓库的 `third_party/nvidia/lib/Dialect/NVWS/`（`NVWSOps.td`、`InsertAref.cpp`、`InsertTmemAref.cpp`、`AssignStagePhase.cpp` 与 `LowerAref.cpp`）。Buddy 直接对齐 `NVWS` 的 `aref.create` / `put.enter` / `put.exit` / `get.enter` / `get.exit` / `aref.buffer` 原语、`#aref.async_op<...>` 完成语义以及奇偶相位环形屏障降级流水线（`--aref-assign-stage-phase` → `--aref-lower`），并以 `aref.with @dma/@rvm/@rvv` 表达异构按序发射口分流。构建无需链接 Triton、NVVM 或 GPU 方言。未来 TTIR 前端可先将 dot、load、store 和 mask 还原为有明确布局、边界与生命周期的 Tile IR，经现有 Contract v1 校验后复用这一入口。当前尚无直接解析 TTIR 的功能。
+参考 Triton 仓库的 `third_party/nvidia/lib/Dialect/NVWS/`（`NVWSOps.td`、`InsertAref.cpp`、`InsertTmemAref.cpp`、`AssignStagePhase.cpp` 与 `LowerAref.cpp`）。Buddy 直接对齐 `NVWS` 的 `aref.create` / `put.enter` / `put.exit` / `get.enter` / `get.exit` / `aref.buffer` 原语、`#aref.async_op<...>` 完成语义以及奇偶相位环形屏障降级流水线（`--aref-assign-stage-phase` → `--aref-lower`），并以 `aref.with @loader/@rvm/@rvv/@storer` 表达异构按序发射口分流。构建无需链接 Triton、NVVM 或 GPU 方言。未来 TTIR 前端可先将 dot、load、store 和 mask 还原为有明确布局、边界与生命周期的 Tile IR，经现有 Contract v1 校验后复用这一入口。当前尚无直接解析 TTIR 的功能。
 
 扩展到新算子时，先在 `midend/lib/Analysis/ARefGemm.cpp` 旁添加独立语义识别，再在 `midend/lib/Conversion/ConvertContractToARef/` 中定义生产者、消费者和跨迭代依赖。只有能够证明同步展开等价、最后读取完成和设备资源约束的候选才应进入目标路径。

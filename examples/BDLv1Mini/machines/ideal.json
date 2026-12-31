@@ -1,13 +1,14 @@
 {
   "name": "in-order-issuers-offline-estimate",
   "engines": {
-    "dma": "copy",
+    "loader": "copy",
+    "storer": "copy",
     "rvm": "matrix",
     "rvv": "vector"
   },
   "resources": {
     "copy": {
-      "num_units": 1, "num_issuers": 1, "issue_width": 1,
+      "num_units": 1, "num_issuers": 1, "num_storers": 1, "issue_width": 1,
       "queue_depth": 8, "max_inflight": 12,
       "latency": 4, "rate": 32, "initiation_interval": 1
     },

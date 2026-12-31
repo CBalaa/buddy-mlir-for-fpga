@@ -19,12 +19,12 @@ QUEUE_IR = """
 func.func @queue(%src: memref<8xi8>) {
   aref.program machine({
     name = "queue-test",
-    engines = {dma = "copy"},
+    engines = {loader = "copy"},
     resources = {
       copy = {num_units = 1 : i64, num_issuers = 1 : i64, queue_depth = 8 : i64, max_inflight = 12 : i64, issue_width = 1 : i64, initiation_interval = 1 : i64, latency = 8 : i64, rate = 0 : i64}
     }
   }) {
-    aref.with @dma {
+    aref.with @loader {
       %a = memref.alloca() : memref<8xi8>
       %b = memref.alloca() : memref<8xi8>
       %c = memref.alloca() : memref<8xi8>
@@ -79,6 +79,11 @@ def simulate_with(ir_text, machine_obj=None, error=None):
 # 1. Strict in-order head-of-line blocking: copy(%a -> %b) sits at the FIFO head
 # until tick 8, preventing independent copies to %c and %d from bypassing it.
 ordered = simulate_with(QUEUE_IR)
+assert ordered["machine"]["engines"]["loader"] == "copy"
+assert "dma" not in ordered["machine"]["engines"]
+assert ordered["machine"]["engines"]["storer"] == "copy"
+assert ordered["machine"]["resources"]["copy"]["num_storers"] == 1
+assert ordered["machine"]["resources"]["copy"]["num_units"] == 1
 assert [t["issue"] for t in ordered["tasks"] if t["kind"] == "copy"] == [
     0,
     8,
@@ -173,10 +178,18 @@ with tempfile.TemporaryDirectory() as tmp:
 
 replayed = simulate_with(lowered.stdout)
 assert replayed == first_report
-assert {t["issuer"] for t in replayed["tasks"] if t["resource"] == "copy"} == {
-    0,
-    1,
-}
+assert first_report["machine"]["engines"]["loader"] == "copy"
+assert "dma" not in first_report["machine"]["engines"]
+assert 'loader = "copy"' in lowered.stdout
+assert "aref.with @loader" in lowered.stdout
+assert "@dma" not in lowered.stdout
+assert 'storer = "copy"' in lowered.stdout
+assert "num_storers = 1 : i64" in lowered.stdout
+copies = [t for t in replayed["tasks"] if t["resource"] == "copy"]
+assert {t["issuer"] for t in copies if t["engine"] == "loader"} == {0, 1}
+# Reports retain the resource-wide FIFO indices used in schedule placements.
+assert {t["issuer"] for t in copies if t["engine"] == "storer"} == {2}
+assert all((t["engine"] == "storer") == (t["kind"] == "store") for t in copies)
 
 # Incompatible topology override (shrinking num_issuers from 2 to 1) is rejected.
 simulate_with(
@@ -193,6 +206,7 @@ simulate_with(
 for field, value, expected_err in (
     ("num_units", 0, "invalid ARef machine field copy.num_units"),
     ("num_issuers", -1, "invalid ARef machine field copy.num_issuers"),
+    ("num_storers", 0, "invalid ARef machine field copy.num_storers"),
     ("issue_width", 0, "invalid ARef machine field copy.issue_width"),
     ("queue_depth", 0, "invalid ARef machine field copy.queue_depth"),
     ("max_inflight", 0, "invalid ARef machine field copy.max_inflight"),
@@ -212,6 +226,32 @@ for field, value, expected_err in (
         QUEUE_IR,
         {"resources": {"copy": {field: value}}},
         error=expected_err,
+    )
+
+simulate_with(
+    QUEUE_IR,
+    {"resources": {"copy": {}, "matrix": {"num_storers": 1}}},
+    error="invalid ARef machine field matrix.num_storers",
+)
+simulate_with(
+    QUEUE_IR,
+    {"engines": {"storer": "matrix"}, "resources": {"copy": {}, "matrix": {}}},
+    error="engine 'storer' must bind to resource 'copy'",
+)
+
+# A loader alias still occupies the same FIFO. Only @storer uses the
+# separate set of output indices. Neither can use the other's spare indices.
+for stream, error in (
+    ("@copy", "duplicate ARef issuer stream"),
+    ("@loader[1]", "num_issuers = 1"),
+    ("@storer[1]", "num_storers = 1"),
+    ("@storer {} aref.with @storer[0]", "duplicate ARef issuer stream"),
+):
+    run(
+        QUEUE_IR.replace(
+            "aref.with @loader", f"aref.with {stream} {{}} aref.with @loader"
+        ),
+        error=error,
     )
 
 for option in ("window=0", "depth=-1", "tile-m=0", "tile-n=0"):

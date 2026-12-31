@@ -8,10 +8,12 @@
 // two-consumer Empty barrier count inference!
 
 // STAGE-LABEL: func.func @bundled_ab_and_tmem_acc
-// STAGE: aref.with @dma {
+// STAGE: aref.with @loader {
 // STAGE: scf.for {{.*}} iter_args(%[[STG:.*]] = %{{.*}}, %[[PHS:.*]] = %{{.*}}) -> (index, index)
 // STAGE: aref.put.enter %{{.*}}[%{{.*}}, %{{.*}}]
 // STAGE: aref.put.exit %{{.*}}[%{{.*}}], %{{.*}} [#aref.async_op<dma_load>, #aref.async_op<dma_load>]
+// STAGE: aref.with @storer {
+// STAGE: aref.get.exit %{{.*}}[%{{.*}}], %{{.*}} [#aref.async_op<dma_store>]
 // STAGE: aref.with @rvm {
 // STAGE: %{{.*}}, %[[ATOK:.*]] = aref.put.enter %{{.*}}[%[[ASTG:.*]], %{{.*}}]
 // STAGE: scf.for
@@ -27,12 +29,13 @@
 // LOWER: %[[AB_FULL:.*]] = aref.init_barrier count(2) {aref.barrier_role = "full", aref.role = "AB"} : <2>
 // LOWER: %[[ACC_EMPTY:.*]] = aref.init_barrier count(1) {aref.barrier_role = "empty", aref.role = "ACC"} : <1>
 // LOWER: %[[ACC_FULL:.*]] = aref.init_barrier count(1) {aref.barrier_role = "full", aref.role = "ACC"} : <1>
-// LOWER: aref.with @dma {
+// LOWER: aref.with @loader {
 // LOWER: aref.wait_barrier %[[AB_EMPTY]][%{{.*}}], %{{.*}} : <2>
 // LOWER: memref.subview
 // LOWER: memref.copy
 // LOWER: memref.copy
 // LOWER: aref.arrive_barrier %[[AB_FULL]][%{{.*}}] [#aref.async_op<dma_load>, #aref.async_op<dma_load>] : <2>
+// LOWER: aref.with @storer {
 // LOWER: aref.wait_barrier %[[ACC_FULL]][%{{.*}}], %{{.*}} : <1>
 // LOWER: aref.arrive_barrier %[[ACC_EMPTY]][%{{.*}}] [#aref.async_op<dma_store>] : <1>
 // LOWER: aref.with @rvm {
@@ -51,7 +54,7 @@ module attributes {contract.abi = {args_disjoint = true}} {
       %ab = aref.create %buf_a, %buf_b {aref.role = "AB"} : <memref<2x16x32xi8>, memref<2x32x16xi8>>
       %acc = aref.create %buf_acc {aref.role = "ACC"} : <memref<1x16x16xi32>>
 
-      aref.with @dma {
+      aref.with @loader {
         %c0 = arith.constant 0 : index
         %c1 = arith.constant 1 : index
         %c2 = arith.constant 2 : index
@@ -65,6 +68,9 @@ module attributes {contract.abi = {args_disjoint = true}} {
           memref.copy %src_b, %sb : memref<32x16xi8, strided<[16, 1], offset: ?>> to memref<32x16xi8>
           aref.put.exit %ab, %wtok [#aref.async_op<dma_load>, #aref.async_op<dma_load>] : <memref<2x16x32xi8>, memref<2x32x16xi8>>
         }
+      }
+
+      aref.with @storer {
         %res, %dtok = aref.get.enter %acc : <memref<1x16x16xi32>> -> memref<16x16xi32>, !aref.token
         memref.copy %res, %out : memref<16x16xi32> to memref<16x16xi32>
         aref.get.exit %acc, %dtok [#aref.async_op<dma_store>] : <memref<1x16x16xi32>>
