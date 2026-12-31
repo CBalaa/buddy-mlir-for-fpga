@@ -1,7 +1,7 @@
 # RUN: %PYTHON %s
 #
 # Licensed under the Apache License, Version 2.0. See LICENSE for details.
-"""Check source dependencies and window boundaries separately from timing."""
+"""Check source dependencies and buffer reuse separately from timing."""
 
 import json
 import os
@@ -150,9 +150,9 @@ assert at(tasks, "store", 0, 0)["id"] not in closure(
     tasks, at(tasks, "matmul", 0, 1, 0)
 )
 
-# Separating the storer must preserve the single-output window. Even though
-# A/B ring slots become empty before output writeback, the next output's
-# loads and matrix seed may start only after the previous output is stored.
+# A single accumulator context still waits for its previous output's store.
+# C and A/B transfers can advance once their own slots are released, including
+# across output boundaries. They gain no dependency on an unrelated DDR store.
 for pipeline, window in (
     ("serial", 3),
     ("intra", 3),
@@ -161,12 +161,36 @@ for pipeline, window in (
 ):
     tasks = panels(16, pipeline=pipeline, window=window)
     first_store = at(tasks, "store", 0, 0)
-    for kind, panel in (
-        ("load_c", -1),
-        ("load_a", 0),
-        ("load_b", 0),
-        ("matmul", 0),
-    ):
-        next_task = at(tasks, kind, 1, 0, panel)
-        assert first_store["id"] in closure(tasks, next_task)
-        assert first_store["end"] <= next_task["issue"]
+    next_dot = at(tasks, "matmul", 1, 0, 0)
+    assert first_store["id"] in closure(tasks, next_dot)
+    assert first_store["end"] <= next_dot["issue"]
+    for kind, panel in (("load_c", -1), ("load_a", 0), ("load_b", 0)):
+        next_load = at(tasks, kind, 1, 0, panel)
+        assert first_store["id"] not in closure(tasks, next_load)
+
+    # Every reused C, A, B and ACC slot retains all releases from its previous
+    # generation as direct dependencies. This also covers one- and two-slot
+    # input rings and preserves writeback completion before ACC reuse.
+    reserves = {}
+    releases = {}
+    for task in tasks:
+        if task["kind"] == "reserve":
+            reserves.setdefault(task["buffer"], []).append(task)
+        elif task["kind"] == "release":
+            releases.setdefault(
+                (task["buffer"], task["generation"]), []
+            ).append(task)
+    checked_roles = set()
+    for buffer, versions in reserves.items():
+        versions.sort(key=lambda task: task["generation"])
+        for previous, current in zip(versions, versions[1:]):
+            retired = releases[buffer, previous["generation"]]
+            assert retired
+            assert {release["id"] for release in retired} <= set(
+                current["deps"]
+            )
+            assert all(
+                release["end"] <= current["dispatch"] for release in retired
+            )
+            checked_roles.add(buffer.split("[")[0])
+    assert {"C", "A", "B", "ACC"} <= checked_roles

@@ -111,7 +111,9 @@ func.func @handoff(%c_in: memref<32x32xi32>, %d_out: memref<32x32xi32>) {
 
 ARef 若在 `@loader` 或其输入引擎别名中写回 DDR，`--aref-verify` 会拒绝并提示重新生成或拆流。迁移时应把输出通道的 `get.enter`、SPM 到 DDR 的 `memref.copy` 和 `get.exit [dma_store]` 一起移到 `@storer`。旧机器配置省略 `num_storers` 时会自动补为 1。
 
-滚动窗口需要等待较早输出的写回时，生成器在 `@loader` 和 `@rvm` 中插入 `aref.wait_store %out, %generation`。它等待该输出通道零基编号 `generation` 对应的 DMA 写回完成，只阻塞所在发射口，不领取槽位，也不增加消费者。普通槽位复用仍由原有的 `put.enter` / `get.exit` 保障。该操作把独立写回流完成后的窗口约束显式传给其他流。可选的 `window(W)` 记录同一输出通道上的窗口距离，默认值为 1。列表生成路径每条 lane 有自己的输出通道，距离为 1，结构化路径共用输出通道，距离为有效窗口大小。该参数帮助 BDL 验证标准窗口依赖，实际等待对象仍由 `generation` 指定。屏障降级后使用独立的 store-completion 计数，每槽记录已完成的零基代号，初值为 -1。等待条件是完成代号不小于目标代号，避免较晚观察者漏掉一次奇偶相位翻转。原有 Empty / Full 屏障继续使用奇偶相位。
+槽位复用由通道自身的 Empty / Full 状态控制。`@storer` 的 `get.exit [dma_store]` 在写回完成后归还输出槽，后续生产者通过 `put.enter` 等待该槽可写。输入通道同样在最后一名消费者完成后才能覆写。
+
+`window` 保留为编译期配置。列表生成路径用它选择输出上下文数量和条带内的输入共享组大小。结构化循环路径使用紧凑的共享通道，推进距离由这些通道的实际深度和生命周期约束，不额外等待相隔 `window` 个输出块的 DDR 写回。旧 IR 中的 `aref.wait_store`、`aref.wait_store_barrier` 和 `aref.arrive_store_barrier` 已移除，需要重新生成或改写为实际通道依赖，解析器会拒绝这些操作。
 
 每个 `S` 级环形通道对应一组 `Empty[0..S-1]` 与 `Full[0..S-1]` 奇偶相位屏障（初始相位均为 `1`）：
 
@@ -127,16 +129,16 @@ ARef 若在 `@loader` 或其输入引擎别名中写回 DDR，`--aref-verify` �
 
 | 转换选项 | 含义 |
 | --- | --- |
-| `pipeline=serial\|intra\|inter\|both` | 控制同块 K 面板预取与跨输出块滚动窗口交错（默认 `both`） |
+| `pipeline=serial\|intra\|inter\|both` | 控制同块 K 面板预取与跨输出块交错（默认 `both`） |
 | `order=nm\|mn\|auto` | 输出网格遍历次序，`auto` 自动选择复用输入元素更多的条带 |
 | `tile-m`, `tile-n`, `panel-k` | 逻辑输出分块与 K 面板宽度（默认 `32`, `32`, `256`） |
-| `depth`, `window` | 每条通道链的输入缓冲槽数（默认 `2`）与并发活跃输出块窗口（默认 `4`） |
+| `depth`, `window` | 每条通道链的输入缓冲槽数（默认 `2`）与列表输出上下文数量及输入共享组大小（默认 `4`） |
 | `reuse=true\|false` | 是否在同一条带窗口内用多读者通道共享 B（`nm`）或 A（`mn`） |
 | `machine=<path>` | 指定严格顺序抽象机器 JSON，资源拓扑与代价会完整内嵌到 `aref.program` |
 
 在 `panels.mlir` 中，`depth=2` 允许第 1 代搬运在槽 1 上与槽 0 的第 0 代矩阵任务重叠；第 2 代复用槽 0 时自动等待第 0 代的 `get.exit` 完成回调。对于源 Contract 中跨循环迭代复用的外部共享暂存区，转换器会自动将对应通道深度收敛为 `1`，防止提前覆写。超大规模网格或超长 K 归约会自动生成结构化的外层 Tile / 内层 K `scf.for` 循环以保持 IR 紧凑。详见 [任务图测试](../../tests/ARef/graph.py)、[shared.mlir](../../tests/ARef/shared.mlir) 与 [unrolled.mlir](../../tests/ARef/unrolled.mlir)。
 
-`--bdl-map` 直接模拟并投影已排程的 `aref.program`，用 `bdl.mapped_from` 摘要把完整的 `aref.program`（含内嵌机器配置与各流指令序）与 `bdl.plan` 加密绑定。具体映射见[跨块流水](Wavefront.md)。生成器的标准写回窗口等待由 BDL 现有物理槽位与写回排程实现。额外的手写等待只有在能够证明其依赖也被物理模板保留时才允许映射。模板无法保留的 `#aref.async_op<none>` 立即发布、流内私有暂存缓冲或非 GEMM 伪同步通道会触发诊断，这类图仍可在 ARef 层验证与仿真。
+`--bdl-map` 直接模拟并投影已排程的 `aref.program`，用 `bdl.mapped_from` 摘要把完整的 `aref.program`（含内嵌机器配置与各流指令序）与 `bdl.plan` 加密绑定。具体映射见[跨块流水](Wavefront.md)。实际通道依赖由 BDL 物理槽位与硬件完成通知实现。模板无法保留的 `#aref.async_op<none>` 立即发布、流内私有暂存缓冲或非 GEMM 伪同步通道会触发诊断，这类图仍可在 ARef 层验证与仿真。
 
 ## Triton 算法复用与新前端接入
 

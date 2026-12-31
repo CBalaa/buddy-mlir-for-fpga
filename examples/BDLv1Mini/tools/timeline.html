@@ -197,7 +197,7 @@ function timeline(report) {
   const duration=Math.max(1,metrics.makespan);
   const plot=$("plot"), canvas=$("chart"), ctx=canvas.getContext("2d");
   const index=new Map(), buffers=new Map(), changes=new Map();
-  const engine=t=>t.resource || (t.kind==="wait_store"?"control":"state");
+  const engine=t=>t.resource || "state";
   // Reports use resource-wide FIFO indices. Storer's source IR uses an
   // independent index space following the loader FIFOs.
   const localIssuer=t=>t.engine==="storer" && t.issuer>=0 ?

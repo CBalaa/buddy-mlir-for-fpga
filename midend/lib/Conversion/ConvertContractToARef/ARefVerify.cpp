@@ -60,7 +60,6 @@ class StreamVerifier {
   DenseSet<Value> retiredTokens;
   DenseMap<Value, Value> slotBufferToToken;
   DenseSet<Value> knownSlotBuffers;
-  DenseSet<Value> validatedStoreWaitRefs;
 
   LogicalResult checkPureArithmetic(Operation *op) {
     if (isa<arith::DivUIOp, arith::SubIOp>(op))
@@ -191,47 +190,6 @@ class StreamVerifier {
             "or split writeback into a dedicated @storer stream");
       }
     }
-    return success();
-  }
-
-  LogicalResult verifyWaitStore(WaitStoreOp wait) {
-    if (resource != "matrix" &&
-        (resource != "copy" || stream.getEngine() == "storer"))
-      return wait.emitOpError("requires a loader or matrix stream");
-    auto create = wait.getRef().getDefiningOp<CreateOp>();
-    if (!create || create->getParentOp() != stream->getParentOp())
-      return wait.emitOpError(
-          "requires a channel declared in the same aref.program");
-    if (validatedStoreWaitRefs.contains(wait.getRef()))
-      return success();
-
-    // Observing completed writeback neither borrows a tile nor adds an arrival
-    // to the Empty barrier. Its sole consumer must be the final DMA writer.
-    WithOp consumer;
-    bool hasStoreExit = false;
-    for (Operation *user : wait.getRef().getUsers()) {
-      if (!isa<GetEnterOp, GetExitOp>(user))
-        continue;
-      auto owner = user->getParentOfType<WithOp>();
-      if (!owner || owner.getEngine() != "storer" ||
-          (consumer && consumer != owner))
-        return wait.emitOpError(
-            "requires a final output channel with one @storer consumer");
-      consumer = owner;
-      if (auto exit = dyn_cast<GetExitOp>(user)) {
-        if (exit.getAsyncOps().empty() ||
-            llvm::any_of(
-                parseAsyncOpArrayAttr(exit.getAsyncOps()),
-                [](AsyncOpKind kind) { return kind != AsyncOpKind::DMAStore; }))
-          return wait.emitOpError(
-              "requires a @storer consumer with dma_store completion");
-        hasStoreExit = true;
-      }
-    }
-    if (!hasStoreExit)
-      return wait.emitOpError(
-          "requires a final output channel with one @storer consumer");
-    validatedStoreWaitRefs.insert(wait.getRef());
     return success();
   }
 
@@ -545,17 +503,6 @@ public:
           return failure();
       } else if (isa<WaitBarrierOp>(op)) {
         // Lowered waits carry no data lease.
-      } else if (isa<WaitStoreBarrierOp>(op)) {
-        if (resource != "matrix" &&
-            (resource != "copy" || stream.getEngine() == "storer"))
-          return op.emitOpError("requires a loader or matrix stream");
-      } else if (auto store = dyn_cast<ArriveStoreBarrierOp>(op)) {
-        if (failed(checkAsyncOpCompatibility(&op, store.getAsyncOps(),
-                                             BorrowMode::Get)))
-          return failure();
-      } else if (auto waitStore = dyn_cast<WaitStoreOp>(op)) {
-        if (failed(verifyWaitStore(waitStore)))
-          return failure();
       } else if (auto arrBar = dyn_cast<ArriveBarrierOp>(op)) {
         if (failed(checkAsyncOpCompatibility(&op, arrBar.getAsyncOps(),
                                              std::nullopt)))

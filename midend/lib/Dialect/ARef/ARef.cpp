@@ -186,29 +186,6 @@ LogicalResult requireStreamScope(Operation *op) {
   return success();
 }
 
-LogicalResult verifyStoreCompletionBarrier(Operation *op, Value barrier,
-                                           Value stage) {
-  if (failed(requireStreamScope(op)))
-    return failure();
-  auto init = barrier.getDefiningOp<InitBarrierOp>();
-  auto program = op->getParentOfType<ProgramOp>();
-  if (!init || !program || init->getParentOp() != program.getOperation())
-    return op->emitOpError("requires a store-completion barrier declared in "
-                           "the same aref.program");
-  auto role = init->getAttrOfType<StringAttr>("aref.barrier_role");
-  auto initial = init->getAttrOfType<IntegerAttr>("aref.initial_sequence");
-  if (!role || role.getValue() != "store_completion" || !initial ||
-      initial.getInt() != -1 || init.getArrivalCountAttr().getInt() != 1)
-    return op->emitOpError(
-        "requires a store-completion barrier with count(1) and initial "
-        "sequence -1");
-  if (auto c = stage.getDefiningOp<arith::ConstantIndexOp>();
-      c && (c.value() < 0 ||
-            c.value() >= cast<BarrierType>(barrier.getType()).getDepth()))
-    return op->emitOpError("store-completion stage is out of bounds");
-  return success();
-}
-
 LogicalResult checkLocalStreamTokens(Operation *op) {
   WithOp stream = op->getParentOfType<WithOp>();
   if (!stream)
@@ -621,37 +598,6 @@ LogicalResult GetExitOp::verify() {
     return failure();
   if (getAsyncOps().empty())
     return emitOpError("expected at least one #aref.async_op attribute");
-  return success();
-}
-
-LogicalResult WaitStoreOp::verify() {
-  if (failed(requireStreamScope(*this)))
-    return failure();
-  if (getWindowAttr().getInt() <= 0)
-    return emitOpError("expected positive output window");
-  if (auto c = getGeneration().getDefiningOp<arith::ConstantIndexOp>();
-      c && c.value() < 0)
-    return emitOpError("expected nonnegative output generation");
-  return success();
-}
-
-LogicalResult WaitStoreBarrierOp::verify() {
-  if (failed(verifyStoreCompletionBarrier(*this, getBarrier(), getStage())))
-    return failure();
-  if (auto c = getGeneration().getDefiningOp<arith::ConstantIndexOp>();
-      c && c.value() < 0)
-    return emitOpError("expected nonnegative store-completion sequence");
-  return success();
-}
-
-LogicalResult ArriveStoreBarrierOp::verify() {
-  if (failed(verifyStoreCompletionBarrier(*this, getBarrier(), getStage())))
-    return failure();
-  if (getAsyncOps().empty() ||
-      !llvm::all_of(parseAsyncOpArrayAttr(getAsyncOps()), [](AsyncOpKind kind) {
-        return kind == AsyncOpKind::DMAStore;
-      }))
-    return emitOpError("expected only DMA store completions");
   return success();
 }
 

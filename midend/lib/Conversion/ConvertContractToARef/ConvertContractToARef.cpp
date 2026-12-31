@@ -319,8 +319,6 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
   const auto &outerSegs = nm ? nSegs : mSegs;
   const auto &innerSegs = nm ? mSegs : nSegs;
 
-  int64_t tileBase = 0;
-  int64_t window = cfg.effectiveWindow();
   for (const AxisSegment &oSeg : outerSegs) {
     for (const AxisSegment &iSeg : innerSegs) {
       const AxisSegment &mSeg = nm ? iSeg : oSeg;
@@ -368,25 +366,6 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
             b.setInsertionPoint(tileBodyBlock->getTerminator());
         };
         setBodyEnd();
-
-        // The full quadrants and their fringes execute in separate nests.
-        // Count stores in that traversal order, including prior quadrants.
-        if ((rootBlock == loaderBlock || rootBlock == rvmBlock) &&
-            tileBase + oSeg.count * iSeg.count > window) {
-          Value row =
-              arith::MulIOp::create(b, loc, oIv, constIdx(b, iSeg.count));
-          Value tile = arith::AddIOp::create(b, loc, row, iIv);
-          if (tileBase)
-            tile = arith::AddIOp::create(b, loc, tile, constIdx(b, tileBase));
-          Value limit = constIdx(b, window);
-          Value wraps = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::uge,
-                                              tile, limit);
-          auto guard = scf::IfOp::create(b, loc, wraps, false);
-          OpBuilder::InsertionGuard insertion(b);
-          b.setInsertionPointToStart(guard.thenBlock());
-          Value prior = arith::SubIOp::create(b, loc, tile, limit);
-          WaitStoreOp::create(b, loc, outCh, prior, window);
-        }
 
         Value mLocal = nm ? iIv : oIv;
         Value nLocal = nm ? oIv : iIv;
@@ -570,7 +549,6 @@ LogicalResult materializeStructuredLongKGemm(func::FuncOp fn,
           PutExitOp::create(b, loc, chD, putD.getToken(), {AsyncOpKind::RVV});
         });
       }
-      tileBase += oSeg.count * iSeg.count;
     }
   }
   return success();
@@ -770,7 +748,6 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
   };
 
   std::vector<SimSlotPlan> accSlots(numLanes);
-  std::vector<Id> prevLaneStore(numLanes, -1);
   Id serialBarrier = -1;
 
   auto addNode = [&](Node n) -> Id {
@@ -832,8 +809,6 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
       res.m = ti.m;
       res.n = ti.n;
       res.deps = sp.lastReleases;
-      if (prevLaneStore[ti.lane] >= 0)
-        res.deps.push_back(prevLaneStore[ti.lane]);
       sp.lastReleases.clear();
       Id resId = addNode(std::move(res));
 
@@ -846,8 +821,6 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
       seed.cols = ti.cols;
       seed.work = ti.rows * ti.cols * 4;
       seed.deps = {resId};
-      if (prevLaneStore[ti.lane] >= 0)
-        seed.deps.push_back(prevLaneStore[ti.lane]);
       Id seedId = addNode(std::move(seed));
 
       TaskDescriptor td;
@@ -915,8 +888,6 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
         res.panel = pIdx;
         res.k = ps.kOffset;
         res.deps = sp.lastReleases;
-        if (prevLaneStore[first.lane] >= 0)
-          res.deps.push_back(prevLaneStore[first.lane]);
         if (ch.lastRes >= 0)
           res.deps.push_back(ch.lastRes);
         sp.lastReleases.clear();
@@ -992,8 +963,6 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
           res.panel = pIdx;
           res.k = ps.kOffset;
           res.deps = sp.lastReleases;
-          if (prevLaneStore[ti.lane] >= 0)
-            res.deps.push_back(prevLaneStore[ti.lane]);
           if (ch.lastRes >= 0)
             res.deps.push_back(ch.lastRes);
           sp.lastReleases.clear();
@@ -1073,8 +1042,6 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
         res.panel = pIdx;
         res.k = ps.kOffset;
         res.deps = sp.lastReleases;
-        if (prevLaneStore[first.lane] >= 0)
-          res.deps.push_back(prevLaneStore[first.lane]);
         if (ch.lastRes >= 0)
           res.deps.push_back(ch.lastRes);
         sp.lastReleases.clear();
@@ -1150,8 +1117,6 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
           res.panel = pIdx;
           res.k = ps.kOffset;
           res.deps = sp.lastReleases;
-          if (prevLaneStore[ti.lane] >= 0)
-            res.deps.push_back(prevLaneStore[ti.lane]);
           if (ch.lastRes >= 0)
             res.deps.push_back(ch.lastRes);
           sp.lastReleases.clear();
@@ -1472,7 +1437,6 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
       relD.n = ti.n;
       relD.deps = {acqDId, stId};
       accSp.lastReleases.push_back(addNode(std::move(relD)));
-      prevLaneStore[ti.lane] = stId;
     }
 
     base += groupLanes;
@@ -1580,17 +1544,6 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
                                              b.getI8Type(), "B");
   }
 
-  // Each lane owns an output channel, so its completion index advances
-  // only once per lap. Wait once per participating issuer when a lane wraps.
-  auto waitForPriorStore = [&](const TaskDescriptor &td) {
-    if (td.tile < numLanes)
-      return;
-    Value prior =
-        arith::ConstantIndexOp::create(b, loc, td.tile / numLanes - 1);
-    WaitStoreOp::create(b, loc, spec.relu ? chD[td.lane] : chAcc[td.lane],
-                        prior, /*window=*/1);
-  };
-
   // Emit each non-empty `(resource, issuer)` stream as an `aref.with` block.
   for (const auto &[streamKey, taskIds] : sched.streams) {
     if (taskIds.empty())
@@ -1635,7 +1588,6 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
       Value token;
     };
     DenseMap<int64_t, LiveAcc> liveMatAcc;
-    DenseSet<Id> startedTiles;
 
     // On zero-K C-initialized GEMMs (`K == 0 && !spec.zero`), `@rvm` has no
     // tasks in `sched.streams`, so we emit its pass-through C->ACC handoff in a
@@ -1644,9 +1596,6 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
       const TaskDescriptor &td = taskMeta[tid];
       int64_t r0 = td.m * cfg.tm, c0 = td.n * cfg.tn;
       int64_t lane = td.lane;
-      if (((resName == "copy" && !storer) || resName == "matrix") &&
-          startedTiles.insert(td.tile).second)
-        waitForPriorStore(td);
 
       if (td.kind == "load_c") {
         auto enter = PutEnterOp::create(b, loc, chC[lane]);
@@ -1833,7 +1782,6 @@ LogicalResult emitListSchedule(func::FuncOp fn, const ExtractedGemm &gemm,
       Block *sBlock = b.createBlock(&withOp.getBody());
       b.setInsertionPointToStart(sBlock);
       for (const TaskDescriptor &td : tds) {
-        waitForPriorStore(td);
         auto putAcc = PutEnterOp::create(b, loc, chAcc[td.lane]);
         auto getC = GetEnterOp::create(b, loc, chC[td.lane]);
         Value cView = makeStaticSubview2D(b, loc, getC.getBuffers()[0], 0, 0,

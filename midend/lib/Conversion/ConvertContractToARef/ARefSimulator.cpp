@@ -106,8 +106,6 @@ struct RuntimeSlot {
   int64_t fullPhase = 1;
   int64_t emptyPending = 1;
   Id generation = -1;
-  Id completedStoreGeneration = -1;
-  Id completedStoreNode = -1;
   Id expected = 1;
   Id remaining = 0;
   std::set<Id> activeReaders;
@@ -221,7 +219,6 @@ struct StreamInterpreter {
   std::vector<Id> fifo;
   Id inflight = 0;
   int64_t pcCounter = 0;
-  Id controlDependency = -1;
   std::string waitReason;
 
   bool finished() const { return stack.empty(); }
@@ -1157,11 +1154,6 @@ private:
                             {-1, -1, now, now, now, now, sequence++, 0, 0},
                             /*alreadyDone=*/true);
         s.lastReleaseNodes.push_back(rid);
-        if (auto exit = dyn_cast<GetExitOp>(pa.exitOp);
-            exit && exit->getParentOfType<WithOp>().getEngine() == "storer") {
-          s.completedStoreGeneration = pa.generation;
-          s.completedStoreNode = rid;
-        }
         if (--s.emptyPending == 0) {
           s.emptyPending = ch.numConsumers;
           s.emptyPhase ^= 1;
@@ -1383,47 +1375,6 @@ private:
         continue;
       }
 
-      if (auto wait = dyn_cast<WaitStoreOp>(op)) {
-        if (!allowGates)
-          return success();
-        Id generation;
-        if (auto c = getConstantIntValue(wait.getGeneration()))
-          generation = *c;
-        else if (auto it = st.scalars.find(wait.getGeneration());
-                 it != st.scalars.end())
-          generation = it->second;
-        else
-          return wait.emitOpError("unknown output generation");
-        if (generation < 0)
-          return wait.emitOpError("expected nonnegative output generation");
-        RuntimeChannel &ch = channels[channelMap.lookup(wait.getRef())];
-        RuntimeSlot &slot = ch.slots[generation % ch.depth];
-        if (slot.completedStoreGeneration < generation) {
-          st.waitReason =
-              "waiting for store generation " + std::to_string(generation);
-          return success();
-        }
-        Node node;
-        node.kind = "wait_store";
-        node.engine = st.engine;
-        node.source = ch.id;
-        node.buffer = slot.name;
-        node.slot = generation % ch.depth;
-        node.generation = generation;
-        node.work = wait.getWindow();
-        node.pc = st.pcCounter++;
-        node.deps.push_back(slot.completedStoreNode);
-        if (st.controlDependency >= 0)
-          node.deps.push_back(st.controlDependency);
-        st.controlDependency = appendNode(
-            std::move(node),
-            {st.issuer, -1, now, now, now, now, sequence++, 0, 0}, true);
-        ++f.it;
-        st.waitReason.clear();
-        progressed = true;
-        continue;
-      }
-
       if (auto bufOp = dyn_cast<BufferOp>(op)) {
         auto it = st.tokens.find(bufOp.getToken());
         if (it == st.tokens.end() || it->second < 0 ||
@@ -1541,8 +1492,6 @@ private:
         n.generation = gen;
         n.readers = ch.numConsumers;
         n.deps = s.lastReleaseNodes;
-        if (st.controlDependency >= 0)
-          n.deps.push_back(st.controlDependency);
         s.lastReleaseNodes.clear();
         Id nid = appendNode(
             std::move(n), {st.issuer, -1, now, now, now, now, sequence++, 0, 0},
@@ -1602,8 +1551,6 @@ private:
         n.readers = s.expected;
         if (s.lastPublishNode >= 0)
           n.deps.push_back(s.lastPublishNode);
-        if (st.controlDependency >= 0)
-          n.deps.push_back(st.controlDependency);
         Id nid = appendNode(
             std::move(n), {st.issuer, -1, now, now, now, now, sequence++, 0, 0},
             /*alreadyDone=*/true);
@@ -1673,8 +1620,6 @@ private:
     n.resource = st.resource;
     n.engine = st.engine;
     n.pc = st.pcCounter++;
-    if (st.controlDependency >= 0)
-      n.deps.push_back(st.controlDependency);
 
     DenseMap<Value, RuntimeView> localViews;
     DenseMap<Value, int64_t> localScalars;
@@ -2465,15 +2410,6 @@ private:
     Operation *op = const_cast<Operation *>(&*f.it);
     if (isHardwareWorkOp(op, st))
       return st.capacity(r) > 0;
-    if (auto wait = dyn_cast<WaitStoreOp>(op)) {
-      auto c = getConstantIntValue(wait.getGeneration());
-      int64_t generation = c ? *c : st.scalars.lookup(wait.getGeneration());
-      if (generation < 0)
-        return true; // stepZeroCost diagnoses the invalid generation.
-      const RuntimeChannel &ch = channels[channelMap.lookup(wait.getRef())];
-      return ch.slots[generation % ch.depth].completedStoreGeneration >=
-             generation;
-    }
     if (auto put = dyn_cast<PutEnterOp>(op)) {
       if (!st.capacity(r))
         return false;
@@ -2534,8 +2470,6 @@ private:
               add(st.inflight == eng.r.maxInflight ? ".inflight" : ".fifo");
             else if (isa<PutEnterOp, GetEnterOp>(op))
               add(".buffer");
-            else if (isa<WaitStoreOp>(op))
-              add(".store_completion");
           }
         }
         if (st.fifo.empty())

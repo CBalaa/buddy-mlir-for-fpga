@@ -64,7 +64,7 @@ def check(layout, initial, relu, order, pipeline, depth=2):
     storer, _ = rest.split("aref.with @rvm")
     assert "<dma_store>" not in loader
     assert "<dma_load>" not in storer
-    assert "aref.wait_store" in loader
+    assert "aref.wait_store" not in plain
     plan = {
         "m": m,
         "n": n,
@@ -102,8 +102,10 @@ def check(layout, initial, relu, order, pipeline, depth=2):
         after, combine, stage, verify, functional, "--aref-lower", verify
     ).stdout
     assert "!aref.token" not in lowered
-    assert "aref.wait_store " not in lowered
-    assert "aref.wait_store_barrier" in lowered
+    assert "aref.wait_store" not in lowered
+    assert "aref.arrive_store_barrier" not in lowered
+    assert "aref.wait_barrier" in lowered
+    assert "aref.arrive_barrier" in lowered
     run(
         after,
         combine,
@@ -191,4 +193,4 @@ bad = subprocess.run(
     text=True,
 )
 assert bad.returncode == 1
-assert "requires a @storer consumer with dma_store completion" in bad.stderr
+assert "#aref.async_op<dma_load> requires put.exit" in bad.stderr, bad.stderr

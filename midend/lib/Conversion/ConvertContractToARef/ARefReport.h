@@ -79,8 +79,6 @@ public:
                   {"sequence", global(p.sequence)}};
       if (n.fromGeneration >= 0)
         item["from_generation"] = n.fromGeneration;
-      if (n.kind == "wait_store")
-        item["window"] = n.work;
       if (!n.waitReason.empty())
         item["wait_reason"] = n.waitReason;
       tasks.push_back(std::move(item));

@@ -1,7 +1,7 @@
 # RUN: %PYTHON %s
 #
 # Licensed under the Apache License, Version 2.0. See LICENSE for details.
-"""Keep storer control waits separate from states and useful work."""
+"""Check independent storer reporting, replay and timeline rendering."""
 
 import json
 import os
@@ -15,7 +15,6 @@ sys.path.insert(
 )
 import aref_replay
 import gemm
-import mapping
 import timeline
 
 machine = {
@@ -54,14 +53,7 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     report = json.loads(result.stderr)
     tasks = report["tasks"]
-    waits = [task for task in tasks if task["kind"] == "wait_store"]
-    assert waits
-    for task in waits:
-        # The final partial reuse group can contain fewer than two lanes.
-        assert task["work"] == 0 and 1 <= task["window"] <= 2
-        assert task["resource"] == "" and task["unit"] == -1
-        assert task["issue"] == task["start"] == task["end"]
-    assert not any(event["kind"] == "wait_store" for event in report["states"])
+    assert not any(task["kind"] == "wait_store" for task in tasks)
     assert all(
         event["kind"]
         in ("reserve", "modify_enter", "publish", "acquire", "release")
@@ -78,12 +70,6 @@ with tempfile.TemporaryDirectory() as tmp:
         report, plan, data, gemm.reference(plan, *data)
     )
     assert checks["matched"] == plan["m"] * plan["n"]
-    assert mapping._Index(report).work["wait_store"] == 0
-
-    # Even an older trace encoding its window in work must not contribute
-    # payload to the ideal-to-physical comparison.
-    waits[0]["work"] = 2
-    assert mapping._Index(report).work["wait_store"] == 0
     page = Path(tmp) / "timeline.html"
     timeline.render(report, page, "Independent storer")
     payload = page.read_text().split('id="data">')[1].split("</script>")[0]

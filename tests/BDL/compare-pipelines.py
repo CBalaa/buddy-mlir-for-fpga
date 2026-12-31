@@ -27,7 +27,7 @@ def payload(path):
     return json.loads(text.split('id="data">', 1)[1].split("</script>", 1)[0])
 
 
-def check_overlap(tasks, name):
+def check_overlap(tasks, name, layer):
     # Check actual execution intervals, rather than relying on the policy
     # labels or dispatch timestamps of operations that may still be waiting.
     matmuls = [t for t in tasks if t["kind"] in ("matmul", "rvm.mma")]
@@ -47,15 +47,17 @@ def check_overlap(tasks, name):
                 overlaps.add("intra")
             else:
                 overlaps.add("inter")
-    assert (
-        overlaps
-        == {
-            "serial": set(),
-            "intra": {"intra"},
-            "inter": {"inter"},
-            "both": {"intra", "inter"},
-        }[name]
-    )
+    expected = {
+        "serial": set(),
+        "intra": {"intra"},
+        "inter": {"inter"},
+        "both": {"intra", "inter"},
+    }[name]
+    if layer == "ideal" and name == "intra":
+        # A single ACC context limits matrix ownership. Its independent input
+        # channels can prefetch the next output as soon as their slots empty.
+        expected = {"intra", "inter"}
+    assert overlaps == expected, (name, layer, overlaps)
     for kinds in (("relu", "rvv.relu"), ("store", "dma.store")):
         post_overlap = any(
             post["start"] < dot["end"]
@@ -65,7 +67,12 @@ def check_overlap(tasks, name):
             if post["kind"] in kinds
             for dot in matmuls
         )
-        assert post_overlap == (name in ("inter", "both")), (name, kinds)
+        expected = name in ("inter", "both")
+        if layer == "ideal" and kinds[0] == "store":
+            # RVV releases ACC independently of the D -> DDR writeback.
+            # Even one output context can compute while its prior D is stored.
+            expected = True
+        assert post_overlap == expected, (name, layer, kinds)
 
 
 with tempfile.TemporaryDirectory(prefix="buddy-compare-") as tmp:
@@ -126,7 +133,7 @@ with tempfile.TemporaryDirectory(prefix="buddy-compare-") as tmp:
             trace = read(path / f"{kind}_schedule.json")
             assert trace["metrics"] == row[kind]
             assert trace["tasks"] and trace["states"]
-            check_overlap(trace["tasks"], row["pipeline"])
+            check_overlap(trace["tasks"], row["pipeline"], kind)
             assert (
                 trace["metrics"]
                 == payload(path / f"{kind}_timeline.html")["metrics"]
