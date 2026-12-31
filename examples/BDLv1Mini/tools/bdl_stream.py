@@ -82,6 +82,12 @@ class Program:
         self.overlap = plan.get("panel_pipeline", "off") == "overlap"
         self.vector_c = plan.get("panel_pipeline") == "vector-c"
         self.vector_add = self.overlap or self.vector_c
+        self.carry_b = plan.get("reuse_b_registers", False)
+        if self.carry_b and not self.overlap:
+            raise ValueError("B register reuse requires panel overlap")
+        self.join_c_product = plan.get("join_c_product", False)
+        if self.join_c_product and not self.overlap:
+            raise ValueError("join-c-product requires panel overlap")
         self.input_stages = plan.get("input_stages", 2)
         self.acc_groups = plan.get("acc_groups", 1)
         self.acc_count = (tm // 16) * (tn // 16)
@@ -126,9 +132,13 @@ class Program:
                 self.panels_per_group = 1
             else:
                 if (
-                    tk != 256
+                    (tk != 256 and not (tk in (64, 128) and self.panels == 4))
                     or plan["k"] % (2 * tk)
                     or self.panels not in (2, 4)
+                    or (
+                        (self.carry_b or self.join_c_product)
+                        and self.panels != 4
+                    )
                 ):
                     raise ValueError("invalid panel overlap plan")
                 self.panels_per_group = self.panels // 2
@@ -265,7 +275,7 @@ class Program:
         slot = tile % (2 if role == "D" else self.input_stages)
         return self.slots[role, slot]
 
-    def readers(self, role, m):
+    def readers(self, role, m, panel=None):
         """Number of physical reads of one SPM generation, across all tiles."""
         if self.vector_add and role in ("C", "P"):
             return self.cd_bytes // (256 * 4)
@@ -280,6 +290,10 @@ class Program:
         if self.pin_first_a and role == "A" and m == 0:
             return loads * self.nt
         if self.plan["resident"] and role == self.stationary:
+            if self.carry_b and role == "B":
+                # At odd row boundaries reuse the last K slice, at even ones K0.
+                skipped = {3: self.mt // 2, 0: (self.mt - 1) // 2}
+                return loads * self.mt - 4 * skipped.get(panel, 0)
             return loads * (self.mt if self.nm else self.nt)
         return loads
 
@@ -297,7 +311,7 @@ class Program:
         return 8 + (tile % self.acc_groups) * self.acc_count
 
     def panel_at(self, insn):
-        """Resolve a matrix operand from the physical K256 slot it reads."""
+        """Resolve a matrix operand from the physical panel slot it reads."""
         role = insn["role"]
         size = self.plan["tm" if role == "A" else "tn"] * self.plan["tk"]
         for panel in range(self.panels):
@@ -320,8 +334,20 @@ class Program:
             if owner != tile:
                 raise ValueError("MMA uses wrong Acc generation")
             for key, role, index in (("lhs", "A", row), ("rhs", "B", col)):
-                offset = 16 * index * tk + k % tk
-                if operands.get(insn[key]) != (tile, role, k // tk, offset):
+                m, n = self.coordinates(tile)
+                logical = (
+                    self.plan["k"] - 32 - k if self.carry_b and m % 2 else k
+                )
+                offset = 16 * index * tk + logical % tk
+                source = tile
+                if self.carry_b and role == "B" and m and not k:
+                    source -= 1
+                if operands.get(insn[key]) != (
+                    source,
+                    role,
+                    logical // tk,
+                    offset,
+                ):
                     raise ValueError("MMA uses stale M operand or wrong K step")
             owners[reg] = tile, k + 32
             return
@@ -346,6 +372,9 @@ class Program:
             base = self.slot_base(role, tile)
         offset = insn["addr"] - base
         if role in ("A", "B"):
+            if self.carry_b:
+                m, n = self.coordinates(tile)
+                panel = self.panel_slot(role, panel, m, n)
             operands[reg] = tile, role, panel, offset
             return
         if offset != 64 * (row * self.plan["tn"] + col):
@@ -360,10 +389,18 @@ class Program:
         ):
             raise ValueError("store uses wrong or incomplete Acc generation")
 
+    def panel_slot(self, role, panel, m, n):
+        """Map logical to physical panel or vice versa (involution)."""
+        if self.carry_b and role == "A" and m % 2:
+            return panel ^ 3
+        if self.carry_b and role == "B" and self.mt % 2 == 0 and n % 2:
+            return panel ^ 2
+        return panel
+
     def dma_event(self, desc, panel=0):
         if self.vector_add:
             group = panel // self.panels_per_group
-            return (group, group, 5, 2)[desc]
+            return (group, group, 3 if self.join_c_product else 5, 2)[desc]
         return (0, 0, int(self.input_events == "split"), 3)[desc]
 
     def needs_drain(self, desc):
@@ -491,6 +528,26 @@ class Program:
                 # All panels of the resident operand are already live.
                 skipped = self.panels_per_group if self.overlap else 1
                 insn = dict(insn, count=insn["count"] - skipped)
+            if self.carry_b and insn["role"] in ("A", "B"):
+                role = insn["role"]
+                if op == "dma.load":
+                    panel = insn["panel"]
+                    slot = self.panel_slot(role, panel, m, n)
+                    if role == "A":
+                        insn = dict(insn, panel=slot)
+                    else:
+                        insn = dict(insn, addr=self.slots[role, slot])
+                elif op == "rvm.load":
+                    if role == "B" and delta == 1 and m:
+                        continue
+                    original = self.panel_at(insn)
+                    offset = insn["addr"] - self.slots[role, original]
+                    panel = 3 - original if m % 2 else original
+                    slot = self.panel_slot(role, panel, m, n)
+                    if m % 2:
+                        tk = self.plan["tk"]
+                        offset ^= tk - 32
+                    insn = dict(insn, addr=self.slots[role, slot] + offset)
             if self.cross and not self.overlap:
                 insn = self.rotate(insn, tile, outer)
             yield pc, m, n, insn

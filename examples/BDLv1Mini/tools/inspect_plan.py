@@ -313,9 +313,11 @@ def summary(p, m, n):
             yield "vector-c   RVV consumes E0 A/B ready, E5 C ready, E3 product ready, E7 D ready, E2 writeback complete"
             yield "A, C and D rotate by output tile, B by N stripe. P stays in one slot."
         elif p.get("panel_pipeline") == "overlap":
-            half = p["k"] // 2
-            yield f"RVV consumes E0-E5/E7   E4 releases low K{half}   E3 releases high K{half} and product stores"
-            yield f"Two K{half} sync groups, {r['k_panels']} K{p['tk']} DMA subtiles, resident B across M"
+            if p.get("join_c_product"):
+                yield f"RVV consumes E0-E4/E7   E4 releases low K{p['k'] // 2}   E3 joins C DMA and RVM high K{p['k'] // 2}/product completion"
+            else:
+                yield f"RVV consumes E0-E5/E7   E4 releases low K{p['k'] // 2}   E3 releases high K{p['k'] // 2} and product stores"
+            yield f"Two K{p['k'] // 2} sync groups, {r['k_panels']} K{p['tk']} DMA subtiles, resident B across M"
         else:
             events = (
                 "E0/E2/E3" if p.get("input_events") == "merged" else "E0-E3"

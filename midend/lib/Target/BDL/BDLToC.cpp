@@ -87,7 +87,7 @@ struct TileLoop {
     if (layout.p.inputStages == 3)
       os << "      const uintptr_t next_stage = stage == 2 ? 0 : stage + 1;\n";
     inputBases(false);
-    if (layout.p.kOrder == "alternating")
+    if (layout.p.kOrder == "alternating" || layout.p.reuseBRegisters)
       os << "      const uintptr_t k_flip = (m & 1) ? "
          << layout.p.tk - BDLTargetInfo::mmaK << " : 0;\n";
     if (layout.p.inter() && !layout.p.overlap())
@@ -175,6 +175,12 @@ struct TileLoop {
   // Keep current-tile K address calculation beside the hardware issue.
   // Relative-tile formulas and offsets outside xori's range retain address().
   bool xorKLoad(const Instruction &i) const {
+    // The four-panel proof already mirrors B slots and A DMA coordinates.
+    // Emit only the intra-panel flip here, and keep successor addresses
+    // relative to their own row and stripe, including an odd-height wrap.
+    if (layout.p.reuseBRegisters)
+      return !relative && i.op == "rvm.load" &&
+             (i.role == "A" || i.role == "B") && i.addr % layout.p.tk <= 2047;
     if (relative || layout.p.inputStages != 3 || layout.p.banks != "colored" ||
         layout.p.kOrder != "alternating" || i.op != "rvm.load" ||
         (i.role != "A" && i.role != "B"))
@@ -185,13 +191,44 @@ struct TileLoop {
   }
 
   void xorKAddress(const Instruction &i) {
+    if (layout.p.reuseBRegisters) {
+      int64_t offset = i.addr % layout.p.tk;
+      panelBase(i, offset);
+      os << ", k_flip, " << offset;
+      return;
+    }
     int64_t offset = i.addr - base(i.role[0], 0);
     int64_t kOffset = offset % layout.p.tk;
     os << "base" << i.role << " + " << offset - kOffset << ", k_flip, "
        << kOffset;
   }
 
+  void panelBase(const Instruction &i, int64_t offset) {
+    os << "(" << i.addr - offset;
+    if (i.role == "B") {
+      if (i.op == "rvm.load")
+        os << " ^ ((" << coord('m') << " & 1) * " << (layout.b(0) ^ layout.b(3))
+           << ")";
+      // Protect the final reversed reads when crossing even-height stripes.
+      if (layout.innerTiles() % 2 == 0)
+        os << " ^ ((" << coord('n') << " & 1) * " << BDLTargetInfo::bankSize
+           << ")";
+    }
+    os << ")";
+  }
+
   void address(const Instruction &i) {
+    if (layout.p.reuseBRegisters && (i.role == "A" || i.role == "B")) {
+      bool load = i.op == "rvm.load";
+      int64_t offset = load ? i.addr % layout.p.tk : 0;
+      if (load)
+        os << "(";
+      panelBase(i, offset);
+      if (load)
+        os << " + (" << offset << " ^ ((" << coord('m') << " & 1) * "
+           << layout.p.tk - BDLTargetInfo::mmaK << ")))";
+      return;
+    }
     // Three-stage input addresses follow the selected tile direction.
     // Resident operands change stripe only when the inner coordinate wraps.
     // Current colored loads share their per-tile or per-stripe base.
@@ -293,6 +330,9 @@ void emitInitialProducerGroup(const BDLPlan &p, size_t end,
                               llvm::raw_ostream &os) {
   Layout layout(p);
   os << "\nvoid bdl_program(void) {\n";
+  if (p.hoistZeroSlice && !p.program.empty())
+    os << "#if !defined(BDL_HOST_DEVICE) && BDL_FIXED_SLICE\n"
+          "  BDL_WRITE(0, DMA_COOR_M, 0);\n#endif\n";
   for (size_t index = 1; index + 1 < end; ++index) {
     const Instruction &i = p.program[index];
     if (i.op == "rvm.config") {
@@ -335,6 +375,8 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
     define("RVV_EVENTS", 1);
   if (p.vectorAdd())
     define("PANEL_PIPELINE", 1);
+  if (p.hoistZeroSlice)
+    define("HOIST_ZERO_SLICE", 1);
   if (p.directCD)
     define("DIRECT_CD", 1);
   const size_t initialEnd = initialProducerGroupEnd(p);
@@ -343,6 +385,9 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
     os << "static __attribute__((noinline)) void bdl_program_body(void) {\n";
   else
     os << "void bdl_program(void) {\n";
+  if (!initialEnd && p.hoistZeroSlice && !p.program.empty())
+    os << "#if !defined(BDL_HOST_DEVICE) && BDL_FIXED_SLICE\n"
+          "  BDL_WRITE(0, DMA_COOR_M, 0);\n#endif\n";
   if (!p.program.empty()) {
     TileLoop loop(p, os);
     loop.open();
@@ -383,7 +428,10 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
              << i.id << ", ";
           loop.address(i);
           os << ", ";
-          if (i.role == "A" || i.role == "B")
+          if (p.reuseBRegisters && i.role == "A")
+            os << loop.coord('m') << ", " << i.panel << " ^ (("
+               << loop.coord('m') << " & 1) * 3)";
+          else if (i.role == "A" || i.role == "B")
             os << loop.coord(i.role == "A" ? 'm' : 'n') << ", "
                << (repeat ? "2 * pair + " : "") << i.panel;
           else
@@ -407,6 +455,8 @@ LogicalResult translate(ModuleOp module, llvm::raw_ostream &os) {
         } else if (op == "rvm.arrive") {
           os << "bdl_m_arrive(" << i.id;
         } else if (op == "rvm.load" || op == "rvm.store") {
+          if (p.reuseBRegisters && i.role == "B" && loop.relative)
+            os << "if (" << loop.coord('m') << " == 0) ";
           if (i.first)
             os << "if (" << loop.coord(loop.inner) << " == 0) ";
           const bool xorK = loop.xorKLoad(i);

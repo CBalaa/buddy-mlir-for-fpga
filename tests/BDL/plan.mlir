@@ -14,7 +14,7 @@
 // RUN: buddy-opt %t.aref --bdl-plan='tile-m=64 tile-n=64 tile-k=1024' --bdl-emit --bdl-verify | FileCheck %s --check-prefix=RETILE
 // RUN: buddy-opt %t.aref --bdl-plan='depth=1 groups=1 tile-k=64' --bdl-emit --bdl-verify | FileCheck %s --check-prefix=LONG
 
-// ISSUE: bdl.program {banks = "split", depth = 2 : i64, groups = 2 : i64
+// ISSUE: bdl.program {banks = "split", depth = 2 : i64, gemm_schedule = "auto", groups = 2 : i64
 // ISSUE-SAME: mode = "double-buffer"
 // ISSUE-SAME: nk = true
 // ISSUE-SAME: resident = false

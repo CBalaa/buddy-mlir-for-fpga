@@ -57,6 +57,25 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
 // B role occupies bit 11 of the instruction, bit 4 of the rd field.
 #define bdl_mload_b(reg, address, stride)                                      \
   BDL_MEMORY(0x54, (16 + (reg)), address, stride)
+// The verified four-panel layout aligns each row base and both SPM
+// windows to TK bytes. Fold the direction into that base once per row.
+// XOR with a K32 offset cannot carry into the panel or bank selector.
+#if defined(BDL_PANEL_PIPELINE) && BDL_K == 4 * BDL_TK &&                      \
+    (BDL_TK == 64 || BDL_TK == 128 || BDL_TK == 256)
+#define BDL_LOAD_XOR_K(reg, base, mask, offset, stride)                        \
+  do {                                                                         \
+    _Static_assert((offset) >= 0 && (offset) < BDL_TK &&                       \
+                       BDL_SPM_BASE % BDL_TK == 0,                             \
+                   "K offset or SPM window incompatible with panel flip");     \
+    uintptr_t bdlKAddress;                                                     \
+    __asm__ volatile("xori %0, %1, %2\n\t"                                     \
+                     ".insn r 0x2b, 0, 0x54, x%3, %0, %4"                      \
+                     : "=&r"(bdlKAddress)                                      \
+                     : "r"(bdl_spm(base) ^ (uintptr_t)(mask)), "I"(offset),    \
+                       "i"(reg), "r"((uintptr_t)(stride))                      \
+                     : "memory");                                              \
+  } while (0)
+#else
 // Calculate the K-direction offset in the same asm as its matrix load.
 // Only the row base and direction mask stay live between hardware issues.
 #define BDL_LOAD_XOR_K(reg, base, mask, offset, stride)                        \
@@ -72,6 +91,7 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
                        "I"(offset), "i"(reg), "r"((uintptr_t)(stride))         \
                      : "memory");                                              \
   } while (0)
+#endif
 #define bdl_mload_a_k(reg, base, mask, offset, stride)                         \
   BDL_LOAD_XOR_K(reg, base, mask, offset, stride)
 #define bdl_mload_b_k(reg, base, mask, offset, stride)                         \
@@ -154,6 +174,18 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
 // Preserve the row-only interface used by the standalone E6 probes.
 #define BDL_DMA(dir, desc, id, spm, row, rows, height, width)                  \
   BDL_DMA_BOX(dir, desc, id, spm, row, 0, rows, height, width)
+// Per-call invariant only for entirely two-dimensional descriptors.
+// Preserve every write if any operand can use nonzero slice coordinates.
+#if defined(BDL_HOIST_ZERO_SLICE) && BDL_A_ROWS <= 65536 &&                    \
+    BDL_B_ROWS <= 65536 && BDL_CD_ROWS <= 65536
+#define BDL_FIXED_SLICE 1
+#define BDL_SET_SLICE(row, rows) ((void)0)
+#else
+#define BDL_FIXED_SLICE 0
+#define BDL_SET_SLICE(row, rows)                                               \
+  BDL_WRITE(0, DMA_COOR_M, BDL_COORD_SLICE(row, rows))
+#endif
+
 #define BDL_DMA_BOX(dir, desc, id, spm, row, col, rows, height, width)         \
   do {                                                                         \
     const uint32_t exec = DMA_EXEC_PACK(                                       \
@@ -163,7 +195,7 @@ static inline __attribute__((always_inline)) void bdl_config(void) {
     BDL_WRITE(0, DMA_BOXDIM_L, ((height) << 16) | (width));                    \
     BDL_WRITE(0, DMA_COOR_L,                                                   \
               ((uintptr_t)BDL_COORD_ROW(row, rows) << 16) | (col));            \
-    BDL_WRITE(0, DMA_COOR_M, BDL_COORD_SLICE(row, rows));                      \
+    BDL_SET_SLICE(row, rows);                                                  \
     __asm__ volatile(                                                          \
         ".insn i 0x0b, 0, x0, x0, %0\n\t"                                      \
         ".insn i 0x0b, 0, x0, %1, %2" ::"i"((DMA_OP_E_ARRIVE << 6) | (id)),    \

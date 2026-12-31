@@ -37,8 +37,9 @@ struct Layout {
   bool supportsPanelGroups() const {
     using Target = BDLTargetInfo;
     return p.tm == 2 * Target::mmaM && p.tn == 4 * Target::mmaN &&
-           p.tk == Target::pageSize / Target::mmaM && p.k > 0 &&
-           p.k % (2 * p.tk) == 0 &&
+           (p.tk == Target::pageSize / Target::mmaM ||
+            ((p.tk == 64 || p.tk == 128) && p.k == 4 * p.tk)) &&
+           p.k > 0 && p.k % (2 * p.tk) == 0 &&
            panelsPerGroup() <= Target::bankSize / (aBytes() + bBytes()) &&
            p.k / Target::mmaK <= std::numeric_limits<uint32_t>::digits;
   }
@@ -153,6 +154,10 @@ struct Layout {
     // of bank 0. Each contains all its packed B panels followed by A.
     if (p.overlap()) {
       int64_t count = panelsPerGroup();
+      // Mirrored M rows read K in opposite directions. Align both B
+      // halves to bank starts so a single XOR selects the opposite bank.
+      if (p.reuseBRegisters)
+        return bankBase(1 - slot / 2) + (slot & 1) * bBytes();
       int64_t base = bankBase(1);
       if (slot >= count)
         base -= count * (aBytes() + bBytes());
@@ -208,7 +213,8 @@ enum class WaitPlacement { Original, EarlyInput, LateWrite, Edges };
 enum class SoftwarePipeline { Off, Early, Middle, Late };
 std::string schedule(BDLPlan &plan, bool autoResident = false,
                      WaitPlacement placement = WaitPlacement::Original,
-                     SoftwarePipeline swPipeline = SoftwarePipeline::Off);
+                     SoftwarePipeline swPipeline = SoftwarePipeline::Off,
+                     bool earlyArrival = false, bool columnTail = false);
 // Schedule an automatic target candidate with a verified forward fallback.
 // A rejected candidate leaves the caller's plan unchanged.
 bool selectAutomaticGemmSchedule(BDLPlan &plan, bool autoResident = false);

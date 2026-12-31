@@ -535,6 +535,13 @@ def parse_args():
         choices=("rvm", "rvv"),
         help="issue Event waits on RVM (default) or RVV (cross-tile double-buffer GEMM)",
     )
+    parser.add_argument("--column-tail", action="store_true")
+    parser.add_argument("--hoist-zero-slice", action="store_true")
+    parser.add_argument(
+        "--join-c-product",
+        action="store_true",
+        help="wait once on E3 for C DMA and RVM product stores (panel overlap)",
+    )
     parser.add_argument(
         "--gemm-schedule",
         choices=("auto", "legacy"),
@@ -544,6 +551,16 @@ def parse_args():
         "--panel-pipeline",
         choices=("off", "overlap"),
         help="override automatic cross-panel scheduling using RVV waits",
+    )
+    parser.add_argument(
+        "--early-event-arrive",
+        action="store_true",
+        help="publish panel arrivals or move non-final RVV input drains to the last load",
+    )
+    parser.add_argument(
+        "--reuse-b-registers",
+        action="store_true",
+        help="alternate K order and carry B between row tiles (panel overlap)",
     )
     parser.add_argument(
         "--wait-placement",
@@ -638,6 +655,12 @@ def parse_args():
         parser.error("--check-bin requires --reference")
     if min(args.queue_limits) < 0:
         parser.error("queue limits must be nonnegative")
+    if (
+        args.column_tail or args.reuse_b_registers
+    ) and args.panel_pipeline != "overlap":
+        parser.error("column tail and B reuse require --panel-pipeline=overlap")
+    if args.join_c_product and args.panel_pipeline != "overlap":
+        parser.error("--join-c-product requires --panel-pipeline=overlap")
     if args.panel_pipeline == "overlap":
         if args.sw_pipeline != "off":
             parser.error(
@@ -710,8 +733,18 @@ def compile_kernel(args):
             "gemm_schedule",
         )
     }
+    for key in (
+        "early_event_arrive",
+        "column_tail",
+        "reuse_b_registers",
+        "hoist_zero_slice",
+    ):
+        if getattr(args, key):
+            options[key] = True
     if args.panel_pipeline is not None:
         options["panel_pipeline"] = args.panel_pipeline
+        if args.join_c_product:
+            options["join_c_product"] = True
     out = args.out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     # Publish only after all selected numerical and machine-code checks pass.

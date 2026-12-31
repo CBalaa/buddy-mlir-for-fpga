@@ -387,7 +387,10 @@ struct Scheduler {
     }
   }
 
-  void compute(int64_t slot, bool retirePrevious = false) {
+  bool earlyInputDrain = false;
+
+  void compute(int64_t slot, bool retirePrevious = false,
+               bool releaseInputs = false) {
     int64_t steps = p.tk / Target::mmaK;
     int64_t issued = 0;
     auto operand = [&](Descriptor role, int64_t index, int64_t step) {
@@ -402,6 +405,11 @@ struct Scheduler {
         operand(A, r, step);
       for (int64_t c = 0; c < cols; ++c)
         operand(B, c, step);
+      // The conventional verifier requires an indivisible E2 handshake.
+      // Only a non-final panel can release its input slot here. The
+      // final E2 also protects D stores, so it stays after those stores.
+      if (releaseInputs && step + 1 == steps)
+        drain();
     };
     auto finishHandoff = [&] {
       tile(-1, [&] { drain(); });
@@ -519,10 +527,11 @@ struct Scheduler {
     } else if (!last && intra) {
       prefetch(panel + 1);
     }
-    compute(panel % p.depth, first);
+    bool release = !last && p.mode != "merge-ab-drain" && earlyInputDrain;
+    compute(panel % p.depth, first, release);
     // In the opt-in merged schedule, the *next* panel's m.wfe and ordered
     // acknowledgement subsume this drain for the sole RVM reader.
-    if (!last && p.mode != "merge-ab-drain")
+    if (!last && p.mode != "merge-ab-drain" && !release)
       drain();
     if (!last && !intra)
       prefetch(panel + 1);
@@ -708,13 +717,17 @@ struct PanelScheduler : Scheduler {
     VectorDone = 7
   };
 
-  explicit PanelScheduler(BDLPlan &plan)
-      : Scheduler(plan, WaitPlacement::Original) {}
+  bool early, byColumn;
+  PanelScheduler(BDLPlan &plan, bool earlyArrival, bool columnTail)
+      : Scheduler(plan, WaitPlacement::Original), early(earlyArrival),
+        byColumn(columnTail) {}
 
   void confirm(Signal id) {
     Instruction &w = add("event.wait", id);
     w.first = id == LowFull || id == HighFull;
     w.count = w.first ? 2 * l.panelsPerGroup() : 1;
+    if (p.joinCProduct && id == HighEmpty)
+      w.count = 2;
     add("event.clear", id);
     add("event.ack", id);
     add("event.unbind", id);
@@ -748,13 +761,16 @@ struct PanelScheduler : Scheduler {
     memory(role, reg, base + index * width * p.tk + k % p.tk, p.tk);
   }
 
+  void product(int64_t step, int64_t row, int64_t col) {
+    Instruction &i = add(step ? "rvm.mma" : "rvm.mul");
+    i.reg = Target::mRegs + row * cols + col;
+    i.lhs = 6 * (step % 2) + row;
+    i.rhs = 2 + col;
+  }
+
   void column(int64_t step, int64_t col) {
-    for (int64_t row = 0; row < rows; ++row) {
-      Instruction &i = add(step ? "rvm.mma" : "rvm.mul");
-      i.reg = Target::mRegs + row * cols + col;
-      i.lhs = 6 * (step % 2) + row;
-      i.rhs = 2 + col;
-    }
+    for (int64_t row = 0; row < rows; ++row)
+      product(step, row, col);
   }
 
   void computeStep(int64_t step) {
@@ -762,6 +778,9 @@ struct PanelScheduler : Scheduler {
       load(A, step, row);
     for (int64_t col = 0; col < cols; ++col) {
       load(B, step, col);
+      // E4 orders the last low-group SPM read, not its register users.
+      if (early && step + 1 == p.k / Target::mmaK / 2 && col + 1 == cols)
+        arrive(LowEmpty);
       column(step, col);
     }
   }
@@ -785,10 +804,82 @@ struct PanelScheduler : Scheduler {
       if (col + 1 < cols) {
         store(0, col + 1);
         store(1, col + 1);
+        if (early && col + 2 == cols)
+          productReady();
       }
       tile(1, [&] { column(0, col); });
     }
-    arrive(HighEmpty);
+    if (!early)
+      productReady();
+  }
+
+  void productReady() {
+    // The C transfer has already bound E3 in the joined schedule.
+    if (p.joinCProduct)
+      add("rvm.arrive", HighEmpty);
+    else
+      arrive(HighEmpty);
+  }
+
+  void confirmSuccessor() {
+    if (!p.joinCProduct)
+      confirm(CFull);
+    tile(1, [&] { confirm(LowFull); });
+  }
+
+  // A uses alternating register pairs. Each B column is overwritten only
+  // after both of its readers have issued. Retire the previous column
+  // while later columns still have independent product work to perform.
+  void columnHandoff(int64_t last) {
+    auto loadA = [&](int64_t step) {
+      for (int64_t r = 0; r < rows; ++r)
+        load(A, step, r);
+    };
+    auto retire = [&](int64_t col) {
+      column(last, col);
+      for (int64_t r = 0; r < rows; ++r)
+        store(r, col);
+      if (early && col + 1 == cols)
+        productReady();
+      tile(1, [&] { load(B, 0, col); });
+    };
+    confirmSuccessor();
+    loadA(last - 1);
+    // With retained B, leave one penultimate B load independent of
+    // column zero. Both final A rows and B0 then reach the issue port
+    // before that nonurgent load. Panel geometry is 2 x 4 microtiles.
+    const bool retained = p.reuseBRegisters && rows == 2 && cols == 4;
+    for (int64_t c = 0; c < cols - retained; ++c)
+      load(B, last - 1, c);
+    loadA(last);
+    for (int64_t c = 0; c < cols; ++c) {
+      column(last - 1, c);
+      load(B, last, c);
+      if (retained && c == 0)
+        load(B, last - 1, cols - 1);
+      if (c + 1 == cols)
+        for (int64_t r = 0; r < rows; ++r)
+          tile(1, [&] { load(A, 0, r); });
+      if (c)
+        retire(c - 1);
+    }
+    retire(cols - 1);
+    if (retained) {
+      // As in retainedColumnHandoff, pair the leading B readers, then
+      // consume the suffix by row. Here K0 seeds Acc directly (vector C).
+      tile(1, [&] {
+        for (int64_t c = 0; c < rows; ++c)
+          column(0, c);
+        for (int64_t r = 0; r < rows; ++r)
+          for (int64_t c = rows; c < cols; ++c)
+            product(0, r, c);
+      });
+    } else {
+      for (int64_t c = 0; c < cols; ++c)
+        tile(1, [&] { column(0, c); });
+    }
+    if (!early)
+      productReady();
   }
 
   // One four-row vector chunk per K32 step of the next tile. The final
@@ -860,65 +951,114 @@ struct PanelScheduler : Scheduler {
   void run() {
     p.program.clear();
     p.inputsFirst = true;
-    constexpr int64_t firstAdd = 3;
-    const int64_t lastAdd = firstAdd + p.tm / 4 - 1;
-    p.retireAt = firstAdd * rows * cols;
+    const int64_t lead = std::min<int64_t>(3, p.tk / Target::mmaK);
+    p.retireAt = lead * rows * cols;
     tile(0, [&] {
       add("rvm.config");
       inputs(LowFull);
       confirm(LowFull);
       computeStep(0);
     });
-    // For t>0 K0 was issued by the handoff. Only after K1 and K2 do we
-    // need to replace the preceding high half and read the old product.
-    computeStep(1);
-    computeStep(2);
+    // The handoff issued K0. Retire within the first physical panel.
+    for (int64_t k = 1; k < lead; ++k)
+      computeStep(k);
     tile(-1, [&] { confirm(HighEmpty); });
     inputs(HighFull);
-    // Both panel sizes need all eight vector chunks. In the shorter
-    // reduction they span the low/high boundary. C cannot be overwritten
-    // until the previous tile's vector reads have completed through E7.
-    const int64_t steps = p.k / Target::mmaK, half = steps / 2;
-    const bool deferCD = l.panelsPerGroup() == 1;
-    for (int64_t k = firstAdd; k < steps; ++k) {
-      computeStep(k);
-      if (k <= lastAdd)
-        tile(-1, [&] {
-          addC(k - firstAdd);
-          if (k == lastAdd)
-            submitD();
-        });
-      // E4 covers the low half. Issue two high steps before waiting for
-      // E4 to reuse the low buffer for the following tile.
-      if (k == half - 1) {
-        arrive(LowEmpty);
-        confirm(HighFull);
-      } else if (k == half + 1) {
-        confirm(LowEmpty);
-        tile(1, [&] { inputs(LowFull); });
-      } else if (k == half + 3) {
-        add("event.bind", CFull);
-        dma(C, CFull, l.c());
+    if (l.panelsPerGroup() == 1) {
+      const int64_t firstAdd = lead, lastAdd = firstAdd + p.tm / 4 - 1;
+      // Both panel sizes need all eight vector chunks. In the shorter
+      // reduction they span the low/high boundary. C cannot be overwritten
+      // until the previous tile's vector reads have completed through E7.
+      const int64_t steps = p.k / Target::mmaK, half = steps / 2;
+      const bool deferCD = l.panelsPerGroup() == 1;
+      for (int64_t k = firstAdd; k < steps; ++k) {
+        computeStep(k);
+        if (k <= lastAdd)
+          tile(-1, [&] {
+            addC(k - firstAdd);
+            if (k == lastAdd)
+              submitD();
+          });
+        // E4 covers the low half. Issue two high steps before waiting for
+        // E4 to reuse the low buffer for the following tile.
+        if (k == half - 1) {
+          if (!early)
+            arrive(LowEmpty);
+          confirm(HighFull);
+        } else if (k == half + 1) {
+          confirm(LowEmpty);
+          tile(1, [&] { inputs(LowFull); });
+        } else if (k == half + 3) {
+          add("event.bind", CFull);
+          dma(C, CFull, l.c());
+        }
+        if (!deferCD && k == steps - 5)
+          tile(-1, [&] { confirm(DStored); });
+        if (k == steps - 2) {
+          if (!deferCD)
+            confirm(CFull);
+          tile(1, [&] { confirm(LowFull); });
+        }
       }
-      if (!deferCD && k == steps - 5)
+      handoff();
+      // With one panel per group the D and C transfers start close to the
+      // last K step. Only the next vector add needs D(t-1) drained and C(t)
+      // ready. Let the independent stores of P(t) and K0(t+1) issue first.
+      if (deferCD) {
         tile(-1, [&] { confirm(DStored); });
-      if (k == steps - 2) {
-        if (!deferCD)
-          confirm(CFull);
-        tile(1, [&] { confirm(LowFull); });
+        confirm(CFull);
       }
-    }
-    handoff();
-    // With one panel per group the D and C transfers start close to the
-    // last K step. Only the next vector add needs D(t-1) drained and C(t)
-    // ready. Let the independent stores of P(t) and K0(t+1) issue first.
-    if (deferCD) {
-      tile(-1, [&] { confirm(DStored); });
-      confirm(CFull);
+    } else {
+      const int64_t steps = p.k / Target::mmaK, half = steps / 2;
+      // Spread the previous tile's vector work across the remaining low
+      // steps, accounting for narrower panels with fewer matrix steps.
+      const int64_t chunks = p.tm / 4;
+      const int64_t batch = llvm::divideCeil(chunks, half - lead);
+      int64_t next = 0;
+      for (int64_t k = lead; k < half; ++k) {
+        computeStep(k);
+        if (next < chunks)
+          tile(-1, [&] {
+            for (int64_t r = 0; r < batch && next < chunks; ++r)
+              addC(next++);
+            if (next == chunks)
+              submitD();
+          });
+      }
+      // E4 covers the low half. Its acknowledgement can wait until the
+      // following low prefetch, leaving the RVM free to start the high half.
+      if (!early)
+        arrive(LowEmpty);
+      confirm(HighFull);
+      const int64_t seedAt = std::min(half + 3, steps - 3);
+      const int64_t ackAt = std::max(seedAt, steps - 5);
+      for (int64_t k = half; k < steps - (byColumn ? 2 : 0); ++k) {
+        computeStep(k);
+        if (k == half + 1) {
+          confirm(LowEmpty);
+          tile(1, [&] { inputs(LowFull); });
+        }
+        if (k == seedAt) {
+          // Neither C nor the product is consumed before confirm(HighEmpty).
+          Signal ready = p.joinCProduct ? HighEmpty : CFull;
+          add("event.bind", ready);
+          dma(C, ready, l.c());
+        }
+        if (k == ackAt) {
+          tile(-1, [&] { confirm(DStored); });
+        }
+        if (k + 2 == steps) {
+          confirmSuccessor();
+        }
+      }
+      if (byColumn)
+        columnHandoff(steps - 1);
+      else
+        handoff();
     }
     tile(2, [&] {
       confirm(HighEmpty);
-      for (int64_t chunk = 0; chunk < 8; ++chunk)
+      for (int64_t chunk = 0; chunk < p.tm / 4; ++chunk)
         addC(chunk);
       submitD();
       confirm(DStored);
@@ -929,7 +1069,8 @@ struct PanelScheduler : Scheduler {
 
 std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
                                  WaitPlacement placement,
-                                 SoftwarePipeline swPipeline) {
+                                 SoftwarePipeline swPipeline, bool earlyArrival,
+                                 bool columnTail) {
   // An incoming issue stream records its existing protocol. Reconsider
   // that choice only when constructing a replacement schedule.
   plan.handoffSteps = 1;
@@ -967,6 +1108,10 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
   }
   if (plan.tm <= 0 || plan.tn <= 0 || plan.tk <= 0)
     return "tile dimensions must be positive";
+  if ((plan.joinCProduct || plan.reuseBRegisters || columnTail) &&
+      (!plan.overlap() || plan.tk <= 0 || plan.k / plan.tk != 4))
+    return "join-c-product, reuse-b-registers and column-tail require "
+           "four-panel overlap";
   if (plan.panelPipeline != "off" && !plan.vectorAdd())
     return "expected panel-pipeline=off, overlap or vector-c";
   if (plan.vectorC()) {
@@ -975,14 +1120,15 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
         swPipeline != SoftwarePipeline::Off)
       return "panel-pipeline=vector-c requires one padded K panel, 32x64 "
              "tiles and no other scheduling overrides";
-    PanelScheduler(plan).singlePanel();
+    PanelScheduler(plan, false, false).singlePanel();
     return verifyPlan(plan);
   }
   if (plan.overlap()) {
     if (!Layout(plan).supportsPanelGroups() || plan.m <= 0 || plan.n <= 0 ||
         plan.m % 32 || plan.n % 64 || (plan.m == 32 && plan.n == 64))
       return "panel-pipeline=overlap requires multiple full 32x64 output "
-             "tiles, tile-k=256 and two equal K groups fitting one bank each";
+             "tiles, two or four K256 panels or four K64/K128 panels, "
+             "and two equal K groups fitting one bank each";
     if (!plan.nk || !plan.init || plan.inplace || plan.relu)
       return "panel-pipeline=overlap requires NK layout, separate C and D "
              "and no ReLU";
@@ -997,7 +1143,7 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
         swPipeline != SoftwarePipeline::Off)
       return "panel-pipeline=overlap conflicts with independent transfers, "
              "defer-drain, wait placement or software pipelining";
-    PanelScheduler(plan).run();
+    PanelScheduler(plan, earlyArrival, columnTail).run();
     return verifyPlan(plan);
   }
 
@@ -1102,7 +1248,11 @@ std::string buddy::bdl::schedule(BDLPlan &plan, bool autoResident,
           return "alternating K traversal requires transfer positions "
                  "before the final two K steps";
     }
-    Scheduler(plan, placement).run(swPipeline);
+    Scheduler scheduler(plan, placement);
+    scheduler.earlyInputDrain = earlyArrival && plan.inter() &&
+                                !plan.independent() && !plan.deferDrain &&
+                                plan.eventConsumer == "rvv";
+    scheduler.run(swPipeline);
     error = verifyPlan(plan);
     if (error.empty() || plan.independent())
       return error;
@@ -1353,8 +1503,14 @@ void buddy::bdl::printPlan(const BDLPlan &p, llvm::raw_ostream &os) {
       result["event_consumer"] = p.eventConsumer;
     if (p.vectorAdd())
       result["panel_pipeline"] = p.panelPipeline;
+    if (p.reuseBRegisters)
+      result["reuse_b_registers"] = true;
+    if (p.joinCProduct)
+      result["join_c_product"] = true;
     if (p.deferDrain)
       result["defer_drain"] = true;
   }
+  if (p.hoistZeroSlice)
+    result["hoist_zero_slice"] = true;
   os << json::Value(std::move(result)) << '\n';
 }

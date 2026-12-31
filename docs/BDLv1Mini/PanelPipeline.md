@@ -18,6 +18,34 @@
 
 后续 `oldB` 与 `prestore` 也完成 ABAB 实板测试，均逐位和护栏通过，完整波形经独立校验。`oldB` 平均 47,633 拍，官方 40,083.5 拍，周期比 1.188344×，仅第二轮同板。`prestore` 平均 45,746 拍，官方 40,082 拍，周期比 1.141310×，两轮均跨板。两者均慢于 `seed-lead`，未采用为默认，详细任务与告警见[FPGA 实测](GemmFPGABenchmarks.md)。这些历史候选均未达到 1.05×，当前 256³ 的就地地址版四次均达标，历史 `suffix-row` 一次超线记录与 512³ 达标记录保持。
 
+## 四面板交接（可选）
+
+五个选项默认关闭。完整组合要求有符号 INT8、NK 布局、独立 C/D、无 ReLU，且输出由至少两个完整的 32×64 块组成。选择 `--panel-pipeline overlap`，将 `--panel-k` 与 `--tile-k` 同设为 K/4（64、128 或 256）。不同排程的 DMA 和栈访问开销不同，因此保留原有自动选择。
+
+| 选项 | 对物理排程的影响 |
+| --- | --- |
+| `--column-tail` | 按 16 个输出列分组。末两轮 K32 交错发射当前组的计算、下一组的加载和已完成组的存储，提前释放旧 Acc。 |
+| `--reuse-b-registers` | 同一列带的相邻行块反向遍历 K，继承末片 B 的四个寄存器。换列带时重新加载 B。 |
+| `--early-event-arrive` | E4 紧跟最后一次低半区加载，E3 紧跟最后一次乘积存储。保留原等待点。 |
+| `--join-c-product` | C 的 DMA 和乘积存储各向 E3 通知一次，替代独立的 E5。 |
+| `--hoist-zero-slice` | 全部描述符使用二维坐标时，每次调用仅在入口写一次零切片。任一描述符需要第三维时保留逐笔写入。 |
+
+两面板可提前通知并外提零切片。列交接、B 继承和 E3 汇合要求四面板。单独外提零切片也适用于带尾块的普通排程。显式指定不支持的组合会报错。
+
+B 复用只重排完整的整数归约，INT32 按模 2³² 累加。两个行块的边界对应同一片 B，两个旧读者和两个新读者都完成发令后才能覆盖寄存器。联合使用前两项时，先成对处理前两个列组的首乘，再按行处理剩下两组。将末轮第一组 B 的加载排在倒数第二轮最后一组 B 之前，优先满足最早的使用者。
+
+在这条路径上，行基址对齐到 TK，方向掩码和面板内偏移均小于 TK。发令前可先将方向掩码与行基址异或，加载处只保留一条 `xori`。反汇编检查核对它和加载的寄存器依赖，动态回放另行核对全部有效地址。
+
+下面的两列带用例覆盖同带继承和换带重载。1024³ 的板测记录见 [FPGA 实测](GemmFPGABenchmarks.md)。
+
+```bash
+python3 examples/BDLv1Mini/tools/bdl.py --shape 64 128 1024 --layout nk \
+  --initial separate --pipeline both --order nm --panel-pipeline overlap \
+  --panel-k 256 --tile-k 256 --column-tail --reuse-b-registers \
+  --early-event-arrive --join-c-product --hoist-zero-slice \
+  --queue-limits 0 1 3 --check-c -o build/bdl-panel-handoff
+```
+
 ## 先检查两个列带
 
 从仓库根目录运行，先按[构建说明](README.md)准备 Buddy、LLVM 和 NumPy。下面的输入有两个 M 块和两个 N 列带，可以同时观察同带复用和跨带换入。
@@ -48,6 +76,8 @@ K 方向分成两个等长同步组。K=1024 时每组含两片 K256，K=512 时
 | E5 | DMA 搬完当前 C | 确认当前 C 可供向量加法读取 |
 | E7 | RVV 将 P + C 写入 D | 提交 D 的 DMA 写回 |
 | E2 | DMA 完成 D 写回 | 再次使用 D 缓冲区 |
+
+四面板启用 `--join-c-product` 后，搬入 C 前绑定 E3，DMA 搬完 C 和 RVM 存完 P 各向同一轮 E3 报到一次。RVV 在原 E3 等待点使用 `v.wfe(E3, 2)`，确认两者就绪后再读取 C 与 P。每块省去一次 E5 绑定和等待确认，E4、E7 和 E2 的保护范围不变。若 C 迟到，覆盖高半输入也会等到 C 就绪。此选项不改变 ARef 任务或矩阵计算次序。
 
 E6 按顺序发令。`m.arrive` 只覆盖发射在它之前的矩阵任务，后续新读取仍然需要保护。RVV 通过 `v.wfe → v.clear → v.inquire → srli 5 → unbind` 确认事件，解绑使用查询结果形成标量依赖。报告 E7 之前还会专门查询 E7，保证 `v.arrive` 使用正确的 masterId。
 
